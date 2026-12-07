@@ -155,7 +155,7 @@ impl Bootstrapper {
 
                         ui.add_space(8.0);
                         ui.label(
-                            RichText::new("RUSTUDIO")
+                            RichText::new("MOBILESTUDIO")
                                 .font(FontId::proportional(21.0))
                                 .strong()
                                 .color(pal.text),
