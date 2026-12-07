@@ -1,2 +1,0 @@
-# MobileStudio presence update
-Upload the included logo to Discord Developer Portal, Rich Presence art assets, with key `mobilestudio`. Also set the application icon under General Information. The existing foreground service is used while presence is connected or reconnecting. Android can still suspend networking or terminate the process; no force-stop or reboot persistence is attempted. Disable Discord presence in settings to stop the worker/service. The native editor is not forced to render in background. Native package identifiers and SDK binary are unchanged.
