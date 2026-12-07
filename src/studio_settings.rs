@@ -679,7 +679,7 @@ pub fn live(prop: &str) -> Option<i64> {
 }
 
 pub fn version() -> String {
-    format!("{} (rustudio)", env!("CARGO_PKG_VERSION"))
+    format!("{} (MobileStudio)", env!("CARGO_PKG_VERSION"))
 }
 
 /// What a row shows in its value column.
@@ -1009,7 +1009,7 @@ impl Dialog {
                         let (hdr_r, _) = ui.allocate_exact_size(Vec2::new(row_w, 20.0), Sense::hover());
                         let mut job = egui::text::LayoutJob::default();
                         job.append(
-                            "RUSTUDIO",
+                            "MOBILESTUDIO",
                             0.0,
                             egui::TextFormat {
                                 font_id: FontId::new(10.5, egui::FontFamily::Name("bold".into())),
@@ -1161,7 +1161,7 @@ impl Dialog {
         if page == "Rendering" {
             ui.horizontal_wrapped(|ui| {
                 ui.label(egui::RichText::new("3D Render Scale, Anti-Aliasing, Quality Presets & Performance Overlay:").small().color(t.text_muted));
-                if ui.button("Open Rustudio Performance →").clicked() {
+                if ui.button("Open MobileStudio Performance →").clicked() {
                     self.page = RUSTUDIO_PERF_PAGE;
                 }
             });
@@ -1230,7 +1230,7 @@ impl Dialog {
                 };
                 ui.painter().rect_filled(r, 0.0, veil);
                 ui.interact(r, egui::Id::new(("studio_settings_noeffect", i)), Sense::hover())
-                    .on_hover_text("No effect in rustudio yet (scripts can still read it through settings())");
+                    .on_hover_text("No effect in MobileStudio yet (scripts can still read it through settings())");
             }
         });
     }

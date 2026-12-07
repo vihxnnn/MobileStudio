@@ -9,8 +9,8 @@ icon: ../../assets/icons/rustudio-512.png
 android:
   manifest:
     package: com.logosforgestudios.rustudio
-    version_name: "1.1.2-r2"
-    version_code: 16842775
+    version_name: "1.1.2-r3"
+    version_code: 16842776
     sdk:
       # API 26: VibrationEffect (HapticService); 28: DisplayCutout
       # (ScreenGui.ScreenInsets); 30: WindowInsets.Type.ime (the keyboard's
@@ -72,7 +72,7 @@ android:
       - name: android.hardware.sensor.gyroscope
         required: false
     application:
-      label: rustudio
+      label: MobileStudio
       has_code: true
       theme: "@android:style/Theme.Black.NoTitleBar.Fullscreen"
       activities:

@@ -274,7 +274,8 @@ pub async fn connect_quic_with_timeout_log(
     tc.min_mtu(1200);
     tc.mtu_discovery_config(None);
     tc.keep_alive_interval(Some(std::time::Duration::from_millis(1000)));
-    tc.max_idle_timeout(Some(std::time::Duration::from_secs(30).try_into().unwrap()));
+    // Allow transient mobile radio stalls; the peer may negotiate a shorter timeout.
+    tc.max_idle_timeout(Some(std::time::Duration::from_secs(120).try_into().unwrap()));
     tc.max_concurrent_uni_streams(256u32.into());
     tc.datagram_receive_buffer_size(Some(1 << 20));
     tc.stream_receive_window((64u32 << 20).into());

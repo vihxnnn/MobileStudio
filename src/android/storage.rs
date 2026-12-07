@@ -244,7 +244,7 @@ fn shared_storage() -> PathBuf {
 }
 
 fn roots(_storage_access: bool) -> Vec<Root> {
-    let mut v = vec![Root { label: "Rustudio", path: super::data_dir() }];
+    let mut v = vec![Root { label: "MobileStudio", path: super::data_dir() }];
     let imported = super::data_dir().join("Imported");
     let _ = std::fs::create_dir_all(&imported);
     v.push(Root { label: "Imported", path: imported });

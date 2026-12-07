@@ -36,8 +36,21 @@ impl Watchdog {
                 std::thread::sleep(Duration::from_secs(1));
                 let p = s.lock().unwrap();
                 let stalled = p.stalled(Instant::now());
-                if stalled && !reported {
-                    eprintln!("rustudio frame stall: {:.1}s since completed frame; last completed stage={}; pending waits={}", p.completed.elapsed().as_secs_f32(), p.stage, p.pending);
+                let line = (stalled && !reported).then(|| format!("MobileStudio frame stall: {:.1}s since completed frame; last completed stage={}; pending waits={}", p.completed.elapsed().as_secs_f32(), p.stage, p.pending));
+                drop(p);
+                if let Some(line) = line {
+                    eprintln!("{line}");
+                    log::warn!("{line}");
+                    rustudio_core::crash::note(line.clone());
+                    #[cfg(target_os = "android")]
+                    {
+                        let dir = rustudio_core::android_dirs::data_dir().join("diagnostics");
+                        let _ = std::fs::create_dir_all(&dir);
+                        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(dir.join("frame-stalls.log")) {
+                            use std::io::Write;
+                            let _ = writeln!(f, "{} {line}", chrono::Utc::now());
+                        }
+                    }
                     dump_waits();
                 }
                 reported = stalled;
@@ -47,7 +60,7 @@ impl Watchdog {
                 let bg = crate::android::lifecycle::is_backgrounded();
                 #[cfg(not(target_os = "android"))]
                 let bg = false;
-                if stalled && !bg { ctx.request_repaint(); }
+                if !bg && (stalled || cfg!(target_os = "android")) { ctx.request_repaint(); }
             }
         }).expect("frame watchdog");
         Self { state, stop }
@@ -58,8 +71,11 @@ impl Watchdog {
         p.pending = pending.into();
     }
     pub fn begin(&self, active: bool) {
-        self.state.lock().unwrap().active = active;
-        self.stage("previous frame", "asset polling");
+        let mut p = self.state.lock().unwrap();
+        if !p.active { p.completed = Instant::now(); }
+        p.active = active;
+        p.stage = "previous frame";
+        p.pending = "asset polling".into();
     }
     /// The compositor isn't drawing the window (app.rs hidden_tick): no
     /// frames are expected until it shows again, when `begin` re-arms this.
@@ -69,6 +85,7 @@ impl Watchdog {
     pub fn complete(&self) {
         let mut p = self.state.lock().unwrap();
         p.completed = Instant::now();
+        if cfg!(target_os = "android") { p.active = false; }
         p.stage = "UI frame";
         p.pending = "eframe GPU submission/presentation or next redraw event".into();
     }

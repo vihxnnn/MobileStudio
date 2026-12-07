@@ -255,12 +255,12 @@ impl ChangelogScreen {
                     ui.set_width(col_w);
                     ui.multiply_opacity(anim);
 
-                    // ---- Header: Rustudio logo + "What's New in Rustudio {version}" ----
+                    // ---- Header: Rustudio logo + "What's New in MobileStudio {version}" ----
                     ui.vertical_centered(|ui| {
                         crate::icons::logo(ui, 44.0);
                         ui.add_space(10.0);
                         ui.label(
-                            RichText::new(format!("What's New in Rustudio {}", release.version))
+                            RichText::new(format!("What's New in MobileStudio {}", release.version))
                                 .size(24.0)
                                 .strong()
                                 .color(pal.text),
