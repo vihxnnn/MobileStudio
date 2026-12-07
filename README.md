@@ -1,5 +1,3 @@
-
-This A Forked Project
 <p align="center">
   <img src="assets/icons/rustudio-256.png" width="128" alt="rustudio icon">
 </p>
@@ -7,7 +5,7 @@ This A Forked Project
 <h1 align="center">MobileStudio (Android)</h1>
 
 <p align="center">
-  <a href="https://discord.gg/8EX6cpgsRx"><img src="https://img.shields.io/badge/Discord-join%20the%20server-5865F2?logo=discord&logoColor=white" alt="Join the rustudio Discord"></a>
+  <a href="https://discord.gg/"><img src="https://img.shields.io/badge/Discord-join%20the%20server-5865F2?logo=discord&logoColor=white" alt="Join the MobileStudio Discord"></a>
 </p>
 
 **A native Android Roblox Studio, written in Rust.** Open, edit and save
@@ -17,15 +15,15 @@ touch controls, and GUIs, directly on your Android device.
 
 Rustudio is very much a beta/prototype on Android, but provides a portable Roblox Studio experience in your pocket.
 
-![Editing a place in rustudio on Android](docs/images/android-editor.jpg)
+![Editing a place in MobileStudio on Android](docs/images/android-editor.jpg)
 
-![Playing a test place in rustudio](docs/images/play.png)
+![Playing a test place in MobileStudio](docs/images/play.png)
 
 > Contributions are super welcome — **please read [CONTRIBUTING.md](CONTRIBUTING.md) before contributing** so your PR follows our architecture, mobile rules, and test checklist. Come hang out, ask for help or report bugs on the [Discord](https://discord.gg/8EX6cpgsRx).
 
 ## Features
 
-- **Android Mobile UI (`com.logosforgestudios.rustudio`):** Native Vulkan/GLES3 mobile build with touch-friendly floating collapsible panels for Explorer, Properties, Output, and Toolbox.
+- **Android Mobile UI (`com.logosforgestudios.mobilestudio`):** Native Vulkan/GLES3 mobile build with touch-friendly floating collapsible panels for Explorer, Properties, Output, and Toolbox.
 - **Touch Controls:** Edit-mode virtual joystick, touch-look camera controls, and pinch-to-zoom gestures with clean multi-touch isolation so UI panels never leak into 3D navigation.
 - **Graphics & Performance:** Full user-controlled graphics settings with native Vulkan 1.1+ and OpenGL ES 3.0+ backends, tile-memory optimized render passes, SSAO, shadows, and a live performance overlay (see [docs/ANDROID.md](docs/ANDROID.md)).
 - **Editor:** Explorer, Properties, Output, script tabs, move/scale/rotate tools with drag duplication and selection rotation, pop-out panels, terrain brushes, threaded generation, and undo/redo.
@@ -38,16 +36,16 @@ Rustudio is very much a beta/prototype on Android, but provides a portable Roblo
 
 ## Download & Install
 
-Prebuilt APKs are available on the [Releases page](https://github.com/GoyDevv/Rustudio-Android/releases). The universal APK carries `arm64-v8a` (64-bit phones and tablets), `armeabi-v7a` (32-bit ARM devices), `x86_64` (emulators and Chromebooks) and `x86` (32-bit x86 emulators and devices); Android installs the best match for the device.
+Prebuilt APKs are available on the [Releases page](https://github.com/vihxnnn/MobileStudio/releases). The universal APK carries `arm64-v8a` (64-bit phones and tablets), `armeabi-v7a` (32-bit ARM devices), `x86_64` (emulators and Chromebooks) and `x86` (32-bit x86 emulators and devices); Android installs the best match for the device.
 
 ### Installing the APK
 
-- **On Device:** Download `rustudio-android-arm64-v8a.apk` to your phone or tablet and open it to install.
+- **On Device:** Download `mobilestudio-android-arm64-v8a.apk` to your phone or tablet and open it to install.
 - **Via ADB:**
   ```bash
-  adb install rustudio-android-arm64-v8a.apk
+  adb install mobilestudio-android-arm64-v8a.apk
   ```
-- For Android emulators on PC, install `rustudio-android-x86_64.apk` (or the universal APK, which also covers 32-bit `x86` images).
+- For Android emulators on PC, install `mobilestudio-android-x86_64.apk` (or the universal APK, which also covers 32-bit `x86` images).
 
 
 ### Building from Source
@@ -112,10 +110,10 @@ We strictly respect Roblox's Terms of Use and **do not tolerate** rule-breaking,
 
 ## Not affiliated with Roblox
 
-rustudio is an independent project. It is not made, endorsed or supported by Roblox Corporation. "Roblox" and "Roblox Studio" are trademarks of Roblox Corporation.
+MobileStudio is an independent project. It is not made, endorsed or supported by Roblox Corporation. "Roblox" and "Roblox Studio" are trademarks of Roblox Corporation.
 
 This repository doesn't redistribute Roblox Studio or its content. Studio's built-in content (fonts, textures, avatar parts, `ReflectionMetadata.xml`) is downloaded from Roblox's CDN on first launch and is never redistributed here.
 
 ## License
 
-GNU General Public License v3.0 or later (`GPL-3.0-or-later`, see [LICENSE](LICENSE)), with a GPLv3 Section 7 linking exception for the optional Discord Social SDK. **Rustudio-Android is not dual-licensed under MIT**: all Rustudio-Android modifications, Android port code, and distributed builds are governed strictly by `GPL-3.0-or-later`. [LICENSE-MIT](LICENSE-MIT) is retained solely to satisfy the original upstream MIT copyright and permission notice requirement for the pre-fork baseline; vendored crates in `vendor/` keep their own licenses.
+GNU General Public License v3.0 or later (`GPL-3.0-or-later`, see [LICENSE](LICENSE)), with a GPLv3 Section 7 linking exception for the optional Discord Social SDK. **MobileStudio is not dual-licensed under MIT**: all MobileStudio modifications, Android port code, and distributed builds are governed strictly by `GPL-3.0-or-later`. [LICENSE-MIT](LICENSE-MIT) is retained solely to satisfy the original upstream MIT copyright and permission notice requirement for the pre-fork baseline; vendored crates in `vendor/` keep their own licenses.
