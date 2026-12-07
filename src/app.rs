@@ -705,7 +705,7 @@ impl RustudioApp {
             local_load: LocalLoadState::default(),
         };
         ed.info(format!(
-            "rustudio {} ready. Reflection database has {} classes.",
+            "MobileStudio {} ready. Reflection database has {} classes.",
             env!("CARGO_PKG_VERSION"),
             doc::db().classes.len()
         ));
@@ -3340,7 +3340,7 @@ impl Editor {
                                     ui.horizontal_wrapped(|ui| {
                                         ui.colored_label(
                                             pal.warning,
-                                            "Restart rustudio for all beta feature changes to take effect.",
+                                            "Restart MobileStudio for all beta feature changes to take effect.",
                                         );
                                         if ui
                                             .add(egui::Button::new("Restart Now").min_size(egui::vec2(88.0, 26.0)))
@@ -4783,7 +4783,7 @@ impl Editor {
                     .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
                     .max_width(420.0)
                     .show(ctx, |ui| {
-                        ui.label("Rustudio could not download Roblox Studio's built-in assets (default character, player scripts, fonts, and textures) over the network.");
+                        ui.label("MobileStudio could not download Roblox Studio's built-in assets (default character, player scripts, fonts, and textures) over the network.");
                         ui.add_space(6.0);
                         ui.label(egui::RichText::new(err).small().weak());
                         ui.add_space(10.0);
@@ -5709,6 +5709,7 @@ impl RustudioApp {
 
     /// One frame, in eframe's window or offscreen (src/offscreen.rs).
     pub fn frame(&mut self, ui: &mut egui::Ui) {
+        self.watchdog.begin(ui.ctx().input(|i| !i.viewport().minimized.unwrap_or(false)) && (cfg!(target_os = "android") || self.ed.game.play.is_some() || self.ed.harness.run.screenshot.is_some()));
         // A display frame ends here and the next begins (the profiler gathers
         // every thread's records at this boundary).
         #[cfg(not(target_os = "android"))]
@@ -5784,9 +5785,11 @@ impl RustudioApp {
                 discord_notice = true;
                 if is_err {
                     self.ed.warn(msg);
-                    if self.discord_rpc.auth_failed_without_tokens() {
+                    if self.discord_rpc.auth_failed_without_tokens() || matches!(self.discord_rpc.auth_state(), crate::discord_rpc::AuthState::Error(message) if message.contains("SDK unavailable")) {
                         rustudio_core::rustudio_settings::set_discord_rpc_enabled(false);
                         self.prev_discord_rpc_enabled = false;
+                        self.discord_prompt_open = false;
+                        rustudio_core::rustudio_settings::set_discord_prompt_seen(true);
                     }
                 } else {
                     self.ed.info(msg);
@@ -5871,7 +5874,7 @@ impl RustudioApp {
                         ui.add_space(8.0);
                         ui.label(
                             egui::RichText::new(
-                                "Show your friends what you're building in RustudioAndroid on your Discord profile (e.g. \"Editing Baseplate\"). You can change this anytime in Studio Settings → Interface.",
+                                "Show your friends what you're building in MobileStudio on your Discord profile (e.g. \"Editing Baseplate\"). You can change this anytime in Studio Settings → Interface.",
                             )
                             .size(12.5)
                             .color(theme::current().text_dim),
@@ -5917,7 +5920,7 @@ impl RustudioApp {
             }
         }
         let ctx = ui.ctx().clone();
-        self.watchdog.begin(ctx.input(|i| !i.viewport().minimized.unwrap_or(false)) && (self.ed.game.play.is_some() || self.ed.harness.run.screenshot.is_some()));
+
         // The panels end above the soft keyboard while a field is typed in
         // — except a game's TextBox: the keyboard then lies over the
         // window, as it does over a phone's games (the panels laid out
@@ -6317,7 +6320,7 @@ impl RustudioApp {
                 crate::studio_settings::ThemeUiAction::ImportXmlTheme => {
                     let req = Request::new()
                         .set_title("Import XML Theme")
-                        .add_filter("Rustudio XML Theme", &["xml"]);
+                        .add_filter("MobileStudio XML Theme", &["xml"]);
                     self.ed.dialogs.start(Purpose::ImportXmlTheme, req, Kind::PickFile);
                 }
                 crate::studio_settings::ThemeUiAction::ExportXmlThemeDocs => {
@@ -6467,7 +6470,7 @@ impl RustudioApp {
                         ui.spacing_mut().item_spacing.x = 6.0;
                         crate::icons::logo(ui, 18.0);
                         ui.label(
-                            RichText::new("rustudio")
+                            RichText::new("MobileStudio")
                                 .size(14.0)
                                 .strong()
                                 .color(theme::current().text),
@@ -8101,7 +8104,7 @@ impl Editor {
                     });
                     let pill_size = Vec2::new((text_w + 38.0).max(128.0), 30.0);
                     let (r, resp) = ui.allocate_exact_size(pill_size, Sense::click());
-                    let resp = resp.on_hover_text("Return to Rustudio GUI (Esc)");
+                    let resp = resp.on_hover_text("Return to MobileStudio GUI (Esc)");
                     let radius = pill_size.y * 0.5;
                     let down_on = resp.is_pointer_button_down_on();
                     let bg = if down_on {

@@ -2547,7 +2547,7 @@ impl Editor {
         }
         // The window title, as Studio's: the place's name.
         let dirty = if self.game.doc.dirty() { " •" } else { "" };
-        let title = format!("{}{dirty} - rustudio", if self.game.doc.title.is_empty() { "Untitled" } else { &self.game.doc.title });
+        let title = format!("{}{dirty} - MobileStudio", if self.game.doc.title.is_empty() { "Untitled" } else { &self.game.doc.title });
         if title != self.cloud.window_title {
             ctx.send_viewport_cmd(egui::ViewportCommand::Title(title.clone()));
             self.cloud.window_title = title;
@@ -3362,7 +3362,7 @@ impl Editor {
             }
         }
         let started = std::time::Instant::now();
-        let budget = std::time::Duration::from_millis(if live.backlogged { 60 } else { 12 });
+        let budget = std::time::Duration::from_millis(if cfg!(target_os = "android") && live.document_id.is_some() { 8 } else if live.backlogged { 60 } else { 12 });
         live.backlogged = true;
         while started.elapsed() < budget {
             let event = match live.session.events.try_recv() {

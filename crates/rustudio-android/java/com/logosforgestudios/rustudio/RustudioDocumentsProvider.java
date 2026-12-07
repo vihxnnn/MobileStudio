@@ -87,18 +87,18 @@ public class RustudioDocumentsProvider extends DocumentsProvider {
         final File filesDir = context.getFilesDir();
         if (filesDir != null) {
             ensureDirExists(filesDir);
-            addRootRow(result, ROOT_ID_INTERNAL, "Rustudio", "App Data (Settings, State, Logs)", filesDir, iconRes);
+            addRootRow(result, ROOT_ID_INTERNAL, "MobileStudio", "App Data (Settings, State, Logs)", filesDir, iconRes);
         }
 
         final File externalDir = context.getExternalFilesDir(null);
         if (externalDir != null) {
             ensureDirExists(externalDir);
             if (externalDir.isDirectory()) {
-                addRootRow(result, ROOT_ID_EXTERNAL, "Rustudio", "External Data (Places, Assets)", externalDir, iconRes);
+                addRootRow(result, ROOT_ID_EXTERNAL, "MobileStudio", "External Data (Places, Assets)", externalDir, iconRes);
                 final File contentDir = new File(externalDir, "content");
                 ensureDirExists(contentDir);
                 if (contentDir.isDirectory()) {
-                    addRootRow(result, ROOT_ID_CONTENT, "Rustudio Content", "Local Content (rbxasset://)", contentDir, iconRes);
+                    addRootRow(result, ROOT_ID_CONTENT, "MobileStudio Content", "Local Content (rbxasset://)", contentDir, iconRes);
                 }
             }
         }
@@ -107,7 +107,7 @@ public class RustudioDocumentsProvider extends DocumentsProvider {
         if (cacheDir != null) {
             ensureDirExists(cacheDir);
             if (cacheDir.isDirectory()) {
-                addRootRow(result, ROOT_ID_CACHE, "Rustudio", "Cache", cacheDir, iconRes);
+                addRootRow(result, ROOT_ID_CACHE, "MobileStudio", "Cache", cacheDir, iconRes);
             }
         }
 
@@ -457,13 +457,13 @@ public class RustudioDocumentsProvider extends DocumentsProvider {
         final String displayName;
         if (isRoot) {
             if ((ROOT_ID_EXTERNAL + ":").equals(docId)) {
-                displayName = "Rustudio External Data";
+                displayName = "MobileStudio External Data";
             } else if ((ROOT_ID_CONTENT + ":").equals(docId)) {
-                displayName = "Rustudio Content";
+                displayName = "MobileStudio Content";
             } else if ((ROOT_ID_CACHE + ":").equals(docId)) {
-                displayName = "Rustudio Cache";
+                displayName = "MobileStudio Cache";
             } else {
-                displayName = "Rustudio App Data";
+                displayName = "MobileStudio App Data";
             }
         } else {
             displayName = file.getName();

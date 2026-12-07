@@ -870,7 +870,7 @@ impl Editor {
         ui.horizontal_centered(|ui| {
             crate::icons::logo(ui, 26.0);
             ui.add_space(6.0);
-            ui.label(RichText::new("rustudio").size(17.0).strong().color(theme::current().text));
+            ui.label(RichText::new("MobileStudio").size(17.0).strong().color(theme::current().text));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let label = if self.game.account.signed_in() {
                     self.game
@@ -1047,7 +1047,7 @@ impl Editor {
             ui.horizontal(|ui| {
                 ui.add_space(4.0);
                 ui.label(
-                    RichText::new(format!("rustudio {}", env!("CARGO_PKG_VERSION")))
+                    RichText::new(format!("MobileStudio {}", env!("CARGO_PKG_VERSION")))
                         .size(11.5)
                         .color(theme::current().text_dim),
                 );

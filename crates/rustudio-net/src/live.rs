@@ -1741,8 +1741,10 @@ async fn run(
                     last_ping = Instant::now();
                 }
                 let mut written = 0;
+                let edit_slice = Instant::now();
                 for _ in 0..EDITS_PER_TICK {
-                    if send_err.is_some() || written >= BYTES_PER_TICK { break; }
+                    if send_err.is_some() || written >= BYTES_PER_TICK
+                        || edit_slice.elapsed() >= Duration::from_millis(50) { break; }
                     let Ok(edit) = commands.try_recv() else { break; };
                     if let LiveEdit::ResetFailed { ids, clear_rejected } = edit {
                         gate.reset_failed(&ids);

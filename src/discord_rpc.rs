@@ -1171,7 +1171,7 @@ impl DiscordRpc {
     fn begin_authorize_local_sdk(&mut self) {
         {
             if !self.ensure_initialized() {
-                self.fail_auth("Discord SDK unavailable".to_string());
+                self.fail_auth("Discord SDK unavailable: this APK lacks a compatible Discord Social SDK. Install an SDK-enabled build.".to_string());
                 return;
             }
             let (Some(lib), Some(client)) = (self.lib.as_ref(), self.client.as_mut()) else {
@@ -1871,7 +1871,7 @@ impl DiscordRpc {
             Mutex::new(WorkerShared {
                 enabled: false,
                 details: String::new(),
-                state_text: "RustudioAndroid".to_string(),
+                state_text: "MobileStudio".to_string(),
                 session_start_ms: self.session_start_ms,
                 input_dirty: false,
                 resume_requested: self.resume_requested,
@@ -1934,7 +1934,9 @@ impl DiscordRpc {
                 inner.resume_requested = true;
             }
             if enabled {
-                inner.tick_local_sdk(&details, &state_text);
+                if !matches!(&inner.state, AuthState::Error(message) if message.contains("SDK unavailable")) {
+                    inner.tick_local_sdk(&details, &state_text);
+                }
             } else if inner.active
                 || inner.state != AuthState::NotConnected
                 || inner.next_reconnect_at.is_some()
@@ -2010,6 +2012,10 @@ impl DiscordRpc {
     #[cfg(target_os = "android")]
     fn tick_local_sdk(&mut self, details: &str, state: &str) {
         if !self.ensure_initialized() {
+            if !matches!(&self.state, AuthState::Error(message) if message.contains("SDK unavailable")) {
+                self.fail_auth("Discord SDK unavailable: this APK lacks a compatible Discord Social SDK. Install an SDK-enabled build.".to_string());
+            }
+            self.bootstrapped_tokens = true;
             return;
         }
 
@@ -2202,7 +2208,7 @@ impl DiscordRpc {
             }
             None => "Browsing Start Page".to_string(),
         };
-        let state = "RustudioAndroid".to_string();
+        let state = "MobileStudio".to_string();
 
         #[cfg(target_os = "android")]
         {
@@ -2523,7 +2529,7 @@ mod tests {
         assert!(actions.contains(&SdkAction::QueryCurrentUser));
         assert!(actions.contains(&SdkAction::PushPresence {
             details: "Editing Baseplate".to_string(),
-            state: "RustudioAndroid".to_string(),
+            state: "MobileStudio".to_string(),
             start_ms: rpc.session_start_ms,
         }));
         assert!(rpc.take_notice().is_some());
@@ -2592,7 +2598,7 @@ mod tests {
         assert_eq!(rpc.next_reconnect_at, None);
         assert!(actions.contains(&SdkAction::PushPresence {
             details: "Editing Baseplate".to_string(),
-            state: "RustudioAndroid".to_string(),
+            state: "MobileStudio".to_string(),
             start_ms: rpc.session_start_ms,
         }));
         assert!(rpc.take_notice().is_none());
@@ -2644,7 +2650,7 @@ mod tests {
             actions,
             vec![SdkAction::PushPresence {
                 details: "Editing Obby".to_string(),
-                state: "RustudioAndroid".to_string(),
+                state: "MobileStudio".to_string(),
                 start_ms: rpc.session_start_ms,
             }]
         );
@@ -2678,7 +2684,7 @@ mod tests {
             actions,
             vec![SdkAction::PushPresence {
                 details: "Editing Obby".to_string(),
-                state: "RustudioAndroid".to_string(),
+                state: "MobileStudio".to_string(),
                 start_ms: rpc.session_start_ms,
             }]
         );
@@ -2862,7 +2868,7 @@ mod tests {
             actions,
             vec![SdkAction::PushPresence {
                 details: "Editing City".to_string(),
-                state: "RustudioAndroid".to_string(),
+                state: "MobileStudio".to_string(),
                 start_ms: rpc.session_start_ms,
             }]
         );
@@ -3003,7 +3009,7 @@ mod tests {
             actions,
             vec![SdkAction::PushPresence {
                 details: "Editing Baseplate".to_string(),
-                state: "RustudioAndroid".to_string(),
+                state: "MobileStudio".to_string(),
                 start_ms: rpc.session_start_ms,
             }]
         );
@@ -3092,7 +3098,7 @@ mod tests {
             actions,
             vec![SdkAction::PushPresence {
                 details: "Editing Baseplate".to_string(),
-                state: "RustudioAndroid".to_string(),
+                state: "MobileStudio".to_string(),
                 start_ms: rpc.session_start_ms,
             }]
         );
@@ -3142,7 +3148,7 @@ mod tests {
             actions,
             vec![SdkAction::PushPresence {
                 details: "Editing Parkour".to_string(),
-                state: "RustudioAndroid".to_string(),
+                state: "MobileStudio".to_string(),
                 start_ms: rpc.session_start_ms,
             }]
         );
@@ -3205,7 +3211,7 @@ mod tests {
             actions,
             vec![SdkAction::PushPresence {
                 details: "Editing Lobby".to_string(),
-                state: "RustudioAndroid".to_string(),
+                state: "MobileStudio".to_string(),
                 start_ms: rpc.session_start_ms,
             }]
         );

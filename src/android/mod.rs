@@ -258,7 +258,7 @@ pub fn run(app: AndroidApp) {
     let wgpu_options = crate::offscreen::wgpu_options_with(false, crate::wgpu_setup);
     let options = eframe::NativeOptions {
         renderer: eframe::Renderer::Wgpu,
-        viewport: egui::ViewportBuilder::default().with_title("rustudio").with_app_id("rustudio"),
+        viewport: egui::ViewportBuilder::default().with_title("MobileStudio").with_app_id("rustudio"),
         // Vulkan first, GLES 3 where there is no usable Vulkan driver
         // (offscreen::wgpu_options_with, with Turnip's objects where
         // crate::wgpu_setup made them); switches between AutoVsync and

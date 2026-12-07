@@ -2534,6 +2534,37 @@ impl Editor {
         if refs.is_empty() {
             return;
         }
+        // Mobile selection overlays must not synchronously decode and rasterize
+        // thousands of mesh triangles while dragging a model. Draw bounds instead.
+        // This changes only the editor overlay, never the saved geometry.
+        #[cfg(target_os = "android")]
+        if !self.game.is_playing() && (refs.len() > 32 || refs.iter().any(|r| self.game.scene.get(*r).is_some_and(|sp| sp.mesh_asset.is_some()))) {
+            let mut lo = Vec3::splat(f32::INFINITY);
+            let mut hi = Vec3::splat(f32::NEG_INFINITY);
+            for r in refs {
+                if let Some(sp) = self.game.scene.get(*r) {
+                    for corner in box_corners(&sp.xf, sp.size) {
+                        lo = lo.min(corner);
+                        hi = hi.max(corner);
+                    }
+                }
+            }
+            if lo.is_finite() && hi.is_finite() {
+                // Use the existing projection helper with a world-axis aligned box.
+                let corners = [
+                    Vec3::new(lo.x, lo.y, lo.z), Vec3::new(hi.x, lo.y, lo.z),
+                    Vec3::new(lo.x, hi.y, lo.z), Vec3::new(hi.x, hi.y, lo.z),
+                    Vec3::new(lo.x, lo.y, hi.z), Vec3::new(hi.x, lo.y, hi.z),
+                    Vec3::new(lo.x, hi.y, hi.z), Vec3::new(hi.x, hi.y, hi.z),
+                ];
+                for (a, b) in [(0,1),(0,2),(1,3),(2,3),(4,5),(4,6),(5,7),(6,7),(0,4),(1,5),(2,6),(3,7)] {
+                    if let (Some(pa), Some(pb)) = (self.game.cam.project(rect, corners[a]), self.game.cam.project(rect, corners[b])) {
+                        painter.line_segment([pa, pb], stroke);
+                    }
+                }
+            }
+            return;
+        }
         let vp = self.game.cam.view_proj(rect);
         let reuse = !self.game.is_playing();
         // Nothing the per-part key reads has changed since a cached outline
