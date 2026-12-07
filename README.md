@@ -4,13 +4,11 @@ This A Forked Project
   <img src="assets/icons/rustudio-256.png" width="128" alt="rustudio icon">
 </p>
 
-<h1 align="center">rustudio (Android)</h1>
+<h1 align="center">MobileStudio (Android)</h1>
 
 <p align="center">
   <a href="https://discord.gg/8EX6cpgsRx"><img src="https://img.shields.io/badge/Discord-join%20the%20server-5865F2?logo=discord&logoColor=white" alt="Join the rustudio Discord"></a>
 </p>
-
-> Thanks to https://github.com/rippelz/ for his awesome re work in Pc. please check out his repo and support him too, He is bringing it to iOS https://github.com/rustudio-org/rustudio/
 
 **A native Android Roblox Studio, written in Rust.** Open, edit and save
 Roblox places, press Play and run them with real Luau, physics, characters,
