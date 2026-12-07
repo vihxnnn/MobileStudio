@@ -2,7 +2,6 @@ name: Android APK Build
 
 on:
   push:
-    branches: [main]
     tags: ["v*"]
     paths-ignore:
       - "CHANGELOG.md"
