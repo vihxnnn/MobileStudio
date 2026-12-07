@@ -5,7 +5,7 @@
 <h1 align="center">MobileStudio (Android)</h1>
 
 <p align="center">
-  <a href="https://discord.gg/"><img src="https://img.shields.io/badge/Discord-join%20the%20server-5865F2?logo=discord&logoColor=white" alt="Join the MobileStudio Discord"></a>
+  <a href="https://discord.gg/XQuFyVgYqX"><img src="https://img.shields.io/badge/Discord-join%20the%20server-5865F2?logo=discord&logoColor=white" alt="Join the MobileStudio Discord"></a>
 </p>
 
 **A native Android Roblox Studio, written in Rust.** Open, edit and save
