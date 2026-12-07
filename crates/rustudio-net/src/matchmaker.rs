@@ -168,6 +168,13 @@ pub struct PollBudget {
     pub attempts: u32,
     pub delay_ms: u64,
 }
+impl PollBudget {
+    /// Interactive sessions remain cancellable, rather than failing just because
+    /// a cold server takes longer than the ordinary two-minute poll budget.
+    pub fn interactive() -> Self {
+        Self { attempts: u32::MAX, delay_ms: 1500 }
+    }
+}
 impl Default for PollBudget {
     fn default() -> Self {
         PollBudget {
@@ -341,7 +348,8 @@ impl<'a> Matchmaker<'a> {
             cancel.load(Ordering::Acquire)
         };
         let started = std::time::Instant::now();
-        let total = std::time::Duration::from_secs(120);
+        let persistent = budget.attempts == u32::MAX;
+        let total = if persistent { std::time::Duration::MAX } else { std::time::Duration::from_secs(120) };
         if cancel.load(Ordering::Acquire) {
             return Err(NetError::Other("Cancelled".into()));
         }
@@ -393,7 +401,9 @@ impl<'a> Matchmaker<'a> {
             }
             let (status, text) = match reply {
                 Ok((status, _)) if retryable_http(status) => {
-                    let delay = poll_delay_for(attempt, budget).min(total.saturating_sub(started.elapsed()));
+                    let delay = if status == 429 { std::time::Duration::from_secs(30) }
+                        else { poll_delay_for(attempt, budget).max(std::time::Duration::from_secs(5)) }
+                        .min(total.saturating_sub(started.elapsed()));
                     last = format!("Temporary server error (HTTP {status}); retrying");
                     log::warn!("team-create place {place_id} check {}: HTTP {status}", attempt + 1);
                     log_diag(format!(
@@ -409,7 +419,7 @@ impl<'a> Matchmaker<'a> {
                 }
                 Ok(reply) => reply,
                 Err(err) => {
-                    let delay = poll_delay_for(attempt, budget).min(total.saturating_sub(started.elapsed()));
+                    let delay = poll_delay_for(attempt, budget).max(std::time::Duration::from_secs(5)).min(total.saturating_sub(started.elapsed()));
                     last = "Request timed out or connection failed; retrying".into();
                     log::warn!("team-create place {place_id} check {}: transport error: {err}", attempt + 1);
                     log_diag(format!(
@@ -581,13 +591,13 @@ impl<'a> Matchmaker<'a> {
                 return Err(NetError::Other(reason));
             }
             // Keep the same gameJoinAttemptId while a cold RCC server boots (commonly
-            // 25-55 s). Only rotate once after 60 s if Roblox has still not assigned
+            // 25-55 s). Rotate after 60 s once, then at most every 180 s in interactive mode, if Roblox has still not assigned
             // a real jobId or queuePosition.
             if code == 0
                 && !resp.has_allocated_job()
                 && resp.queue_position.unwrap_or(0) <= 0
                 && attempt_started.elapsed() >= std::time::Duration::from_secs(60)
-                && attempt_rotations < 1
+                && (attempt_rotations < 1 || (persistent && attempt_started.elapsed() >= std::time::Duration::from_secs(180)))
             {
                 attempt_rotations += 1;
                 attempt_id = new_attempt_id();
@@ -928,6 +938,7 @@ mod tests {
     #[test]
     fn poll_budget_default_and_cadence() {
         let budget = PollBudget::default();
+        assert_eq!(PollBudget::interactive().attempts, u32::MAX);
         assert_eq!(budget.attempts, 80);
         assert_eq!(budget.delay_ms, 1500);
 

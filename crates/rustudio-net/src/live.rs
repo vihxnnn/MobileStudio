@@ -53,18 +53,18 @@ const BATCH_SIZE: usize = 512;
 const MAX_FRAME_SIZE: usize = 64 << 20;
 const QUIET_PERIOD: Duration = Duration::from_millis(1500);
 /// Bounded timeout for opening QUIC channels and sending the initial handshake.
-const LANE_SETUP_TIMEOUT: Duration = Duration::from_secs(15);
+const LANE_SETUP_TIMEOUT: Duration = Duration::from_secs(45);
 /// Bounded timeout for reading a new incoming QUIC stream's channel header.
-const HEADER_READ_TIMEOUT: Duration = Duration::from_secs(15);
+const HEADER_READ_TIMEOUT: Duration = Duration::from_secs(45);
 /// Bounded timeout waiting for the server to send NEW_SCHEMA after handshake.
-const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(25);
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(90);
 /// If schema + instances/services arrived and no new instances or substantive
 /// initial data arrive for this long without a completion tag (even if pings /
 /// heartbeats / non-instance packets keep arriving), enter the place cleanly
 /// instead of hanging forever on "Downloading...".
-const RECEIVING_STALL_COMPLETE: Duration = Duration::from_secs(10);
+const RECEIVING_STALL_COMPLETE: Duration = Duration::from_secs(30);
 /// Hard stall timeout when schema arrived but zero instances/services arrived.
-const RECEIVING_HARD_STALL: Duration = Duration::from_secs(30);
+const RECEIVING_HARD_STALL: Duration = Duration::from_secs(120);
 /// Hard cap after Tag(13) arrives so continuous live edits/properties cannot
 /// keep resetting `QUIET_PERIOD` and hang the join modal forever.
 const TAG13_MAX_SETTLE: Duration = Duration::from_secs(5);
@@ -74,8 +74,11 @@ const DIAG_INSTANCE_MILESTONE: usize = 500;
 const DIAG_STALL_LOG_INTERVAL: Duration = Duration::from_secs(5);
 /// Maximum lines retained in the Team Create diagnostic ring buffer.
 pub const DIAG_LOG_CAPACITY: usize = 400;
-/// Maximum total connection attempts for transient connect/handshake stalls.
-const MAX_JOIN_ATTEMPTS: u32 = 3;
+/// Exponential reconnect delay, capped to avoid retry storms on mobile.
+fn join_retry_delay(attempt: u32) -> Duration {
+    Duration::from_secs((1u64 << attempt.saturating_sub(1).min(5)).min(30))
+}
+const SEND_TIMEOUT: Duration = Duration::from_secs(30);
 /// Edits written to the replication stream per 20 ms tick, at most: a
 /// plugin's burst (hundreds of creates, megabytes of Source) goes out over
 /// several ticks, so pings and replication control keep their turn.
@@ -686,85 +689,83 @@ fn prepare_and_run(
         return Ok(());
     }
     let _ = tx.send(LiveEvent::Identity(session.profile.id));
-    let _ = tx.send(LiveEvent::Stage(JoinStage::Matchmaking));
-    let joined = Matchmaker::new(&session)
-        .join_with_progress_cancel_log(
-            universe,
-            place,
-            LiveJoinConsent::user_requested_live_join(),
-            PollBudget::default(),
-            &cancel,
-            &mut |attempt, message| {
-                if attempt > 1 {
-                    let _ = tx.send(LiveEvent::Waiting(attempt, message.to_string()));
-                }
-            },
-            Some(&diag),
-        )
-        .map_err(|error| match error {
-            NetError::Http { status, .. } => {
-                NetError::Other(format!("Team Create request returned HTTP {status}"))
-            }
-            NetError::CannotCollaborate(reason) => {
-                if reason.is_empty() || reason == "unknown" {
-                    NetError::Other("This account cannot collaborate on this universe".into())
-                } else {
-                    NetError::Other(format!("Cannot collaborate on this universe: {reason}"))
-                }
-            }
-            NetError::MatchmakerTimeout => NetError::MatchmakerTimeout,
-            NetError::Other(msg) => NetError::Other(msg),
-            NetError::JoinScript(msg) => {
-                NetError::Other(format!("Invalid Team Create join script: {msg}"))
-            }
-            other => NetError::Other(format!(
-                "Roblox could not prepare this Team Create session ({other})"
-            )),
-        })?;
-    if cancel.load(Ordering::Acquire) {
-        return Ok(());
-    }
-    // Which server instance this is: a place left by its last editor saves
-    // and shuts down, and the next join may land on a new server loaded from
-    // that save (edits of the last moments can be missing there for a while).
-    log::info!(
-        "Team Create server for place {place}: job {}",
-        joined.join.game_id.as_deref().unwrap_or("unknown")
-    );
-    let raw: serde_json::Value = serde_json::from_str(joined.raw.expose())
-        .map_err(|_| NetError::Other("Roblox returned invalid join information".into()))?;
-    let targets = QuicTarget::all_from_join(&joined.join)
-        .map_err(|e| {
-            diag.log_line(format!("Transport target parse failed: {e}"));
-            NetError::Other(format!("Roblox returned unsupported transport information ({e})"))
-        })?;
-    let relay_list = targets
-        .iter()
-        .map(|t| t.relay.to_string())
-        .collect::<Vec<_>>()
-        .join(", ");
-    diag.log_line(format!(
-        "Matchmaker ready: job={} relays=[{relay_list}]",
-        joined.join.game_id.as_deref().unwrap_or("unknown")
-    ));
-    let (sync, ticket) = templates();
-    let hello_bytes = Hello::from_client_ticket(joined.join.client_ticket.expose())
-        .and_then(|hello| hello.encode())
-        .map_err(|_| NetError::Other("Roblox returned an unsupported session ticket".into()))?;
-    let shared_cache = handshake::shared_string_cache_message(&[])?;
-    let sync_bytes = handshake::protocol_sync(&sync, &raw);
-    let ticket_bytes = handshake::submit_ticket(&ticket, &joined.join, &raw);
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .map_err(|_| NetError::Other("Could not start Team Create network runtime".into()))?;
-
     let mut commands = commands;
-    let mut last_error: Option<NetError> = None;
-    for attempt in 1..=MAX_JOIN_ATTEMPTS {
+    let mut attempt: u32 = 1;
+    loop {
+        if cancel.load(Ordering::Acquire) { return Ok(()); }
+        let _ = tx.send(LiveEvent::Stage(JoinStage::Matchmaking));
+        let joined = Matchmaker::new(&session)
+            .join_with_progress_cancel_log(
+                universe,
+                place,
+                LiveJoinConsent::user_requested_live_join(),
+                PollBudget::interactive(),
+                &cancel,
+                &mut |attempt, message| {
+                    if attempt > 1 {
+                        let _ = tx.send(LiveEvent::Waiting(attempt, message.to_string()));
+                    }
+                },
+                Some(&diag),
+            )
+            .map_err(|error| match error {
+                NetError::Http { status, .. } => {
+                    NetError::Other(format!("Team Create request returned HTTP {status}"))
+                }
+                NetError::CannotCollaborate(reason) => {
+                    if reason.is_empty() || reason == "unknown" {
+                        NetError::Other("This account cannot collaborate on this universe".into())
+                    } else {
+                        NetError::Other(format!("Cannot collaborate on this universe: {reason}"))
+                    }
+                }
+                NetError::MatchmakerTimeout => NetError::MatchmakerTimeout,
+                NetError::Other(msg) => NetError::Other(msg),
+                NetError::JoinScript(msg) => {
+                    NetError::Other(format!("Invalid Team Create join script: {msg}"))
+                }
+                other => NetError::Other(format!(
+                    "Roblox could not prepare this Team Create session ({other})"
+                )),
+            })?;
         if cancel.load(Ordering::Acquire) {
             return Ok(());
         }
+        // Which server instance this is: a place left by its last editor saves
+        // and shuts down, and the next join may land on a new server loaded from
+        // that save (edits of the last moments can be missing there for a while).
+        log::info!(
+            "Team Create server for place {place}: job {}",
+            joined.join.game_id.as_deref().unwrap_or("unknown")
+        );
+        let raw: serde_json::Value = serde_json::from_str(joined.raw.expose())
+            .map_err(|_| NetError::Other("Roblox returned invalid join information".into()))?;
+        let targets = QuicTarget::all_from_join(&joined.join)
+            .map_err(|e| {
+                diag.log_line(format!("Transport target parse failed: {e}"));
+                NetError::Other(format!("Roblox returned unsupported transport information ({e})"))
+            })?;
+        let relay_list = targets
+            .iter()
+            .map(|t| t.relay.to_string())
+            .collect::<Vec<_>>()
+            .join(", ");
+        diag.log_line(format!(
+            "Matchmaker ready: job={} relays=[{relay_list}]",
+            joined.join.game_id.as_deref().unwrap_or("unknown")
+        ));
+        let (sync, ticket) = templates();
+        let hello_bytes = Hello::from_client_ticket(joined.join.client_ticket.expose())
+            .and_then(|hello| hello.encode())
+            .map_err(|_| NetError::Other("Roblox returned an unsupported session ticket".into()))?;
+        let shared_cache = handshake::shared_string_cache_message(&[])?;
+        let sync_bytes = handshake::protocol_sync(&sync, &raw);
+        let ticket_bytes = handshake::submit_ticket(&ticket, &joined.join, &raw);
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .map_err(|_| NetError::Other("Could not start Team Create network runtime".into()))?;
+
         let opening = vec![
             hello_bytes.clone(),
             shared_cache.clone(),
@@ -774,7 +775,7 @@ fn prepare_and_run(
             vec![0x8f, 0],
         ];
         diag.log_line(format!(
-            "Session attempt {attempt}/{MAX_JOIN_ATTEMPTS} starting"
+            "Session attempt {attempt} starting (fresh join information)"
         ));
         match runtime.block_on(run(
             place,
@@ -789,36 +790,24 @@ fn prepare_and_run(
             diag.clone(),
         )) {
             Ok(RunOutcome::Finished) => return Ok(()),
-            Ok(RunOutcome::RetryableBeforeReady(err)) if attempt < MAX_JOIN_ATTEMPTS => {
-                let backoff_secs = 1u64 << (attempt - 1);
-                log::warn!(
-                    "Team Create join attempt {attempt}/{MAX_JOIN_ATTEMPTS} stalled/failed (place={place}): {err}; retrying in {backoff_secs}s"
-                );
-                diag.log_line(format!(
-                    "Session attempt {attempt}/{MAX_JOIN_ATTEMPTS} stalled/failed: {err}; retrying in {backoff_secs}s"
-                ));
-                let _ = tx.send(LiveEvent::Waiting(
-                    attempt + 1,
-                    format!("Connection stalled ({err}); retrying in {backoff_secs}s (attempt {}/{MAX_JOIN_ATTEMPTS})…", attempt + 1),
-                ));
-                last_error = Some(NetError::Other(err));
-                let wait_end = Instant::now() + Duration::from_secs(backoff_secs);
+            Ok(RunOutcome::RetryableBeforeReady(err)) => {
+                // Tear down every receive task before starting a new session;
+                // never let an old lane write into the next attempt's model.
+                drop(runtime);
+                let delay = join_retry_delay(attempt);
+                diag.log_line(format!("Session attempt {attempt} failed before ready: {err}; retrying in {}s with fresh join information", delay.as_secs()));
+                let _ = tx.send(LiveEvent::Waiting(attempt.saturating_add(1),
+                    format!("Connection interrupted; reconnecting in {}s (attempt {})…", delay.as_secs(), attempt.saturating_add(1))));
+                let wait_end = Instant::now() + delay;
                 while Instant::now() < wait_end {
-                    if cancel.load(Ordering::Acquire) {
-                        return Ok(());
-                    }
+                    if cancel.load(Ordering::Acquire) { return Ok(()); }
                     std::thread::sleep(Duration::from_millis(50));
                 }
+                attempt = attempt.saturating_add(1);
             }
-            Ok(RunOutcome::RetryableBeforeReady(err)) => {
-                return Err(NetError::Other(err));
-            }
-            Err(err) => {
-                return Err(err);
-            }
+            Err(err) => return Err(err),
         }
     }
-    Err(last_error.unwrap_or_else(|| NetError::Other("The Team Create network session failed".into())))
 }
 
 enum RunOutcome {
@@ -1010,7 +999,7 @@ impl InitialState {
     /// has elapsed since Tag(13) arrived under continuous live edits).
     /// Graceful stall completion: schema + at least some instances/services
     /// arrived, and `last_instance_at` has been quiet for
-    /// RECEIVING_STALL_COMPLETE (10s) without Tag(13) — even if pings,
+    /// RECEIVING_STALL_COMPLETE (30s) without Tag(13) — even if pings,
     /// property changes, or keepalive packets keep arriving.
     fn can_finish(&self, now: Instant) -> bool {
         if !self.schema || self.delivering {
@@ -1692,7 +1681,7 @@ async fn run(
                 }
                 let mut send_err: Option<String> = None;
                 if seen_sync.swap(false, Ordering::AcqRel) {
-                    match tokio::time::timeout(Duration::from_secs(10), rtcio::send(&mut replication, &REP_CONTROL)).await {
+                    match tokio::time::timeout(SEND_TIMEOUT, rtcio::send(&mut replication, &REP_CONTROL)).await {
                         Ok(Ok(())) => control_started = true,
                         Ok(Err(e)) => send_err = Some(format!("The Team Create connection ended while sending control: {e}")),
                         Err(_) => send_err = Some("Team Create send timed out".into()),
@@ -1712,7 +1701,7 @@ async fn run(
                             .map(|schema| initial_stream_request(schema, player));
                         match request {
                             Some(Ok(frame)) => {
-                                match tokio::time::timeout(Duration::from_secs(10), rtcio::send(&mut replication, &frame)).await {
+                                match tokio::time::timeout(SEND_TIMEOUT, rtcio::send(&mut replication, &frame)).await {
                                     Ok(Ok(())) => log::info!("Team Create requested initial terrain streaming (place={place})"),
                                     Ok(Err(e)) => send_err = Some(format!("The Team Create connection ended while requesting terrain: {e}")),
                                     Err(_) => send_err = Some("Team Create send timed out".into()),
@@ -1726,13 +1715,13 @@ async fn run(
                 }
                 if send_err.is_none() && last_ping.elapsed() >= Duration::from_secs(1) {
                     let timestamp = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_micros() as u64;
-                    match tokio::time::timeout(Duration::from_secs(10), rtcio::send(&mut ping, &rtcio::ping_message(timestamp))).await {
+                    match tokio::time::timeout(SEND_TIMEOUT, rtcio::send(&mut ping, &rtcio::ping_message(timestamp))).await {
                         Ok(Ok(())) => {}
                         Ok(Err(e)) => send_err = Some(format!("The Team Create connection ended during keepalive: {e}")),
                         Err(_) => send_err = Some("Team Create keepalive timed out".into()),
                     }
                     if send_err.is_none() && control_started {
-                        match tokio::time::timeout(Duration::from_secs(10), rtcio::send(&mut replication, &REP_CONTROL)).await {
+                        match tokio::time::timeout(SEND_TIMEOUT, rtcio::send(&mut replication, &REP_CONTROL)).await {
                             Ok(Ok(())) => {}
                             Ok(Err(e)) => send_err = Some(format!("The Team Create connection ended during replication keepalive: {e}")),
                             Err(_) => send_err = Some("Team Create keepalive timed out".into()),
@@ -1762,7 +1751,7 @@ async fn run(
                                 if recent.len() == RECENT_EDITS { recent.pop_front(); }
                                 recent.push_back((Instant::now(), format!("{what} ({} bytes)", frame.len())));
                                 log::debug!("Team Create wrote {what} ({} bytes)", frame.len());
-                                match tokio::time::timeout(Duration::from_secs(10), rtcio::send(&mut replication, &frame)).await {
+                                match tokio::time::timeout(SEND_TIMEOUT, rtcio::send(&mut replication, &frame)).await {
                                     Ok(Ok(())) => {}
                                     Ok(Err(e)) => {
                                         send_err = Some(format!("The Team Create connection ended while sending terrain: {e}"));
@@ -1797,7 +1786,7 @@ async fn run(
                                 if recent.len() == RECENT_EDITS { recent.pop_front(); }
                                 recent.push_back((Instant::now(), format!("{what} ({} bytes)", frame.len())));
                                 log::debug!("Team Create wrote {what} ({} bytes)", frame.len());
-                                match tokio::time::timeout(Duration::from_secs(10), rtcio::send(&mut replication, &frame)).await {
+                                match tokio::time::timeout(SEND_TIMEOUT, rtcio::send(&mut replication, &frame)).await {
                                     Ok(Ok(())) => {}
                                     Ok(Err(e)) => {
                                         send_err = Some(format!("The Team Create connection ended while sending edits: {e}"));
@@ -2379,6 +2368,14 @@ mod tests {
     }
 
     #[test]
+    fn mobile_retries_back_off_without_overflow() {
+        assert_eq!(join_retry_delay(1), Duration::from_secs(1));
+        assert_eq!(join_retry_delay(4), Duration::from_secs(8));
+        assert_eq!(join_retry_delay(100), Duration::from_secs(30));
+        assert_eq!(join_retry_delay(u32::MAX), Duration::from_secs(30));
+    }
+
+    #[test]
     fn initial_state_reports_handshake_and_receiving_stall_timeouts() {
         let start = Instant::now();
         let handshake_stalled = InitialState {
@@ -2500,7 +2497,7 @@ mod tests {
         assert!(!has_substantive_initial_data(&ping_ops));
         assert!(!has_substantive_initial_data(&presence_ops));
 
-        for i in 1..=120 {
+        for i in 1..=320 {
             let t = last_inst + Duration::from_millis(i * 100);
             let ops: &[RepOp] = match i % 3 {
                 0 => &ping_ops,
@@ -2527,7 +2524,7 @@ mod tests {
             }
         }
         assert_eq!(state.instances_count, 5_000);
-        assert_eq!(state.packets, 170);
+        assert_eq!(state.packets, 370);
     }
 
     #[test]
