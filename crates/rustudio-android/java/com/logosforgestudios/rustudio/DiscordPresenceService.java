@@ -30,12 +30,15 @@ public class DiscordPresenceService extends Service {
     public static final String ACTION_STOP =
             "com.logosforgestudios.rustudio.action.DISCORD_PRESENCE_STOP";
 
-    private static final String TAG = "RustudioDiscord";
+    private static final String TAG = "MobileStudioDiscord";
     private static final String CHANNEL_ID = "rustudio_discord_presence";
     private static final String CHANNEL_NAME = "MobileStudio Discord Presence";
     private static final String CHANNEL_DESC = "Discord Rich Presence active in background";
     private static final int NOTIFICATION_ID = 0x52534450;
     private static final long NETWORK_NOTIFY_DEBOUNCE_MS = 350L;
+
+    private static volatile boolean foregroundActive = false;
+    public static boolean isForegroundActive() { return foregroundActive; }
 
     private ConnectivityManager connectivityManager = null;
     private ConnectivityManager.NetworkCallback networkCallback = null;
@@ -57,8 +60,12 @@ public class DiscordPresenceService extends Service {
             stopSelf();
             return START_NOT_STICKY;
         }
-        startForegroundSafe();
-        return START_STICKY;
+        // A restarted service cannot recreate the editor-owned Rust SDK worker.
+        if (intent == null || !startForegroundSafe()) {
+            stopSelf();
+            return START_NOT_STICKY;
+        }
+        return START_NOT_STICKY;
     }
 
     @Override
@@ -108,7 +115,7 @@ public class DiscordPresenceService extends Service {
             }
         } catch (Throwable ignored) {
         }
-        builder.setSmallIcon(icon)
+        builder.setSmallIcon(android.R.drawable.stat_notify_sync)
                 .setContentTitle(CHANNEL_NAME)
                 .setContentText(CHANNEL_DESC)
                 .setOngoing(true)
@@ -128,7 +135,7 @@ public class DiscordPresenceService extends Service {
         return builder.build();
     }
 
-    private void startForegroundSafe() {
+    private boolean startForegroundSafe() {
         try {
             ensureNotificationChannel();
             Notification notification = buildNotification();
@@ -141,12 +148,17 @@ public class DiscordPresenceService extends Service {
             } else {
                 startForeground(NOTIFICATION_ID, notification);
             }
+            foregroundActive = true;
+            return true;
         } catch (Throwable t) {
+            foregroundActive = false;
             Log.w(TAG, "Unable to promote DiscordPresenceService to foreground", t);
+            return false;
         }
     }
 
     private void stopForegroundSafe() {
+        foregroundActive = false;
         try {
             stopForeground(STOP_FOREGROUND_REMOVE);
         } catch (Throwable ignored) {

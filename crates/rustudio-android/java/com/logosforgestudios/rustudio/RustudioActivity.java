@@ -790,9 +790,9 @@ public class RustudioActivity extends NativeActivity {
      * active or is disabled/disconnected, so the lightweight foreground keepalive
      * service runs only while needed.
      */
-    public void setDiscordPresenceServiceActive(final boolean active) {
-        if (discordServiceRunning == active) {
-            return;
+    public boolean setDiscordPresenceServiceActive(final boolean active) {
+        if (discordServiceRunning == active && (!active || DiscordPresenceService.isForegroundActive())) {
+            return true;
         }
         discordServiceRunning = active;
         try {
@@ -808,9 +808,11 @@ public class RustudioActivity extends NativeActivity {
                 intent.setAction(DiscordPresenceService.ACTION_STOP);
                 stopService(intent);
             }
+            return true;
         } catch (Throwable t) {
             discordServiceRunning = false;
-            android.util.Log.w("RustudioDiscord", "Failed to update DiscordPresenceService (active=" + active + ")", t);
+            android.util.Log.w("MobileStudioDiscord", "Failed to update DiscordPresenceService (active=" + active + ")", t);
+            return false;
         }
     }
 

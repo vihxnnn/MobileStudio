@@ -405,6 +405,12 @@ mod ffi {
 
     #[repr(C)]
     #[derive(Clone, Copy)]
+    pub struct DiscordActivityAssets {
+        pub opaque: *mut c_void,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
     pub struct DiscordActivityTimestamps {
         pub opaque: *mut c_void,
     }
@@ -591,6 +597,11 @@ mod ffi {
         pub activity_set_details: unsafe extern "C" fn(*mut DiscordActivity, *mut DiscordString),
         pub activity_set_timestamps:
             unsafe extern "C" fn(*mut DiscordActivity, *mut DiscordActivityTimestamps),
+        pub activity_assets_init: Option<unsafe extern "C" fn(*mut DiscordActivityAssets)>,
+        pub activity_assets_drop: Option<unsafe extern "C" fn(*mut DiscordActivityAssets)>,
+        pub activity_assets_large_image: Option<unsafe extern "C" fn(*mut DiscordActivityAssets, *mut DiscordString)>,
+        pub activity_assets_large_text: Option<unsafe extern "C" fn(*mut DiscordActivityAssets, *mut DiscordString)>,
+        pub activity_set_assets: Option<unsafe extern "C" fn(*mut DiscordActivity, *mut DiscordActivityAssets)>,
         pub timestamps_init: unsafe extern "C" fn(*mut DiscordActivityTimestamps),
         pub timestamps_drop: unsafe extern "C" fn(*mut DiscordActivityTimestamps),
         pub timestamps_set_start: unsafe extern "C" fn(*mut DiscordActivityTimestamps, u64),
@@ -694,6 +705,11 @@ mod ffi {
                     activity_set_state: sym(handle, b"Discord_Activity_SetState\0")?,
                     activity_set_details: sym(handle, b"Discord_Activity_SetDetails\0")?,
                     activity_set_timestamps: sym(handle, b"Discord_Activity_SetTimestamps\0")?,
+                    activity_assets_init: sym(handle, b"Discord_ActivityAssets_Init\0"),
+                    activity_assets_drop: sym(handle, b"Discord_ActivityAssets_Drop\0"),
+                    activity_assets_large_image: sym(handle, b"Discord_ActivityAssets_SetLargeImage\0"),
+                    activity_assets_large_text: sym(handle, b"Discord_ActivityAssets_SetLargeText\0"),
+                    activity_set_assets: sym(handle, b"Discord_Activity_SetAssets\0"),
                     timestamps_init: sym(handle, b"Discord_ActivityTimestamps_Init\0")?,
                     timestamps_drop: sym(handle, b"Discord_ActivityTimestamps_Drop\0")?,
                     timestamps_set_start: sym(handle, b"Discord_ActivityTimestamps_SetStart\0")?,
@@ -1984,9 +2000,13 @@ impl DiscordRpc {
 
     #[cfg(target_os = "android")]
     fn sync_android_keepalive_service(should_run: bool) {
-        let prev = ANDROID_SERVICE_ACTIVE.swap(should_run, Ordering::AcqRel);
-        if prev == should_run {
-            return;
+        // Recheck occasionally even after success: Android can stop a service independently.
+        static LAST_CHECK: OnceLock<Mutex<Option<Instant>>> = OnceLock::new();
+        let prev = ANDROID_SERVICE_ACTIVE.load(Ordering::Acquire);
+        if let Ok(mut last) = LAST_CHECK.get_or_init(|| Mutex::new(None)).lock() {
+            if prev == should_run && !should_run { return; }
+            if should_run && last.is_some_and(|t| t.elapsed() < Duration::from_secs(5)) { return; }
+            *last = Some(Instant::now());
         }
         use jni::objects::JValue;
         use jni::{jni_sig, jni_str};
@@ -1994,18 +2014,14 @@ impl DiscordRpc {
             env.call_method(
                 activity,
                 jni_str!("setDiscordPresenceServiceActive"),
-                jni_sig!("(Z)V"),
+                jni_sig!("(Z)Z"),
                 &[JValue::Bool(should_run)],
-            )?;
-            Ok(())
+            )?.z()
         });
-        if let Err(e) = res {
-            log::warn!(
-                "discord_rpc: failed to update Android keepalive service (active={should_run}): {e}"
-            );
-            ANDROID_SERVICE_ACTIVE.store(prev, Ordering::Release);
-        } else {
-            log::info!("discord_rpc: Android background keepalive service active={should_run}");
+        match res {
+            Ok(true) => { ANDROID_SERVICE_ACTIVE.store(should_run, Ordering::Release); }
+            Ok(false) => { ANDROID_SERVICE_ACTIVE.store(false, Ordering::Release); }
+            Err(e) => { log::warn!("discord_rpc: keepalive update failed: {e}"); }
         }
     }
 
@@ -2114,6 +2130,21 @@ impl DiscordRpc {
                             let mut state_str = ffi::DiscordString::from_bytes(&mut state_bytes);
                             (lib.activity_set_state)(&mut act, &mut state_str);
 
+                            // Optional symbols: older SDK builds still get text presence.
+                            if let (Some(init), Some(drop_assets), Some(image), Some(text), Some(set)) = (
+                                lib.activity_assets_init, lib.activity_assets_drop,
+                                lib.activity_assets_large_image, lib.activity_assets_large_text,
+                                lib.activity_set_assets,
+                            ) {
+                                let mut assets = ffi::DiscordActivityAssets { opaque: std::ptr::null_mut() };
+                                init(&mut assets);
+                                let mut key = b"mobilestudio".to_vec();
+                                let mut label = b"MobileStudio | Roblox development on Android".to_vec();
+                                image(&mut assets, &mut ffi::DiscordString::from_bytes(&mut key));
+                                text(&mut assets, &mut ffi::DiscordString::from_bytes(&mut label));
+                                set(&mut act, &mut assets);
+                                drop_assets(&mut assets);
+                            }
                             let mut ts = ffi::DiscordActivityTimestamps {
                                 opaque: std::ptr::null_mut(),
                             };
@@ -2190,6 +2221,10 @@ impl DiscordRpc {
     /// Drives the OAuth2 PKCE + connection state machine and syncs UI state with
     /// the background worker (Android) or desktop stub.
     pub fn tick(&mut self, enabled: bool, place_name: Option<&str>) {
+        self.tick_with_mode(enabled, place_name, false);
+    }
+
+    pub fn tick_with_mode(&mut self, enabled: bool, place_name: Option<&str>, playing: bool) {
         if !enabled {
             if self.active || self.state != AuthState::NotConnected || self.next_reconnect_at.is_some()
             {
@@ -2200,15 +2235,13 @@ impl DiscordRpc {
 
         let details = match place_name.map(str::trim).filter(|s| !s.is_empty()) {
             Some(name) => {
-                let mut s = format!("Editing {name}");
-                if s.len() > 120 {
-                    s.truncate(120);
-                }
+                let action = if playing { "Playtesting" } else { "Editing" };
+                let s: String = format!("{action} {name}").chars().take(120).collect();
                 s
             }
             None => "Browsing Start Page".to_string(),
         };
-        let state = "MobileStudio".to_string();
+        let state = if playing { "Testing a Roblox experience" } else if place_name.is_some() { "" } else { "Ready to create" }.to_string();
 
         #[cfg(target_os = "android")]
         {
