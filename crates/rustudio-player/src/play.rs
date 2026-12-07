@@ -1110,7 +1110,7 @@ impl Game {
     }
 
     pub fn start_play_with_clients(&mut self, mode: RunMode, host: &mut dyn GameHost, clear_output: bool, live_ids: Option<(u64, u64)>, client_count: u8) {
-        if self.play.is_some() {
+        if self.play.is_some() || self.play_starting.is_some() {
             return;
         }
         self.edit_audio.stop_playback();
@@ -1680,6 +1680,13 @@ impl Game {
     }
 
     pub fn stop_play(&mut self, host: &mut dyn GameHost) {
+        // Startup has not replaced the editor document or camera yet.
+        // Dropping the pending worker cancels publication without resetting edit state.
+        if self.play.is_none() && self.play_starting.take().is_some() {
+            self.play_here = None;
+            self.info("Simulation startup cancelled");
+            return;
+        }
         // (a teleport ends this session to start the destination's)
         let teleporting = self.teleport_to.is_some() || std::mem::take(&mut self.quiet_stop);
         if teleporting {

@@ -373,15 +373,9 @@ jobs:
             openssl pkcs12 -export -in /tmp/signing.pem -inkey /tmp/signing.pem \
               -out /tmp/signing.p12 -name rustudio -passout pass:rustudio_ci
             KS_ARGS=(--ks /tmp/signing.p12 --ks-type PKCS12 --ks-pass pass:rustudio_ci --key-pass pass:rustudio_ci)
-          elif [[ "${GITHUB_REF:-}" == refs/tags/v* ]]; then
-            echo "::error::ANDROID_SIGNING_PEM secret is required for release tag builds to preserve in-place APK upgrades"
-            exit 1
           else
-            echo "::warning::ANDROID_SIGNING_PEM not set; signing non-release CI builds with ephemeral test key"
-            keytool -genkeypair -v -keystore /tmp/ci-test.jks -storepass android \
-              -keypass android -alias ci -keyalg RSA -keysize 2048 -validity 365 \
-              -dname "CN=Rustudio CI Test"
-            KS_ARGS=(--ks /tmp/ci-test.jks --ks-pass pass:android --key-pass pass:android)
+            echo "::error::ANDROID_SIGNING_PEM is required for all MobileStudio builds"
+            exit 1
           fi
 
           align_and_sign() {

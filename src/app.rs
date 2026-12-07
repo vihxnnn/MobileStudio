@@ -4571,7 +4571,11 @@ impl Editor {
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
                     ui.spinner();
-                    ui.label("Preparing scripts, physics, and character…");
+                    ui.label(if mode == rustudio_engine::runtime::RunMode::Run {
+                        "Preparing server scripts and physics…"
+                    } else {
+                        "Preparing scripts, physics, and character…"
+                    });
                 });
                 ui.add_space(8.0);
                 if ui.button("Cancel").clicked() {
@@ -7397,7 +7401,9 @@ impl RustudioApp {
     /// Roblox a 886 × 411 unit canvas: the phone layout, 70-unit jump
     /// button, every button on the screen).
     fn play_fills_screen(&self) -> bool {
-        self.ed.ui.play_full && !self.ed.play_full_exit && self.ed.game.play.is_some()
+        self.ed.ui.play_full && !self.ed.play_full_exit
+            && self.ed.game.play.as_ref().is_some_and(|session|
+                session.mode == rustudio_engine::runtime::RunMode::Play)
     }
 
     fn play_full_frame(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, frame_start: Instant, dt: f32) {

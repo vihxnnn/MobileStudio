@@ -214,6 +214,45 @@ mod tests {
     }
 
     #[test]
+    fn run_mode_server_script_and_stop_contract() {
+        for threaded in [false, true] {
+            let mut game = Game::new(None);
+            game.fixed_dt = Some(1.0 / 60.0);
+            let ws = game.doc.workspace().unwrap();
+            game.doc.dom.insert(ws, InstanceBuilder::new("Script").with_name("RunProbe")
+                .with_property("Source", r#"
+                    local rs = game:GetService("RunService")
+                    assert(rs:IsServer() and rs:IsStudio() and rs:IsRunning() and rs:IsRunMode())
+                    assert(not rs:IsClient())
+                    assert(#game:GetService("Players"):GetPlayers() == 0)
+                    local v = Instance.new("IntValue", workspace)
+                    v.Name = "RunProbeValue"
+                    rs.Heartbeat:Connect(function() v.Value += 1 end)
+                "#.to_string()));
+            if threaded {
+                game.start_play_threaded(RunMode::Run, &mut (), false, None);
+            } else {
+                game.start_play(RunMode::Run, &mut (), false, None);
+            }
+            assert!(game.is_playing());
+            assert_eq!(game.play_client_count(), 0);
+            let ctx = egui::Context::default();
+            for _ in 0..10 {
+                game.play_tick(&ctx, 1.0 / 60.0, &mut (), true, false);
+                if let Some(t) = game.play_thread.as_ref() {
+                    t.worker.submit(|_, _| ()).unwrap().recv().unwrap();
+                }
+            }
+            let err = game.run_luau(Side::Server,
+                "assert(workspace.RunProbeValue.Value > 0, 'Heartbeat did not advance')");
+            assert!(err.is_none(), "threaded={threaded}: {err:?}");
+            game.stop_play(&mut ());
+            assert!(!game.is_playing());
+            assert!(game.doc.find_named(ws, "RunProbeValue").is_none());
+        }
+    }
+
+    #[test]
     fn datamodel_shutdown_returns_to_the_edit_document() {
         use rustudio_engine::runtime::security;
         let mut game = Game::new(None);
@@ -561,6 +600,8 @@ pub(crate) struct PendingPlayStart {
     reply: mpsc::Receiver<(Publication, SnapshotSource)>,
     mode: RunMode,
     clear: bool,
+    edit_id: u64,
+    edit_revision: u64,
 }
 
 pub(crate) struct ThreadedPlay {
@@ -977,10 +1018,16 @@ impl Game {
                 return true;
             }
             Err(mpsc::TryRecvError::Disconnected) => {
+                self.play_here = None;
                 self.error("Play worker stopped during startup");
                 return false;
             }
             Ok((startup, source)) => {
+                if self.doc.id != pending.edit_id || self.doc.revision != pending.edit_revision {
+                    self.play_here = None;
+                    self.warn("Place changed during simulation startup; start the simulation again to use the latest edits");
+                    return false;
+                }
                 self.finish_play_threaded_start(pending.worker, startup, source, pending.mode, pending.clear, host);
                 return false;
             }
@@ -1032,10 +1079,13 @@ impl Game {
                 self.push_log(level, text);
             }
         }
-        let mut doc = Document::from_play_dom(self.doc.dom.clone(), self.doc.title.clone());
-        doc.kind = self.doc.kind;
-        doc.path.clone_from(&self.doc.path);
-        doc.cloud.clone_from(&self.doc.cloud);
+        let dom = self.doc.dom.clone();
+        let title = self.doc.title.clone();
+        let kind = self.doc.kind;
+        let path = self.doc.path.clone();
+        let cloud = self.doc.cloud.clone();
+        #[cfg(target_os = "android")]
+        let (edit_id, edit_revision) = (self.doc.id, self.doc.revision);
         let cam = self.cam.clone();
         let account = self.account.play_copy();
         let play_rig = self.play_rig;
@@ -1052,6 +1102,11 @@ impl Game {
         }
 
         let worker = match PlayWorker::spawn(host.play_worker_host(), move |game, worker_host| {
+            // Property sharing and document setup belong on the gameplay thread.
+            let mut doc = Document::from_play_dom(dom, title);
+            doc.kind = kind;
+            doc.path = path;
+            doc.cloud = cloud;
             game.doc = doc;
             game.teleport_to = teleport;
             game.cam = cam;
@@ -1073,6 +1128,12 @@ impl Game {
             Ok(worker) => worker,
             Err(err) => {
                 self.warn(format!("Play worker could not start ({err})"));
+                #[cfg(target_os = "android")]
+                {
+                    self.error("Simulation startup failed; refusing to run on the Android UI thread. Close unused places and retry.");
+                    return;
+                }
+                #[cfg(not(target_os = "android"))]
                 return self.start_play_with_clients(mode, host, clear, live_ids, client_count);
             }
         };
@@ -1088,8 +1149,11 @@ impl Game {
         {
             // Never block android_main (Android's AInputQueue thread) during 5-9s Play startup
             // or InputDispatcher triggers a 5000ms ANR. Poll completion per frame instead.
-            self.info("▶ Starting Play…");
-            self.play_starting = Some(PendingPlayStart { worker, reply, mode, clear });
+            self.info(match mode {
+                RunMode::Run => "▶ Starting Run (server only)…",
+                _ => "▶ Starting Play…",
+            });
+            self.play_starting = Some(PendingPlayStart { worker, reply, mode, clear, edit_id, edit_revision });
             return;
         }
         #[cfg(not(target_os = "android"))]
