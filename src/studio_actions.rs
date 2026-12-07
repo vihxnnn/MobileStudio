@@ -1387,7 +1387,7 @@ impl Editor {
     /// Starts the selected kind of test session (Studio's Play button).
     pub fn start_run(&mut self, t: RunType) {
         use rustudio_engine::runtime::RunMode;
-        if self.game.play.is_some() || !t.available() {
+        if self.game.play.is_some() || self.game.is_starting_play() || !t.available() {
             return;
         }
         self.ui.run_type = t;

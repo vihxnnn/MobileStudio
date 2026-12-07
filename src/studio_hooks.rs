@@ -110,7 +110,7 @@ impl Editor {
     }
 
     pub fn start_play_with_clients(&mut self, mode: RunMode, client_count: u8) {
-        if self.game.is_playing() {
+        if self.game.is_playing() || self.game.is_starting_play() {
             return;
         }
         if self.defer_play_until_loaded(mode) {
@@ -137,7 +137,7 @@ impl Editor {
         // game, taking the first tap). With View > Play Fills the Screen the
         // game takes the whole window from its next frame; at zoom 1 (as
         // play_full_frame sets it).
-        if self.ui.play_full {
+        if self.ui.play_full && mode == RunMode::Play {
             if let Some(ctx) = self.plugins.repaint_context() {
                 let size = ctx.content_rect().size() * ctx.zoom_factor();
                 if size.x > 0.0 && size.y > 0.0 {
@@ -159,7 +159,7 @@ impl Editor {
     }
 
     pub(crate) fn start_plugin_playtest(&mut self, mode: RunMode, args: String, completion: PlaytestCompletion) {
-        if self.game.is_playing() || self.plugins.playtest.is_some() {
+        if self.game.is_playing() || self.game.is_starting_play() || self.plugins.playtest.is_some() {
             let _ = completion.set(Err("A playtest is already running".into()));
             return;
         }
