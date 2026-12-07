@@ -13,7 +13,7 @@ permissions:
 
 concurrency:
   group: mobile-fast-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: false
 
 env:
   CARGO_TERM_COLOR: always
@@ -65,7 +65,7 @@ jobs:
       - name: Cache Cargo & xbuild NDK
         uses: Swatinem/rust-cache@v2
         with:
-          key: android-release-${{ matrix.arch }}
+          key: android-test-v2-${{ matrix.arch }}
           workspaces: ". -> target/x/release/android/${{ matrix.arch }}/cargo"
           cache-directories: |
             ~/.cache/x
@@ -95,7 +95,9 @@ jobs:
 
       - name: Build release APK for ${{ matrix.arch }}
         env:
-          CARGO_PROFILE_RELEASE_LTO: thin
+          CARGO_PROFILE_RELEASE_LTO: "false"
+          CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
+          CARGO_PROFILE_RELEASE_OPT_LEVEL: "2"
         run: |
           set -euo pipefail
           x build -p rustudio-android --platform android --arch "${{ matrix.arch }}" --format apk --release
