@@ -150,7 +150,12 @@ impl crate::app::Editor {
             return Leave::Free;
         }
         let doc = self.game.play_saved_doc().unwrap_or(&self.game.doc);
-        let live = self.live_of_this_document().map(|l| lacking(doc, l));
+        let live = self.live_of_this_document().map(|l| {
+            let mut missing = lacking(doc, l);
+            missing.extend(l.sent.iter().filter(|(at, _)| at.elapsed() <= UNCONFIRMED_WINDOW)
+                .map(|(_, label)| format!("{label} (recently queued; not individually confirmed)")));
+            missing
+        });
         let ended = self.cloud.ended_live.as_ref().filter(|e| e.document_id == doc.id);
         leave_decision(doc.dirty(), live, ended)
     }
@@ -202,7 +207,7 @@ impl crate::app::Editor {
                 format!("● Team Create: connected{}", pending(*n)),
                 if *n == 0 { pal.success } else { pal.warning },
                 if *n == 0 {
-                    "Every edit is on the server; closing needs no save".to_string()
+                    "No known sync failures. Individual edits are not acknowledged; save or keep a backup before closing.".to_string()
                 } else {
                     "Some edits are not on the server (script drafts to commit, or edits that could not be sent); click to view sync details".to_string()
                 },

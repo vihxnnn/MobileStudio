@@ -99,12 +99,19 @@ fn dump_waits() {
         let path = task.path();
         let name = std::fs::read_to_string(path.join("comm")).unwrap_or_default();
         let wait = std::fs::read_to_string(path.join("wchan")).unwrap_or_default();
-        eprintln!(
+        let line = format!(
             "rustudio pending wait: tid={} thread={} wchan={}",
-            task.file_name().to_string_lossy(),
-            name.trim(),
-            wait.trim()
+            task.file_name().to_string_lossy(), name.trim(), wait.trim()
         );
+        eprintln!("{line}");
+        #[cfg(target_os = "android")]
+        {
+            use std::io::Write;
+            let path = rustudio_core::android_dirs::data_dir().join("diagnostics").join("frame-stalls.log");
+            if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+                let _ = writeln!(f, "{line}");
+            }
+        }
     }
 }
 

@@ -1833,7 +1833,8 @@ impl DiscordRpc {
             self.schedule_reconnect(now);
         }
 
-        let has_valid_presence = !details.trim().is_empty() && !state.trim().is_empty();
+        // The secondary activity line is optional. Editing deliberately has none.
+        let has_valid_presence = !details.trim().is_empty();
         if sdk_status == STATUS_READY && cooldown_ok && self.next_reconnect_at.is_none() {
             if !has_valid_presence {
                 self.needs_presence_repush = true;
@@ -2126,9 +2127,13 @@ impl DiscordRpc {
                                 ffi::DiscordString::from_bytes(&mut details_bytes);
                             (lib.activity_set_details)(&mut act, &mut details_str);
 
-                            let mut state_bytes = state.into_bytes();
-                            let mut state_str = ffi::DiscordString::from_bytes(&mut state_bytes);
-                            (lib.activity_set_state)(&mut act, &mut state_str);
+                            // A freshly initialized Activity has no secondary state.
+                            // Do not send an empty string through the SDK setter.
+                            if !state.trim().is_empty() {
+                                let mut state_bytes = state.into_bytes();
+                                let mut state_str = ffi::DiscordString::from_bytes(&mut state_bytes);
+                                (lib.activity_set_state)(&mut act, &mut state_str);
+                            }
 
                             // Optional symbols: older SDK builds still get text presence.
                             if let (Some(init), Some(drop_assets), Some(image), Some(text), Some(set)) = (
@@ -2139,7 +2144,7 @@ impl DiscordRpc {
                                 let mut assets = ffi::DiscordActivityAssets { opaque: std::ptr::null_mut() };
                                 init(&mut assets);
                                 let mut key = b"mobilestudio".to_vec();
-                                let mut label = b"MobileStudio | Roblox development on Android".to_vec();
+                                let mut label = b"MobileStudio".to_vec();
                                 image(&mut assets, &mut ffi::DiscordString::from_bytes(&mut key));
                                 text(&mut assets, &mut ffi::DiscordString::from_bytes(&mut label));
                                 set(&mut act, &mut assets);
@@ -2635,6 +2640,19 @@ mod tests {
             start_ms: rpc.session_start_ms,
         }));
         assert!(rpc.take_notice().is_none());
+    }
+
+    #[test]
+    fn editing_presence_without_secondary_line_is_sent_after_mode_change() {
+        let mut rpc = DiscordRpc::default();
+        let now = Instant::now();
+        let unix = 1_700_000_000u64;
+        let tokens = valid_tokens(unix);
+        rpc.bootstrapped_tokens = true;
+        rpc.step_state_machine(now, unix, STATUS_READY, "Playtesting Map Making", "Testing a Roblox experience", &tokens);
+        rpc.shared.lock().unwrap().rp_succeeded = true;
+        let actions = rpc.step_state_machine(now + Duration::from_secs(1), unix + 1, STATUS_READY, "Editing Map Making", "", &tokens);
+        assert!(actions.iter().any(|action| matches!(action, SdkAction::PushPresence { details, state, .. } if details == "Editing Map Making" && state.is_empty())));
     }
 
     #[test]

@@ -833,10 +833,10 @@ pub enum Priority {
 
 /// Preloads downloading at once while `Needed` jobs are queued, out of
 /// [`MAX_ASSET_DOWNLOADS`]: the rest of the slots stay free for what is needed now.
-pub const MAX_PRELOAD_DOWNLOADS: usize = 4;
+pub const MAX_PRELOAD_DOWNLOADS: usize = if cfg!(target_os = "android") { 1 } else { 4 };
 
 /// Preloads downloading at once when no `Needed` jobs are queued.
-pub const MAX_PRELOAD_DOWNLOADS_IDLE: usize = 6;
+pub const MAX_PRELOAD_DOWNLOADS_IDLE: usize = if cfg!(target_os = "android") { 2 } else { 6 };
 
 /// Number of `Needed` jobs popped before granting one `Preload` slot under contention.
 const NEEDED_PER_PRELOAD: usize = 3;
@@ -1159,7 +1159,8 @@ fn write_cache(a: AssetRef, bytes: &[u8]) {
     let _ = write_cache_result(a, bytes);
 }
 
-const MAX_ASSET_DOWNLOADS: usize = 12;
+// Limit mobile download/decode pressure and leave bandwidth for live editing.
+const MAX_ASSET_DOWNLOADS: usize = if cfg!(target_os = "android") { 4 } else { 12 };
 const ASSET_BACKOFF: [Duration; 4] = [
     Duration::from_secs(1),
     Duration::from_secs(2),

@@ -2853,8 +2853,16 @@ impl Editor {
             match out {
                 DialogOut::None => self.props.color_dialog = Some(d),
                 DialogOut::Changed(c) => {
-                    for (r, old) in &d.originals {
-                        self.game.doc.set_prop_live(*r, ustr(&d.prop), make_val(old, c));
+                    // Live sessions should not replicate every intermediate picker value.
+                    // Large Android selections likewise preview in the dialog only.
+                    // The OK branch commits the final color as one undoable edit.
+                    let defer_preview = self.live_session_open()
+                        || (cfg!(target_os = "android") && d.originals.len() > 128);
+                    if !defer_preview {
+                        for (r, old) in &d.originals {
+                            self.game.doc.set_prop_live(*r, ustr(&d.prop), make_val(old, c));
+                        }
+                        d.preview_applied = true;
                     }
                     self.props.color_dialog = Some(d);
                 }
@@ -2867,6 +2875,11 @@ impl Editor {
                     let mut changes: Vec<(Ref, rbx_dom_weak::Ustr, Option<Variant>, Variant)> = Vec::new();
                     for (r, old) in &d.originals {
                         let prev = if self.props.color_dialog_was_unset.contains(r) { None } else { Some(old.clone()) };
+                        if !d.preview_applied && !self.game.doc.dom.get_by_ref(*r)
+                            .is_some_and(|inst| inst.properties.get(&prop_u) == prev.as_ref()) {
+                            self.warn("Color target changed or was deleted while the picker was open; skipped.");
+                            continue;
+                        }
                         changes.push((*r, prop_u, prev, make_val(old, d.rgb)));
                         if attr_key.is_none()
                             && d.prop == "Color"
@@ -2886,7 +2899,7 @@ impl Editor {
                 }
                 DialogOut::Cancel => {
                     let prop_u = ustr(&d.prop);
-                    for (r, old) in &d.originals {
+                    for (r, old) in d.originals.iter().filter(|_| d.preview_applied) {
                         if self.props.color_dialog_was_unset.contains(r) {
                             if let Some(inst) = self.game.doc.dom.get_by_ref_mut(*r) {
                                 inst.properties.remove(&prop_u);
@@ -2918,10 +2931,7 @@ impl Editor {
             };
             match out {
                 ColorSeqOut::None => self.props.color_seq_dialog = Some(d),
-                ColorSeqOut::Changed(seq) => {
-                    for (r, old) in &d.originals {
-                        self.game.doc.set_prop_live(*r, ustr(&d.prop), make_val(old, &seq));
-                    }
+                ColorSeqOut::Changed(_) => {
                     self.props.color_seq_dialog = Some(d);
                 }
                 ColorSeqOut::Ok(seq) => {
@@ -2933,11 +2943,16 @@ impl Editor {
                     let changes: Vec<_> = d
                         .originals
                         .iter()
-                        .map(|(r, old)| {
+                        .filter_map(|(r, old)| {
                             let prev = if self.props.color_seq_was_unset.contains(r) { None } else { Some(old.clone()) };
-                            (*r, prop_u, prev, make_val(old, &seq))
+                            let inst = self.game.doc.dom.get_by_ref(*r)?;
+                            if inst.properties.get(&prop_u) != prev.as_ref() { return None; }
+                            Some((*r, prop_u, prev, make_val(old, &seq)))
                         })
                         .collect();
+                    if changes.len() != d.originals.len() {
+                        self.warn("Some sequence targets changed or were deleted while the picker was open; those targets were skipped.");
+                    }
                     for (r, n, _, v) in &changes {
                         self.game.doc.set_prop_live(*r, *n, v.clone());
                     }
@@ -2945,17 +2960,6 @@ impl Editor {
                     self.props.color_seq_was_unset.clear();
                 }
                 ColorSeqOut::Cancel => {
-                    let prop_u = ustr(&d.prop);
-                    for (r, old) in &d.originals {
-                        if self.props.color_seq_was_unset.contains(r) {
-                            if let Some(inst) = self.game.doc.dom.get_by_ref_mut(*r) {
-                                inst.properties.remove(&prop_u);
-                                self.game.doc.mark_prop(*r, prop_u);
-                            }
-                        } else {
-                            self.game.doc.set_prop_live(*r, prop_u, old.clone());
-                        }
-                    }
                     self.props.color_seq_was_unset.clear();
                 }
             }
@@ -2977,10 +2981,7 @@ impl Editor {
             };
             match out {
                 NumberSeqOut::None => self.props.number_seq_dialog = Some(d),
-                NumberSeqOut::Changed(seq) => {
-                    for (r, old) in &d.originals {
-                        self.game.doc.set_prop_live(*r, ustr(&d.prop), make_val(old, &seq));
-                    }
+                NumberSeqOut::Changed(_) => {
                     self.props.number_seq_dialog = Some(d);
                 }
                 NumberSeqOut::Ok(seq) => {
@@ -2992,11 +2993,16 @@ impl Editor {
                     let changes: Vec<_> = d
                         .originals
                         .iter()
-                        .map(|(r, old)| {
+                        .filter_map(|(r, old)| {
                             let prev = if self.props.number_seq_was_unset.contains(r) { None } else { Some(old.clone()) };
-                            (*r, prop_u, prev, make_val(old, &seq))
+                            let inst = self.game.doc.dom.get_by_ref(*r)?;
+                            if inst.properties.get(&prop_u) != prev.as_ref() { return None; }
+                            Some((*r, prop_u, prev, make_val(old, &seq)))
                         })
                         .collect();
+                    if changes.len() != d.originals.len() {
+                        self.warn("Some sequence targets changed or were deleted while the picker was open; those targets were skipped.");
+                    }
                     for (r, n, _, v) in &changes {
                         self.game.doc.set_prop_live(*r, *n, v.clone());
                     }
@@ -3004,17 +3010,6 @@ impl Editor {
                     self.props.number_seq_was_unset.clear();
                 }
                 NumberSeqOut::Cancel => {
-                    let prop_u = ustr(&d.prop);
-                    for (r, old) in &d.originals {
-                        if self.props.number_seq_was_unset.contains(r) {
-                            if let Some(inst) = self.game.doc.dom.get_by_ref_mut(*r) {
-                                inst.properties.remove(&prop_u);
-                                self.game.doc.mark_prop(*r, prop_u);
-                            }
-                        } else {
-                            self.game.doc.set_prop_live(*r, prop_u, old.clone());
-                        }
-                    }
                     self.props.number_seq_was_unset.clear();
                 }
             }

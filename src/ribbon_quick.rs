@@ -196,7 +196,11 @@ impl Editor {
                     .into_iter()
                     .map(|r| (r, ustr("Color"), Variant::Color3uint8(Color3uint8::new(rgb[0], rgb[1], rgb[2]))))
                     .collect();
+                let started = std::time::Instant::now();
                 self.game.doc.set_props("Set Color", edits, None);
+                if started.elapsed() >= std::time::Duration::from_millis(100) {
+                    log::warn!("MobileStudio model color commit took {:?}", started.elapsed());
+                }
             }
             BrickPick::MoreColors => {
                 let rgb = current.map(rustudio_render::scene::brick_rgb).unwrap_or([163, 162, 165]);
