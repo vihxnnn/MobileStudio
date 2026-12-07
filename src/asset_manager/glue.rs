@@ -330,8 +330,9 @@ impl Editor {
             .set_title("Import Assets")
             .add_filter(
                 "All Supported Assets",
-                &["png", "jpg", "jpeg", "bmp", "tga", "mp3", "ogg", "wav", "flac", "rbxm", "rbxmx", "fbx", "obj", "gltf", "glb"],
+                &["png", "jpg", "jpeg", "bmp", "tga", "mp3", "ogg", "wav", "flac", "rbxm", "rbxmx", "fbx", "obj", "gltf", "glb", "csv"],
             )
+            .add_filter("External mesh ID mapping", &["csv"])
             .add_filter("Images", &["png", "jpg", "jpeg", "bmp", "tga"])
             .add_filter("Audio", &["mp3", "ogg", "wav", "flac"])
             .add_filter("Models, Animations & Meshes", &["rbxm", "rbxmx", "fbx", "obj", "gltf", "glb"]);
@@ -340,12 +341,25 @@ impl Editor {
 
     /// Called by `poll_file_dialogs` when the multi-file import dialog finishes.
     pub fn asset_manager_import_files(&mut self, paths: Vec<PathBuf>) {
+        let mut had_mapping = false;
+        for path in &paths {
+            if path.extension().and_then(|s| s.to_str()).is_some_and(|s| s.eq_ignore_ascii_case("csv")) {
+                had_mapping = true;
+                match std::fs::read_to_string(path).map_err(|e| e.to_string()).and_then(|text| super::api::mapping_ids(&text)) {
+                    Ok(ids) => {
+                        self.asset_manager.navigate(Scope::MyInventory { folder: None });
+                        self.asset_manager.import_mesh_mapping(ids);
+                    }
+                    Err(e) => self.error(format!("Mesh mapping import: {e}")),
+                }
+            }
+        }
         let items: Vec<_> = paths
             .iter()
             .filter_map(|p| super::api::classify_import_file(p))
             .collect();
         if items.is_empty() {
-            if !paths.is_empty() {
+            if !paths.is_empty() && !had_mapping {
                 self.error("None of the selected files are supported Roblox asset formats.");
             }
             return;

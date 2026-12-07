@@ -448,6 +448,7 @@ pub struct Persist {
     pub folders: Vec<Folder>,
     pub hidden_groups: HashSet<u64>,
     pub recent_uploads: Vec<AssetEntry>,
+    pub external_meshes: Vec<AssetEntry>,
     pub next_folder_seq: u64,
 }
 
@@ -468,6 +469,7 @@ impl Default for Persist {
             folders: Vec::new(),
             hidden_groups: HashSet::new(),
             recent_uploads: Vec::new(),
+            external_meshes: Vec::new(),
             next_folder_seq: 1,
         }
     }
@@ -477,7 +479,7 @@ impl Default for Persist {
 #[derive(Debug, Clone, Default)]
 pub struct InventoryCache {
     pub items: Vec<AssetEntry>,
-    pub cursors: HashMap<(AssetKind, bool), Option<String>>,
+    pub cursors: HashMap<(AssetKind, bool, bool), Option<String>>,
     pub loading: bool,
     pub error: Option<Failure>,
     pub loaded: bool,
@@ -510,9 +512,10 @@ pub enum Msg {
         root: String,
         append: bool,
         items: Vec<AssetEntry>,
-        cursors: HashMap<(AssetKind, bool), Option<String>>,
+        cursors: HashMap<(AssetKind, bool, bool), Option<String>>,
         error: Option<Failure>,
     },
+    ExternalMeshes { user_id: u64, entries: Vec<AssetEntry>, skipped: usize },
     LookupAsset {
         id: u64,
         result: Result<Option<AssetEntry>, Failure>,
@@ -1086,6 +1089,18 @@ impl AssetManager {
         });
     }
 
+    pub fn import_mesh_mapping(&mut self, ids: Vec<u64>) {
+        if !self.signed_in { self.log.push((true, "Sign in before importing a mesh mapping".into())); return; }
+        let user_id = self.user_id;
+        let cancel = self.cancel.clone();
+        self.log.push((false, format!("Verifying {} external mesh IDs...", ids.len())));
+        self.pool.spawn(move |h| {
+            if h.user_id() != user_id { return None; }
+            let (entries, skipped) = api::verify_mapping(h, &ids, &|| cancel.load(Ordering::Relaxed));
+            Some(Msg::ExternalMeshes { user_id, entries, skipped })
+        });
+    }
+
     pub fn lookup_asset_id(&mut self, id: u64) {
         if id == 0 || !self.signed_in || self.lookup_cache.contains_key(&id) || !self.lookup_inflight.insert(id) {
             return;
@@ -1178,6 +1193,16 @@ impl AssetManager {
                         if seen.insert(item.id) {
                             cache.items.push(item);
                         }
+                    }
+                }
+                Msg::ExternalMeshes { user_id, entries, skipped } => {
+                    if self.signed_in && self.user_id == user_id {
+                        let count = entries.len();
+                        let ids: HashSet<u64> = entries.iter().map(|a| a.id).collect();
+                        self.persist.external_meshes.retain(|a| !ids.contains(&a.id));
+                        self.persist.external_meshes.extend(entries);
+                        self.log.push((skipped > 0, format!("External meshes: {count} verified, {skipped} unavailable or not owned; retry CSV for missing entries")));
+                        self.mark_dirty();
                     }
                 }
                 Msg::LookupAsset { id, result } => {
@@ -1501,8 +1526,12 @@ impl AssetManager {
             Scope::Experience => self.experience_assets.clone(),
             Scope::RecentUploads => self.persist.recent_uploads.clone(),
             Scope::MyInventory { folder } => {
-                let items = self.inventories.get("user").map(|c| c.items.as_slice()).unwrap_or(&[]);
-                filter_by_folder(items, folder.as_deref(), &self.persist.folders)
+                let mut items = self.inventories.get("user").map(|c| c.items.clone()).unwrap_or_default();
+                let mut seen: HashSet<u64> = items.iter().map(|a| a.id).collect();
+                if self.signed_in {
+                    items.extend(self.persist.external_meshes.iter().filter(|a| a.creator_id == self.user_id && seen.insert(a.id)).cloned());
+                }
+                filter_by_folder(&items, folder.as_deref(), &self.persist.folders)
             }
             Scope::Group { group_id, folder } => {
                 let key = format!("group:{group_id}");
@@ -1581,6 +1610,9 @@ impl AssetManager {
         }
         if let Some(e) = self.persist.recent_uploads.iter().find(|a| a.id == id) {
             return Some(e.clone());
+        }
+        if self.signed_in {
+            if let Some(e) = self.persist.external_meshes.iter().find(|a| a.id == id && a.creator_id == self.user_id) { return Some(e.clone()); }
         }
         for cache in self.inventories.values() {
             if let Some(e) = cache.items.iter().find(|a| a.id == id) {

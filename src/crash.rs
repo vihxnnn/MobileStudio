@@ -239,7 +239,7 @@ impl CrashContext {
 
     fn format_static_header(&self) -> String {
         format!(
-            "App: Rustudio {} ({})\nTarget: {}/{} ({})\nPID: {}\nGPU: {}\n{}\n",
+            "App: MobileStudio {} ({})\nTarget: {}/{} ({})\nPID: {}\nGPU: {}\n{}\n",
             self.app_version,
             self.git_commit,
             self.target_os,
@@ -458,7 +458,7 @@ pub fn snapshot_context() -> CrashContext {
 pub fn build_live_diagnostic_report() -> String {
     let ctx = snapshot_context();
     let mut out = String::with_capacity(8192);
-    out.push_str("=== Rustudio Live Diagnostic Report ===\n");
+    out.push_str("=== MobileStudio Live Diagnostic Report ===\n");
     out.push_str(&format!("Timestamp: {}\n", stamp_human()));
     out.push_str(&ctx.format_static_header());
     out.push_str(&format!("Args: {}\n", args_line()));
@@ -541,7 +541,7 @@ pub fn install() {
             let ctx = snapshot_context();
 
             let mut body = String::with_capacity(16 * 1024);
-            body.push_str("=== Rustudio Crash Report ===\n");
+            body.push_str("=== MobileStudio Crash Report ===\n");
             body.push_str("Crash Type: Rust Panic\n");
             body.push_str(&format!("Timestamp: {}\n", stamp_human()));
             body.push_str(&ctx.format_static_header());
@@ -718,7 +718,7 @@ extern "C" fn on_signal(sig: libc::c_int, info: *mut libc::siginfo_t, _ctx: *mut
                     0o644,
                 );
                 if fd >= 0 {
-                    write_all_fd(fd, b"=== Rustudio Native Signal Crash Tombstone ===\n");
+                    write_all_fd(fd, b"=== MobileStudio Native Signal Crash Tombstone ===\n");
                     write_all_fd(fd, b"Crash Type: Native Signal\n");
                     write_all_fd(fd, b"Signal: ");
                     write_all_fd(fd, sig_name(sig));
@@ -927,7 +927,7 @@ pub fn record_fatal_message(kind: &str, message: &str) {
     }
     if !WRITTEN.swap(true, Ordering::SeqCst) {
         let body = format!(
-            "=== Rustudio Fatal Error Report ===\nTimestamp: {}\nKind: {kind}\nMessage: {message}\n",
+            "=== MobileStudio Fatal Error Report ===\nTimestamp: {}\nKind: {kind}\nMessage: {message}\n",
             stamp_human()
         );
         let _ = write_pending_panic_report(&body);

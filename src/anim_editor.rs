@@ -4710,7 +4710,7 @@ impl Editor {
             asset_type,
             target_refs: refs,
             name: default_name,
-            description: format!("Published from Rustudio ({asset_type})"),
+            description: format!("Published from MobileStudio ({asset_type})"),
             creator_group_id: None,
             groups,
             groups_loading,
@@ -9479,7 +9479,7 @@ impl Editor {
                         );
                         ui.add_space(4.0);
                         ui.label(
-                            egui::RichText::new("Rustudio will use its built-in Animation Editor & Avatar tools for now. Connect to the internet and tap Retry to download the official plugins.")
+                            egui::RichText::new("MobileStudio will use its built-in Animation Editor & Avatar tools for now. Connect to the internet and tap Retry to download the official plugins.")
                                 .small()
                                 .color(anim_pal().text_dim),
                         );
