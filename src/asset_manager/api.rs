@@ -49,7 +49,7 @@ pub fn fetch_inventory_first_page(
     h: &dyn Http,
     group_id: Option<u64>,
     cancel: &dyn Fn() -> bool,
-) -> (Vec<AssetEntry>, HashMap<(AssetKind, bool), Option<String>>, Option<Failure>) {
+) -> (Vec<AssetEntry>, HashMap<(AssetKind, bool, bool), Option<String>>, Option<Failure>) {
     let mut items = Vec::new();
     let mut seen = HashSet::new();
     let mut cursors = HashMap::new();
@@ -77,7 +77,7 @@ pub fn fetch_inventory_first_page(
             };
             match tb_api::fetch_page(h, &req, None, cancel) {
                 Ok(page) => {
-                    cursors.insert((kind, is_creation), page.next);
+                    cursors.insert((kind, is_creation, false), page.next);
                     for a in &page.assets {
                         if seen.insert(a.id) {
                             items.push(AssetEntry::from_toolbox_asset(a, kind, is_creation));
@@ -95,6 +95,14 @@ pub fn fetch_inventory_first_page(
         }
     }
 
+    // Raw Mesh (type 4) is distinct from MeshPart (type 40).
+    match fetch_raw_mesh_page(h, group_id, None, cancel) {
+        Ok((entries, next)) => {
+            cursors.insert((AssetKind::MeshPart, true, true), next);
+            items.extend(entries.into_iter().filter(|a| seen.insert(a.id)));
+        }
+        Err(e) => { if first_err.is_none() { first_err = Some(e); } }
+    }
     let err = if items.is_empty() { first_err } else { None };
     (items, cursors, err)
 }
@@ -103,16 +111,26 @@ pub fn fetch_inventory_first_page(
 pub fn fetch_inventory_next_page(
     h: &dyn Http,
     group_id: Option<u64>,
-    prev_cursors: &HashMap<(AssetKind, bool), Option<String>>,
+    prev_cursors: &HashMap<(AssetKind, bool, bool), Option<String>>,
     cancel: &dyn Fn() -> bool,
-) -> (Vec<AssetEntry>, HashMap<(AssetKind, bool), Option<String>>, Option<Failure>) {
+) -> (Vec<AssetEntry>, HashMap<(AssetKind, bool, bool), Option<String>>, Option<Failure>) {
     let mut items = Vec::new();
     let mut seen = HashSet::new();
     let mut next_cursors = prev_cursors.clone();
     let mut first_err = None;
 
-    for (&(kind, is_creation), cursor) in prev_cursors {
+    for (&(kind, is_creation, raw_mesh), cursor) in prev_cursors {
         let Some(cur) = cursor.as_deref() else { continue };
+        if raw_mesh {
+            match fetch_raw_mesh_page(h, group_id, Some(cur), cancel) {
+                Ok((entries, next)) => {
+                    next_cursors.insert((kind, is_creation, true), next);
+                    items.extend(entries.into_iter().filter(|a| seen.insert(a.id)));
+                }
+                Err(e) => { if first_err.is_none() { first_err = Some(e); } }
+            }
+            continue;
+        }
         let Some(tb_kind) = kind.to_toolbox_kind() else { continue };
         if cancel() {
             return (items, next_cursors, Some(Failure::Cancelled));
@@ -132,7 +150,7 @@ pub fn fetch_inventory_next_page(
         };
         match tb_api::fetch_page(h, &req, Some(cur), cancel) {
             Ok(page) => {
-                next_cursors.insert((kind, is_creation), page.next);
+                next_cursors.insert((kind, is_creation, false), page.next);
                 for a in &page.assets {
                     if seen.insert(a.id) {
                         items.push(AssetEntry::from_toolbox_asset(a, kind, is_creation));
@@ -140,7 +158,7 @@ pub fn fetch_inventory_next_page(
                 }
             }
             Err(e) => {
-                next_cursors.insert((kind, is_creation), None);
+                // Keep the cursor so a transient failure can be retried.
                 if first_err.is_none() {
                     first_err = Some(e);
                 }
@@ -150,6 +168,55 @@ pub fn fetch_inventory_next_page(
 
     let err = if items.is_empty() { first_err } else { None };
     (items, next_cursors, err)
+}
+
+/// Supplemental listing for raw Mesh creations; keep independent pagination.
+fn fetch_raw_mesh_page(h: &dyn Http, group_id: Option<u64>, cursor: Option<&str>, cancel: &dyn Fn() -> bool)
+    -> Result<(Vec<AssetEntry>, Option<String>), Failure> {
+    let owner = match group_id { Some(g) => format!("group/{g}"), None => format!("user/{}", h.user_id()) };
+    let mut url = format!("https://apis.roblox.com/toolbox-service/v1/creations/{owner}/Mesh?limit=25&separateModelsAndPackages=true");
+    if let Some(c) = cursor { url.push_str(&format!("&cursor={}", tb_api::enc(c))); }
+    let v = tb_api::get_json(h, &url, cancel)?;
+    if !v.get("data").is_some_and(|d| d.is_array()) {
+        return Err(Failure::Other("Raw Mesh listing unavailable; use CSV import".into()));
+    }
+    let page = crate::toolbox::model::parse_id_list(&v);
+    let details = tb_api::fetch_details(h, &page.ids, cancel)?;
+    let entries = details.iter().filter(|a| matches!(a.type_id, 4 | 40) && a.creator.id == group_id.unwrap_or_else(|| h.user_id()) && a.creator.kind == (if group_id.is_some() { 2 } else { 1 }))
+        .map(|a| AssetEntry::from_toolbox_asset(a, AssetKind::MeshPart, true)).collect();
+    Ok((entries, page.next))
+}
+
+/// Read only the new_id column from the uploader's numeric mapping CSV.
+pub fn mapping_ids(text: &str) -> Result<Vec<u64>, String> {
+    let mut lines = text.lines();
+    let header = lines.next().ok_or("Empty mapping CSV")?.trim_start_matches('\u{feff}');
+    let col = header.split(',').position(|s| s.trim() == "new_id").ok_or("Missing new_id column")?;
+    let mut ids = Vec::new();
+    let mut seen = HashSet::new();
+    for line in lines {
+        if let Some(id) = line.split(',').nth(col).and_then(|s| s.trim().parse::<u64>().ok()).filter(|id| *id > 0) {
+            if seen.insert(id) { ids.push(id); }
+        }
+    }
+    if ids.is_empty() { return Err("No valid new asset IDs in mapping".into()); }
+    Ok(ids)
+}
+
+/// Never label unverified or other creators' assets as personal creations.
+pub fn verify_mapping(h: &dyn Http, ids: &[u64], cancel: &dyn Fn() -> bool) -> (Vec<AssetEntry>, usize) {
+    let mut entries = Vec::new();
+    for batch in ids.chunks(30) {
+        if cancel() { break; }
+        if let Ok(assets) = tb_api::fetch_details(h, batch, cancel) {
+            entries.extend(assets.iter().filter(|a| batch.contains(&a.id) && matches!(a.type_id, 4 | 40) && a.creator.id == h.user_id() && a.creator.kind == 1)
+                .map(|a| AssetEntry::from_toolbox_asset(a, AssetKind::MeshPart, true)));
+        }
+    }
+    let mut seen = HashSet::new();
+    entries.retain(|a| seen.insert(a.id));
+    let skipped = ids.len().saturating_sub(entries.len());
+    (entries, skipped)
 }
 
 /// Looks up a single asset by numeric ID.
@@ -262,4 +329,14 @@ pub fn upload_import_item(
         &bytes,
     )
     .map_err(|e| e.0)
+}
+
+#[cfg(test)]
+mod external_mesh_tests {
+    use super::mapping_ids;
+    #[test]
+    fn mapping_reads_new_ids_only_and_deduplicates() {
+        assert_eq!(mapping_ids("old_id,new_id\r\n1,117210717766942\r\n2,117210717766942\r\n3,99\n4,bad\n").unwrap(), vec![117210717766942, 99]);
+        assert!(mapping_ids("old_id\n123").is_err());
+    }
 }

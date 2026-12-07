@@ -404,7 +404,7 @@ pub fn list_url(r: &ListReq, user_id: u64, cursor: Option<&str>) -> String {
                 push_cursor(&mut u, cursor);
                 u
             } else {
-                let mut u = format!("{tb}/v1/inventory/user/{user_id}/{}?keyword={q}&sortType=Relevance&limit={PAGE_SIZE}&includeOnlyVerifiedCreators=true&querySource=0&tags=&uiSortIntent=Relevance&excludeGroupCreations=true&originalUserQuery={q}&originalCorrection=", r.kind.api());
+                let mut u = format!("{tb}/v1/inventory/user/{user_id}/{}?keyword={q}&sortType=Relevance&limit={PAGE_SIZE}&includeOnlyVerifiedCreators=false&querySource=0&tags=&uiSortIntent=Relevance&excludeGroupCreations=true&originalUserQuery={q}&originalCorrection=", r.kind.api());
                 push_cursor(&mut u, cursor);
                 u
             }

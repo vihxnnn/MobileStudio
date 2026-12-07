@@ -9236,11 +9236,11 @@ pub(crate) fn materialize_local_assets_for_publish_with_dir(
             .filter(|s| !s.is_empty())
             .unwrap_or("ImportedAsset");
         let upload_res = if *kind == "Image" {
-            api.upload_image(display_name, "Uploaded from Rustudio", group_id, filename, mime, &payload)
+            api.upload_image(display_name, "Uploaded from MobileStudio", group_id, filename, mime, &payload)
         } else if *kind == "Mesh" {
-            api.upload_mesh(display_name, "Uploaded from Rustudio", group_id, &payload)
+            api.upload_mesh(display_name, "Uploaded from MobileStudio", group_id, &payload)
         } else {
-            api.upload_asset(kind, display_name, "Uploaded from Rustudio", group_id, filename, mime, &payload)
+            api.upload_asset(kind, display_name, "Uploaded from MobileStudio", group_id, filename, mime, &payload)
         };
         match upload_res {
             Ok(asset_id) => {

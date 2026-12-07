@@ -125,7 +125,7 @@ impl JoinProgress {
             "In progress".into()
         };
         let mut out = String::new();
-        out.push_str("=== Rustudio Team Create Diagnostic Log ===
+        out.push_str("=== MobileStudio Team Create Diagnostic Log ===
 ");
         out.push_str(&format!("Place ID: {}
 ", self.place));

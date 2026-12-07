@@ -18,6 +18,7 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: always
+  MOBILESTUDIO_DISCORD_APP_ID: ${{ vars.MOBILESTUDIO_DISCORD_APP_ID }}
   XBUILD_REV: e67b501cbe0e9ca5436c223aa7ec0fe5e27544d1
 
 jobs:
@@ -27,6 +28,15 @@ jobs:
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
+
+      - name: Configure MobileStudio Discord application
+        run: |
+          set -euo pipefail
+          if [ -n "${MOBILESTUDIO_DISCORD_APP_ID:-}" ]; then
+            [[ "$MOBILESTUDIO_DISCORD_APP_ID" =~ ^[0-9]{17,20}$ ]] || { echo "Invalid Discord application ID"; exit 1; }
+            python3 -c 'import os; assert 0 < int(os.environ["MOBILESTUDIO_DISCORD_APP_ID"]) < 2**64'
+            sed -i "s/1576945794349662238/$MOBILESTUDIO_DISCORD_APP_ID/g" src/discord_rpc.rs crates/rustudio-android/manifest.yaml .github/workflows/android-apk.yml
+          fi
 
       - name: Set up JDK 17
         uses: actions/setup-java@v4
@@ -99,6 +109,15 @@ jobs:
         arch: [arm64, x64]
     steps:
       - uses: actions/checkout@v4
+
+      - name: Configure MobileStudio Discord application
+        run: |
+          set -euo pipefail
+          if [ -n "${MOBILESTUDIO_DISCORD_APP_ID:-}" ]; then
+            [[ "$MOBILESTUDIO_DISCORD_APP_ID" =~ ^[0-9]{17,20}$ ]] || { echo "Invalid Discord application ID"; exit 1; }
+            python3 -c 'import os; assert 0 < int(os.environ["MOBILESTUDIO_DISCORD_APP_ID"]) < 2**64'
+            sed -i "s/1576945794349662238/$MOBILESTUDIO_DISCORD_APP_ID/g" src/discord_rpc.rs crates/rustudio-android/manifest.yaml .github/workflows/android-apk.yml
+          fi
 
       - name: Set up JDK 17
         uses: actions/setup-java@v4
@@ -182,6 +201,15 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - name: Configure MobileStudio Discord application
+        run: |
+          set -euo pipefail
+          if [ -n "${MOBILESTUDIO_DISCORD_APP_ID:-}" ]; then
+            [[ "$MOBILESTUDIO_DISCORD_APP_ID" =~ ^[0-9]{17,20}$ ]] || { echo "Invalid Discord application ID"; exit 1; }
+            python3 -c 'import os; assert 0 < int(os.environ["MOBILESTUDIO_DISCORD_APP_ID"]) < 2**64'
+            sed -i "s/1576945794349662238/$MOBILESTUDIO_DISCORD_APP_ID/g" src/discord_rpc.rs crates/rustudio-android/manifest.yaml .github/workflows/android-apk.yml
+          fi
+
       - name: Set up Rust (32-bit Android targets)
         uses: dtolnay/rust-toolchain@stable
         with:
@@ -228,6 +256,15 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - name: Configure MobileStudio Discord application
+        run: |
+          set -euo pipefail
+          if [ -n "${MOBILESTUDIO_DISCORD_APP_ID:-}" ]; then
+            [[ "$MOBILESTUDIO_DISCORD_APP_ID" =~ ^[0-9]{17,20}$ ]] || { echo "Invalid Discord application ID"; exit 1; }
+            python3 -c 'import os; assert 0 < int(os.environ["MOBILESTUDIO_DISCORD_APP_ID"]) < 2**64'
+            sed -i "s/1576945794349662238/$MOBILESTUDIO_DISCORD_APP_ID/g" src/discord_rpc.rs crates/rustudio-android/manifest.yaml .github/workflows/android-apk.yml
+          fi
+
       - name: Set up JDK 17
         uses: actions/setup-java@v4
         with:
@@ -264,15 +301,24 @@ jobs:
         run: |
           set -euo pipefail
           if [ -n "${DISCORD_SDK_TOKEN:-}" ]; then
-            SDK_REPO="${DISCORD_SDK_REPOSITORY:-GoyDevv/rustudio-discord-sdk}"
+            [ -n "${MOBILESTUDIO_DISCORD_APP_ID:-}" ] || { echo "Set MOBILESTUDIO_DISCORD_APP_ID to your own Discord application ID"; exit 1; }
+            [ -n "${DISCORD_SDK_REPOSITORY:-}" ] || { echo "Set DISCORD_SDK_REPOSITORY to your authorized SDK repository"; exit 1; }
+            SDK_REPO="${DISCORD_SDK_REPOSITORY}"
             [[ "$SDK_REPO" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]] || { echo "Invalid SDK repository name"; exit 1; }
             git -c http.userAgent="rustudio-ci" clone --depth 1 "https://x-access-token:${DISCORD_SDK_TOKEN}@github.com/${SDK_REPO}.git" /tmp/discord-sdk
             mkdir -p crates/rustudio-android/discord_sdk
             cp -r /tmp/discord-sdk/arm64-v8a /tmp/discord-sdk/x86_64 /tmp/discord-sdk/*.jar crates/rustudio-android/discord_sdk/
             rm -rf /tmp/discord-sdk
-            echo "Discord Social SDK fetched from private repo"
+            for abi in arm64-v8a x86_64; do
+              test -s "crates/rustudio-android/discord_sdk/$abi/libdiscord_partner_sdk.so"
+            done
+            test -s crates/rustudio-android/discord_sdk/discord_partner_sdk.jar
+            echo "Discord Social SDK files verified (runtime ABI compatibility not tested)"
           else
-            echo "DISCORD_SDK_TOKEN not set; building Universal APK without Discord Social SDK"
+            if [ -n "${MOBILESTUDIO_DISCORD_APP_ID:-}" ]; then
+              echo "Discord configured but DISCORD_SDK_TOKEN is missing"; exit 1
+            fi
+            echo "::warning::Building without Discord Social SDK; configure repository, token and application ID to enable it"
           fi
 
       - name: Compile fresh classes.dex (with Discord Social SDK + AndroidX Custom Tabs JARs)
@@ -612,7 +658,7 @@ jobs:
           MANIFEST_DUMP=$("$AAPT2" dump xmltree "dist/out/MobileStudio-v${VER}-universal-release.apk" --file AndroidManifest.xml)
           for needle in \
             "com.discord.socialsdk.AuthenticationActivity" \
-            "discord-1576945794349662238" \
+            "discord-${MOBILESTUDIO_DISCORD_APP_ID:-1576945794349662238}" \
             "android.support.customtabs.action.CustomTabsService" \
             "com.discord.socialsdk.rpc.IDiscordRpcService" \
             "com.discord" \
@@ -685,6 +731,15 @@ jobs:
       contents: write
     steps:
       - uses: actions/checkout@v4
+
+      - name: Configure MobileStudio Discord application
+        run: |
+          set -euo pipefail
+          if [ -n "${MOBILESTUDIO_DISCORD_APP_ID:-}" ]; then
+            [[ "$MOBILESTUDIO_DISCORD_APP_ID" =~ ^[0-9]{17,20}$ ]] || { echo "Invalid Discord application ID"; exit 1; }
+            python3 -c 'import os; assert 0 < int(os.environ["MOBILESTUDIO_DISCORD_APP_ID"]) < 2**64'
+            sed -i "s/1576945794349662238/$MOBILESTUDIO_DISCORD_APP_ID/g" src/discord_rpc.rs crates/rustudio-android/manifest.yaml .github/workflows/android-apk.yml
+          fi
       - name: Read workspace version
         id: ver
         run: |
