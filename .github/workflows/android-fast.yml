@@ -40,7 +40,7 @@ jobs:
           if [ -n "${MOBILESTUDIO_DISCORD_APP_ID:-}" ]; then
             [[ "$MOBILESTUDIO_DISCORD_APP_ID" =~ ^[0-9]{17,20}$ ]] || { echo "Invalid Discord application ID"; exit 1; }
             python3 -c 'import os; assert 0 < int(os.environ["MOBILESTUDIO_DISCORD_APP_ID"]) < 2**64'
-            sed -i "s/1576945794349662238/$MOBILESTUDIO_DISCORD_APP_ID/g" src/discord_rpc.rs crates/rustudio-android/manifest.yaml .github/workflows/android-apk.yml
+            sed -i "s/1579421691728363603/$MOBILESTUDIO_DISCORD_APP_ID/g" src/discord_rpc.rs crates/rustudio-android/manifest.yaml .github/workflows/android-apk.yml
           fi
 
       - name: Set up JDK 17
@@ -132,7 +132,7 @@ jobs:
           if [ -n "${MOBILESTUDIO_DISCORD_APP_ID:-}" ]; then
             [[ "$MOBILESTUDIO_DISCORD_APP_ID" =~ ^[0-9]{17,20}$ ]] || { echo "Invalid Discord application ID"; exit 1; }
             python3 -c 'import os; assert 0 < int(os.environ["MOBILESTUDIO_DISCORD_APP_ID"]) < 2**64'
-            sed -i "s/1576945794349662238/$MOBILESTUDIO_DISCORD_APP_ID/g" src/discord_rpc.rs crates/rustudio-android/manifest.yaml .github/workflows/android-apk.yml
+            sed -i "s/1579421691728363603/$MOBILESTUDIO_DISCORD_APP_ID/g" src/discord_rpc.rs crates/rustudio-android/manifest.yaml .github/workflows/android-apk.yml
           fi
 
       - name: Set up JDK 17
@@ -288,7 +288,7 @@ jobs:
               if not existing:
                   provider_el = ET.SubElement(app_el, "provider", {
                       a_name: provider_cls,
-                      f"{{{ANDROID_NS}}}authorities": "com.logosforgestudios.rustudio.documents",
+                      f"{{{ANDROID_NS}}}authorities": "com.vihxnnn.mobilestudio.documents",
                       f"{{{ANDROID_NS}}}exported": "true",
                       f"{{{ANDROID_NS}}}grantUriPermissions": "true",
                       f"{{{ANDROID_NS}}}permission": "android.permission.MANAGE_DOCUMENTS",
@@ -446,12 +446,12 @@ jobs:
           MANIFEST_DUMP=$("$AAPT2" dump xmltree "dist/out/MobileStudio-v${VER}-arm64-v8a-release.apk" --file AndroidManifest.xml)
           for needle in \
             "com.discord.socialsdk.AuthenticationActivity" \
-            "discord-${MOBILESTUDIO_DISCORD_APP_ID:-1576945794349662238}" \
+            "discord-${MOBILESTUDIO_DISCORD_APP_ID:-1579421691728363603}" \
             "android.support.customtabs.action.CustomTabsService" \
             "com.discord.socialsdk.rpc.IDiscordRpcService" \
             "com.discord" \
             "com.logosforgestudios.rustudio.RustudioDocumentsProvider" \
-            "com.logosforgestudios.rustudio.documents" \
+            "com.vihxnnn.mobilestudio.documents" \
             "android.permission.MANAGE_DOCUMENTS" \
             "android.content.action.DOCUMENTS_PROVIDER" \
             "com.logosforgestudios.rustudio.DiscordPresenceService" \

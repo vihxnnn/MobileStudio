@@ -12,7 +12,7 @@ use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// Public Discord Application ID for Rustudio Android.
-pub const DISCORD_APP_ID: u64 = 1576945794349662238;
+pub const DISCORD_APP_ID: u64 = 1579421691728363603;
 
 const CALLBACK_POLL_ACTIVE: Duration = Duration::from_millis(75);
 const CALLBACK_POLL_IDLE: Duration = Duration::from_millis(250);
