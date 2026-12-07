@@ -440,6 +440,7 @@ struct LiveSave {
     vt: VersionType,
     from_dialog: bool,
     sent: Option<std::time::Instant>,
+    requested: std::time::Instant,
 }
 
 struct LiveView {
@@ -454,6 +455,7 @@ struct LiveView {
     own_player: Option<u64>,
     publish_service: Option<u64>,
     save_pending: Option<LiveSave>,
+    save_confirmation_uncertain: bool,
     sync_failed: bool,
     /// The last poll ran out of time with events still queued (the server's
     /// backlog after a long Play): the next poll gets a bigger budget so the
@@ -1698,12 +1700,13 @@ impl CloudUi {
         self.save_pending = true;
         let avatar_type = doc_avatar_type(doc);
         let doc_dir = doc.path.as_ref().and_then(|p| p.parent().map(std::path::Path::to_path_buf));
-        let (mut dom, roots) = doc.save_snapshot();
+        let (mut dom, roots) = doc.save_snapshot_raw();
         let cache = self.cache.clone();
         self.spawn(self.factory(client), move |api, tx| {
             let result = (|| {
                 let mut api = api.ok_or_else(|| "Sign in to save or publish places to Roblox".to_owned())?;
                 api.session = api.session.with_timeout(std::time::Duration::from_secs(20));
+                rustudio_core::doc::sanitize_dom_for_serialization(&mut dom, &roots);
                 // Upload any local imported `rbxtemp://rustudio/...` or local-file meshes,
                 // textures, and audio to Roblox before serializing so published
                 // Decals, ImageLabels, MeshParts, and SurfaceAppearances render visibly.
@@ -2735,7 +2738,7 @@ impl Editor {
                 self.cloud.live = Some(LiveView {
                     session, model: rustudio_net::model::LiveModel::new(),
                     origin: self.cloud.live_origin.take().or(existing_origin), place, universe, document_id: None, requested_document_id: self.game.doc.id,
-                    owner_user: None, own_player: None, publish_service: None, save_pending: None, sync_failed: false, backlogged: false, drafts: crate::live_drafts::DraftStore::for_place(place), script_service: None, script_configuration_sent: false, next_script_request: 1, script_commits: HashMap::new(),
+                    owner_user: None, own_player: None, publish_service: None, save_pending: None, save_confirmation_uncertain: false, sync_failed: false, backlogged: false, drafts: crate::live_drafts::DraftStore::for_place(place), script_service: None, script_configuration_sent: false, next_script_request: 1, script_commits: HashMap::new(),
                     last_presence: std::time::Instant::now(), last_camera: None, labels: HashMap::new(), deleted: HashMap::new(), sent: Default::default(), unsynced: Vec::new(), sync_issues: Vec::new(), sync_dialog_debounce: None, sync_dialog_ack_count: 0, created_ids: HashSet::new(), collaborators: HashSet::new(), players: HashMap::new(), selections: HashMap::new(), last_selection: None, last_activity: std::time::Instant::now(), last_active: None, saved_terrain: None, terrain_lods: HashMap::new(), last_terrain: None,
                 });
                 self.info(if background {
@@ -3254,14 +3257,18 @@ impl Editor {
                     use rustudio_net::replicator::PropValue as P;
                     let options=P::Dictionary(vec![("publish".into(),P::Bool(save.vt==VersionType::Published)),("upload_to_edge".into(),P::Bool(false))]);
                     match live.session.send_event(service,"TeamCreatePublishService".into(),"TeamCreatePlaceUploadRequest".into(),vec![options]) {
-                        Ok(()) => save.sent=Some(std::time::Instant::now()),
+                        Ok(()) => {
+                            save.sent = Some(std::time::Instant::now());
+                            save.revision = self.game.doc.revision;
+                        },
                         Err(error) => self.fail_live_save(&mut live, error.to_string()),
                     }
-                } else {
-                    self.fail_live_save(&mut live, "The live server does not expose saving yet");
+                } else if save.requested.elapsed() > std::time::Duration::from_secs(60) {
+                    self.fail_live_save(&mut live, "The live server did not expose its publish service. No save was sent; reconnect before retrying.");
                 }
             } else if save.sent.is_some_and(|at| at.elapsed() > std::time::Duration::from_secs(120)) {
-                self.fail_live_save(&mut live, "The Team Create server has not confirmed the save; check Version History before retrying");
+                live.save_confirmation_uncertain = true;
+                self.fail_live_save(&mut live, "The Team Create server has not confirmed the save; check Version History and reopen the live place before retrying");
             }
         }
         let mut keep = true;
@@ -3471,7 +3478,8 @@ impl Editor {
                                     live.selections.insert(*id,values.iter().filter_map(|v| if let rustudio_net::replicator::PropValue::Ref(Some(id))=v {Some(*id)} else {None}).take(512).collect());
                                 }
                             }
-                            if Some(*id)==live.publish_service && name=="TeamCreatePublishService.TeamCreatePlaceUploadResponse" {
+                            if Some(*id)==live.publish_service && name=="TeamCreatePublishService.TeamCreatePlaceUploadResponse"
+                                && live.save_pending.as_ref().is_some_and(|s| s.sent.is_some()) {
                                 use rustudio_net::replicator::PropValue as P;
                                 if !matches!(args.first(), Some(P::Bool(true))) {
                                     self.fail_live_save(&mut live, "The Team Create server could not save the place");
@@ -3484,11 +3492,16 @@ impl Editor {
                                         self.cloud.last_saved = Some((version, save.vt));
                                     }
                                     self.game.doc.mark_saved_at(save.revision);
-                                    crate::autosave::clear_recovery(&crate::autosave::RecoveryKey::Cloud {
-                                        universe_id: live.universe,
-                                        place_id: live.place,
-                                    });
-                                    self.autosave.note_saved(self.game.doc.id, self.game.doc.revision);
+                                    // Never discard a recovery snapshot for edits made after the save request.
+                                    if !self.game.doc.dirty() {
+                                        crate::autosave::clear_recovery(&crate::autosave::RecoveryKey::Cloud {
+                                            universe_id: live.universe,
+                                            place_id: live.place,
+                                        });
+                                        self.autosave.note_saved(self.game.doc.id, save.revision);
+                                    } else {
+                                        self.autosave.request_recovery(&self.game.doc);
+                                    }
                                     if save.vt == VersionType::Published {
                                         let tc_universe = self.game.doc.cloud.as_ref().map(|o| o.universe_id).unwrap_or(live.universe);
                                         let tc_name = self
@@ -3793,6 +3806,7 @@ impl Editor {
                 }
                 LiveEvent::EditFailed { id, error } => {
                     live.sync_failed = true;
+                    self.fail_live_save(&mut live, "A local edit could not be synchronized; save a local backup before reopening the live place");
                     let instance_ref = live.model.reference(id);
                     if live.created_ids.remove(&id) {
                         if let Some(r) = instance_ref {
@@ -3975,6 +3989,11 @@ impl Editor {
         } else {
             self.cloud.sync_dialog = None;
             self.fail_live_save(&mut live, "Team Create disconnected before confirming the save; check Version History before retrying");
+            if live.document_id == Some(self.game.doc.id)
+                && (self.game.doc.dirty() || live.sync_failed || !live.unsynced.is_empty() || !live.sent.is_empty())
+            {
+                self.autosave.request_recovery(&self.game.doc);
+            }
         }
     }
 
@@ -4148,6 +4167,11 @@ impl Editor {
             self.error(error.clone());
             if save.from_dialog && self.cloud_upload_mode().is_some() {
                 self.cloud.upload_result = Some(Err(error));
+            } else {
+                self.cloud.save_error = Some(error);
+            }
+            if live.document_id == Some(self.game.doc.id) {
+                self.autosave.request_recovery(&self.game.doc);
             }
         }
     }
@@ -4214,7 +4238,11 @@ impl Editor {
     /// Ctrl+S / Save to Roblox / Publish for a document opened from Roblox.
     pub fn save_cloud(&mut self, vt: VersionType, overwrite: bool) {
         if let Err(error) = self.save_linked_cloud(vt, overwrite, false) {
-            self.warn(error);
+            self.warn(error.clone());
+            self.cloud.save_error = Some(error);
+            if self.game.doc.dirty() {
+                self.autosave.request_recovery(&self.game.doc);
+            }
         }
     }
 
@@ -4224,10 +4252,13 @@ impl Editor {
             if live.sync_failed {
                 return Err("Some local edits have not synchronized; retain a local copy and reopen the live place before saving".into());
             }
-            if live.drafts.has_unsubmitted() {
-                return Err("Commit or discard your script drafts before saving the live place".into());
+            if live.save_confirmation_uncertain {
+                return Err("The previous save has no confirmation. Check Version History, keep a local copy, and reopen the live place before retrying.".into());
             }
-            live.save_pending = Some(LiveSave { revision: self.game.doc.revision, vt, from_dialog, sent: None });
+            if live.drafts.has_unsubmitted() || !live.script_commits.is_empty() {
+                return Err("Commit or discard script drafts and wait for server confirmation before saving the live place".into());
+            }
+            live.save_pending = Some(LiveSave { revision: self.game.doc.revision, vt, from_dialog, sent: None, requested: std::time::Instant::now() });
             if from_dialog {
                 self.cloud.upload_result = None;
             }
@@ -4306,10 +4337,8 @@ impl Editor {
                     .unwrap_or_else(|| format!("Place {}", job.place));
                 self.cloud.last_saved = Some((version, job.vt));
                 self.info(format!("{action} to Roblox: version {version} of place {}", job.place));
-                crate::autosave::clear_recovery(&crate::autosave::RecoveryKey::Cloud {
-                    universe_id: job.universe,
-                    place_id: job.place,
-                });
+                // A background save may finish after switching documents or making new edits.
+                // Retain recovery data unless the current document is confirmed clean below.
                 if let Some(sync) = job.avatar_sync {
                     self.log_avatar_sync(job.universe, sync);
                 }
@@ -4350,8 +4379,12 @@ impl Editor {
                         }
                         self.game.doc.mark_saved_at(job.revision);
                     }
-                    crate::autosave::clear_for_doc(&self.game.doc);
-                    self.autosave.note_saved(self.game.doc.id, self.game.doc.revision);
+                    if !self.game.doc.dirty() {
+                        crate::autosave::clear_for_doc(&self.game.doc);
+                        self.autosave.note_saved(self.game.doc.id, job.revision);
+                    } else {
+                        self.autosave.request_recovery(&self.game.doc);
+                    }
                     if job.from_dialog && self.cloud_upload_mode().is_some() {
                         self.cloud.upload_result = Some(Ok(Some(version)));
                     }
@@ -5307,10 +5340,14 @@ impl Editor {
     fn save_error_modal(&mut self, ctx: &egui::Context) {
         let Some(e) = self.cloud.save_error.clone() else { return };
         let is_local_copy = self.game.doc.cloud.as_ref().is_some_and(|o| o.local_copy);
+        let reconnect_place = self.game.doc.cloud.as_ref()
+            .filter(|o| o.team_create == Some(true) && !o.local_copy && self.live_team_create_place().is_none())
+            .map(|o| o.place_id);
         let pal = theme::current();
         let mut close = false;
         let mut save_as = false;
         let mut recover = false;
+        let mut reconnect = false;
         let screen = ctx.content_rect();
         let max_w = (screen.width() - 32.0).clamp(260.0, 460.0);
         let max_h = (screen.height() - 110.0).max(100.0);
@@ -5335,6 +5372,10 @@ impl Editor {
                         recover = true;
                     }
                 }
+                if reconnect_place.is_some() && ui.button("Reopen live place…")
+                    .on_hover_text("Save a local backup first. Reopening does not replay unsynchronized edits.").clicked() {
+                    reconnect = true;
+                }
                 if ui.button("Save to File As…").clicked() {
                     save_as = true;
                 }
@@ -5343,10 +5384,12 @@ impl Editor {
                 }
             });
         });
-        if close || save_as || recover {
+        if close || save_as || recover || reconnect {
             self.cloud.save_error = None;
         }
-        if recover {
+        if reconnect {
+            if let Some(place) = reconnect_place { self.open_cloud(place, None, false); }
+        } else if recover {
             self.open_project_recovery_for_current_doc();
         } else if save_as {
             self.save_as();

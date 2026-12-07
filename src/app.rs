@@ -5743,6 +5743,10 @@ impl RustudioApp {
                     .as_ref()
                     .and_then(|p| p.file_stem())
                     .and_then(|s| s.to_str())
+                    .or_else(|| {
+                        let title = self.ed.game.doc.title.trim();
+                        (!title.is_empty()).then_some(title)
+                    })
             };
             let mut started_auth = false;
             let mut disconnected_msg = false;

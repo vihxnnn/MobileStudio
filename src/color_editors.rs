@@ -262,6 +262,8 @@ pub struct ColorDialog {
     pub prop: String,
     /// The objects it edits, with their colour before the dialog opened.
     pub originals: Vec<(rbx_dom_weak::types::Ref, rbx_dom_weak::types::Variant)>,
+    /// Whether this dialog has actually mutated the document during preview.
+    pub preview_applied: bool,
     pub rgb: [u8; 3],
     pub hsv: (i32, i32, i32),
     /// The spin box or hex field being typed into: (index, text).
@@ -284,6 +286,7 @@ impl ColorDialog {
         ColorDialog {
             prop: prop.to_string(),
             originals,
+            preview_applied: false,
             rgb,
             hsv: rgb_to_hsv(rgb),
             edit: None,

@@ -288,6 +288,7 @@ pub struct AutoSaveState {
     last_attempt: Instant,
     in_flight: Arc<AtomicBool>,
     pub pending_recovery: Option<PendingRecovery>,
+    forced_doc: Option<u64>,
 }
 
 impl Default for AutoSaveState {
@@ -303,6 +304,7 @@ impl AutoSaveState {
             last_attempt: Instant::now(),
             in_flight: Arc::new(AtomicBool::new(false)),
             pending_recovery: None,
+            forced_doc: None,
         }
     }
 
@@ -317,21 +319,28 @@ impl AutoSaveState {
         self.last_attempt = Instant::now();
     }
 
+    /// Request an immediate asynchronous recovery snapshot after a failed cloud save.
+    /// The next editor tick retries if a previous snapshot is still in flight.
+    pub fn request_recovery(&mut self, doc: &Document) {
+        self.forced_doc = Some(doc.id);
+    }
+
     pub fn tick(&mut self, doc: &Document, playing: bool) {
-        if playing || self.pending_recovery.is_some() || !doc.dirty() {
+        let forced = self.forced_doc == Some(doc.id);
+        if playing || self.pending_recovery.is_some() || (!doc.dirty() && !forced) {
             return;
         }
         if self.in_flight.load(Ordering::Acquire) {
             return;
         }
-        if (doc.id, doc.revision) == self.last_saved_tuple() {
+        if !forced && (doc.id, doc.revision) == self.last_saved_tuple() {
             return;
         }
-        if !rustudio_core::rustudio_settings::autosave_enabled() {
+        if !forced && !rustudio_core::rustudio_settings::autosave_enabled() {
             return;
         }
         let interval = Duration::from_secs(rustudio_core::rustudio_settings::autosave_interval_secs());
-        if self.last_attempt.elapsed() < interval {
+        if !forced && self.last_attempt.elapsed() < interval {
             return;
         }
         if self
@@ -366,6 +375,8 @@ impl AutoSaveState {
             });
         if spawned.is_err() {
             self.in_flight.store(false, Ordering::Release);
+        } else if forced {
+            self.forced_doc = None;
         }
     }
 
