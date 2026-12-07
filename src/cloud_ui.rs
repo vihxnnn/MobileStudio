@@ -3362,7 +3362,7 @@ impl Editor {
             }
         }
         let started = std::time::Instant::now();
-        let budget = std::time::Duration::from_millis(if cfg!(target_os = "android") && live.document_id.is_some() { 8 } else if live.backlogged { 60 } else { 12 });
+        let budget = std::time::Duration::from_millis(if cfg!(target_os = "android") { 8 } else if live.backlogged { 60 } else { 12 });
         live.backlogged = true;
         while started.elapsed() < budget {
             let event = match live.session.events.try_recv() {

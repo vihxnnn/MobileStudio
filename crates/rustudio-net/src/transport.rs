@@ -74,7 +74,7 @@ pub struct QuicTarget {
 }
 
 /// Bounded timeout for establishing the QUIC/TLS handshake to a single relay.
-pub const QUIC_CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
+pub const QUIC_CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
 impl QuicTarget {
     pub fn from_join(js: &JoinScript) -> Result<QuicTarget> {
@@ -275,7 +275,7 @@ pub async fn connect_quic_with_timeout_log(
     tc.mtu_discovery_config(None);
     tc.keep_alive_interval(Some(std::time::Duration::from_millis(1000)));
     // Allow transient mobile radio stalls; the peer may negotiate a shorter timeout.
-    tc.max_idle_timeout(Some(std::time::Duration::from_secs(120).try_into().unwrap()));
+    tc.max_idle_timeout(Some(std::time::Duration::from_secs(180).try_into().unwrap()));
     tc.max_concurrent_uni_streams(256u32.into());
     tc.datagram_receive_buffer_size(Some(1 << 20));
     tc.stream_receive_window((64u32 << 20).into());
