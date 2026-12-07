@@ -27,6 +27,8 @@ jobs:
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - name: Configure MobileStudio Discord application
         run: |
@@ -108,6 +110,8 @@ jobs:
         arch: [arm64, x64]
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - name: Configure MobileStudio Discord application
         run: |
@@ -199,6 +203,8 @@ jobs:
         abi: [armeabi-v7a, x86]
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - name: Configure MobileStudio Discord application
         run: |
@@ -254,6 +260,8 @@ jobs:
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - name: Configure MobileStudio Discord application
         run: |
@@ -730,6 +738,8 @@ jobs:
       contents: write
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - name: Configure MobileStudio Discord application
         run: |
