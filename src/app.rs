@@ -5773,7 +5773,7 @@ impl RustudioApp {
                 }
             }
             self.prev_discord_rpc_enabled = rpc_enabled;
-            self.discord_rpc.tick(rpc_enabled, place_name);
+            self.discord_rpc.tick_with_mode(rpc_enabled, place_name, self.ed.game.play.is_some());
             if started_auth {
                 self.ed.info("Connecting to Discord...");
             }
