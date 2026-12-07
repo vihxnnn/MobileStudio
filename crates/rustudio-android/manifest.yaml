@@ -9,8 +9,8 @@ icon: ../../assets/icons/rustudio-512.png
 android:
   manifest:
     package: com.vihxnnn.mobilestudio
-    version_name: "1.1.2-r4"
-    version_code: 16842777
+    version_name: "1.0.1"
+    version_code: 16842778
     sdk:
       # API 26: VibrationEffect (HapticService); 28: DisplayCutout
       # (ScreenGui.ScreenInsets); 30: WindowInsets.Type.ime (the keyboard's
@@ -168,7 +168,7 @@ android:
         # (CustomTabsService, IDiscordRpcService, com.discord),
         # `android:theme="@android:style/Theme.Translucent.NoTitleBar"`, and
         # `<provider android:name="com.logosforgestudios.rustudio.RustudioDocumentsProvider">`
-        # (authority `com.logosforgestudios.rustudio.documents`, SAF storage roots),
+        # (authority `com.vihxnnn.mobilestudio.documents`, SAF storage roots),
         # and `<service android:name="com.logosforgestudios.rustudio.DiscordPresenceService"
         # android:exported="false" android:foregroundServiceType="dataSync" />`
         # into the compiled AndroidManifest.xml during the universal-apk job.
@@ -179,7 +179,7 @@ android:
             - actions: [android.intent.action.VIEW]
               categories: [android.intent.category.DEFAULT, android.intent.category.BROWSABLE]
               data:
-                - scheme: "discord-1576945794349662238"
+                - scheme: "discord-1579421691728363603"
   # api-dump.json ships in the APK's assets/ and is copied to the app's
   # files dir at first start (src/android/assets.rs), where
   # paths::resource finds it.
