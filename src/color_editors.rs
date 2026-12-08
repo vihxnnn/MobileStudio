@@ -110,6 +110,9 @@ pub(crate) fn push_modal_direct_drag(ctx: &egui::Context, rect: Rect) {
 
 /// Draws the BrickColor popup; what the user did with it.
 pub fn brick_popup_ui(ctx: &egui::Context, pop: &mut BrickPopup, current: Option<BrickColor>, frame: u64) -> BrickPick {
+    if cfg!(target_os = "android") {
+        return mobile_brick_popup_ui(ctx, pop, current, frame);
+    }
     let mut out = BrickPick::None;
     let origin = popup_origin(ctx, pop);
     let screen = ctx.content_rect();
@@ -201,6 +204,37 @@ pub fn brick_popup_ui(ctx: &egui::Context, pop: &mut BrickPopup, current: Option
     out
 }
 
+fn mobile_brick_popup_ui(ctx: &egui::Context, pop: &BrickPopup, current: Option<BrickColor>, frame: u64) -> BrickPick {
+    if frame == pop.opened_frame {
+        ctx.request_repaint();
+        return BrickPick::None;
+    }
+    let screen = ctx.content_rect();
+    let width = (screen.width() - 36.0).clamp(100.0, 360.0);
+    let mut out = BrickPick::None;
+    let response = egui::Modal::new(egui::Id::new("mobilestudio_brick_palette")).show(ctx, |ui| {
+        ui.set_width(width);
+        ui.heading("Color");
+        ui.horizontal(|ui| {
+            if ui.button("More Colors").clicked() { out = BrickPick::MoreColors; }
+            if ui.button("Cancel").clicked() { out = BrickPick::Close; }
+        });
+        egui::ScrollArea::vertical().max_height((screen.height() - 110.0).max(28.0)).auto_shrink([false, true]).show(ui, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                for &n in PALETTE.iter().chain(GREY_ROW.iter()) {
+                    if let Some(b) = BrickColor::from_number(n) {
+                        let rgb = rgb_of(n);
+                        let mut button = egui::Button::new("").fill(Color32::from_rgb(rgb[0],rgb[1],rgb[2])).min_size(Vec2::splat(26.0));
+                        if current == Some(b) { button = button.stroke(Stroke::new(2.0, Color32::YELLOW)); }
+                        if ui.add(button).on_hover_text(b.to_string()).clicked() { out = BrickPick::Picked(b); }
+                    }
+                }
+            });
+        });
+    });
+    if matches!(out, BrickPick::None) && response.should_close() { BrickPick::Close } else { out }
+}
+
 // ------------------------------------------------------------ Select Color
 
 pub const DIALOG_SIZE: Vec2 = Vec2::new(522.0, 399.0);
@@ -272,6 +306,8 @@ pub struct ColorDialog {
     pick_at: Option<Pos2>,
     texture: Option<egui::TextureHandle>,
     pub opened_frame: u64,
+    pub document_id: u64,
+    mobile_hex: Option<String>,
 }
 
 pub enum DialogOut {
@@ -282,7 +318,7 @@ pub enum DialogOut {
 }
 
 impl ColorDialog {
-    pub fn new(prop: &str, originals: Vec<(rbx_dom_weak::types::Ref, rbx_dom_weak::types::Variant)>, rgb: [u8; 3], frame: u64) -> Self {
+    pub fn new(prop: &str, originals: Vec<(rbx_dom_weak::types::Ref, rbx_dom_weak::types::Variant)>, rgb: [u8; 3], frame: u64, document_id: u64) -> Self {
         ColorDialog {
             prop: prop.to_string(),
             originals,
@@ -294,6 +330,8 @@ impl ColorDialog {
             pick_at: None,
             texture: None,
             opened_frame: frame,
+            document_id,
+            mobile_hex: None,
         }
     }
 
@@ -366,6 +404,9 @@ pub fn dialog_origin(ctx: &egui::Context) -> Pos2 {
 
 /// Draws the Select Color dialog (modal); what changed.
 pub fn color_dialog_ui(ctx: &egui::Context, d: &mut ColorDialog, custom: &mut [Option<[u8; 3]>; 16], frame: u64) -> DialogOut {
+    if cfg!(target_os = "android") {
+        return mobile_color_dialog_ui(ctx, d, custom, frame);
+    }
     let mut out = DialogOut::None;
     let o = dialog_origin(ctx);
     let tex = d.field_texture(ctx);
@@ -631,6 +672,115 @@ pub fn color_dialog_ui(ctx: &egui::Context, d: &mut ColorDialog, custom: &mut [O
         }
     }
     out
+}
+
+// Android: use a real modal, a scrollable body and colored vertices rather than
+// uploading a new texture when opening the desktop-style QColorDialog.
+fn mobile_color_dialog_ui(ctx: &egui::Context, d: &mut ColorDialog, custom: &mut [Option<[u8; 3]>; 16], frame: u64) -> DialogOut {
+    if frame == d.opened_frame {
+        ctx.request_repaint();
+        return DialogOut::None;
+    }
+    let screen = ctx.content_rect();
+    let width = (screen.width() - 36.0).clamp(100.0, 430.0);
+    let body_height = (screen.height() - 110.0).max(28.0);
+    let before = d.rgb;
+    let mut result = DialogOut::None;
+    let response = egui::Modal::new(egui::Id::new("mobilestudio_mobile_color"))
+        .show(ctx, |ui| {
+            ui.set_width(width);
+            ui.heading("Select Color");
+            egui::ScrollArea::vertical().max_height(body_height).auto_shrink([false, true]).show(ui, |ui| {
+                let (field, hit) = ui.allocate_exact_size(Vec2::new(ui.available_width().max(1.0), 76.0), Sense::click_and_drag());
+                push_modal_direct_drag(ctx, field);
+                let mut mesh = egui::Mesh::default();
+                for band in 0..6 {
+                    let x0 = field.left() + field.width() * band as f32 / 6.0;
+                    let x1 = field.left() + field.width() * (band + 1) as f32 / 6.0;
+                    let c0 = hsv_to_rgb(band * 60, 255, 255);
+                    let c1 = hsv_to_rgb((band + 1) * 60, 255, 255);
+                    let i = mesh.vertices.len() as u32;
+                    mesh.colored_vertex(Pos2::new(x0, field.top()), Color32::from_rgb(c0[0], c0[1], c0[2]));
+                    mesh.colored_vertex(Pos2::new(x1, field.top()), Color32::from_rgb(c1[0], c1[1], c1[2]));
+                    mesh.colored_vertex(Pos2::new(x1, field.bottom()), Color32::WHITE);
+                    mesh.colored_vertex(Pos2::new(x0, field.bottom()), Color32::WHITE);
+                    mesh.add_triangle(i, i+1, i+2);
+                    mesh.add_triangle(i, i+2, i+3);
+                }
+                ui.painter().add(mesh);
+                if hit.clicked() || hit.dragged() || hit.is_pointer_button_down_on() {
+                    if let Some(p) = hit.interact_pointer_pos() {
+                        let h = (((p.x - field.left()) / field.width()).clamp(0.0, 1.0) * 359.0).round() as i32;
+                        let s = ((1.0 - ((p.y - field.top()) / field.height()).clamp(0.0, 1.0)) * 255.0).round() as i32;
+                        d.set_hsv(h, s, if d.hsv.2 == 0 { 255 } else { d.hsv.2 });
+                        d.mobile_hex = None;
+                    }
+                }
+                let marker = Pos2::new(field.left() + field.width() * d.hsv.0 as f32 / 360.0,
+                    field.top() + field.height() * (1.0 - d.hsv.1 as f32 / 255.0));
+                ui.painter_at(field).circle_stroke(marker, 5.0, Stroke::new(2.0, Color32::BLACK));
+                ui.painter_at(field).circle_stroke(marker, 6.0, Stroke::new(1.0, Color32::WHITE));
+                let mut val = d.hsv.2;
+                let r = ui.add(egui::Slider::new(&mut val, 0..=255).text("Value"));
+                push_modal_direct_drag(ctx, r.rect);
+                if r.changed() { d.set_hsv(d.hsv.0, d.hsv.1, val); d.mobile_hex = None; }
+                let mut rgb = d.rgb;
+                for (channel, label) in ["Red", "Green", "Blue"].into_iter().enumerate() {
+                    let r = ui.add(egui::Slider::new(&mut rgb[channel], 0..=255).text(label));
+                    push_modal_direct_drag(ctx, r.rect);
+                }
+                if rgb != d.rgb { d.set_rgb(rgb); d.mobile_hex = None; }
+                ui.horizontal(|ui| {
+                    let (sw, _) = ui.allocate_exact_size(Vec2::new(36.0, 28.0), Sense::hover());
+                    ui.painter().rect_filled(sw, 3.0, Color32::from_rgb(d.rgb[0], d.rgb[1], d.rgb[2]));
+                    let mut hex = d.mobile_hex.clone().unwrap_or_else(|| format!("#{:02X}{:02X}{:02X}", d.rgb[0], d.rgb[1], d.rgb[2]));
+                    let edit = ui.add(egui::TextEdit::singleline(&mut hex).desired_width(100.0).hint_text("#RRGGBB"));
+                    if edit.changed() {
+                        if let Some(c) = parse_hex(&hex) { d.set_rgb(c); }
+                        d.mobile_hex = Some(hex);
+                    }
+                    if ui.button("Copy hex").clicked() {
+                        ctx.copy_text(format!("#{:02X}{:02X}{:02X}", d.rgb[0], d.rgb[1], d.rgb[2]));
+                    }
+                });
+                ui.label("Basic colors");
+                ui.horizontal_wrapped(|ui| {
+                    for row in 0..6 {
+                        for col in 0..8 {
+                            let c = basic_color(row,col);
+                            if ui.add(egui::Button::new("").fill(Color32::from_rgb(c[0],c[1],c[2])).min_size(Vec2::splat(24.0))).clicked() {
+                                d.set_rgb(c); d.mobile_hex = None;
+                            }
+                        }
+                    }
+                });
+                ui.label("Custom colors");
+                ui.horizontal_wrapped(|ui| {
+                    for slot in custom.iter_mut() {
+                        let c = slot.unwrap_or([255,255,255]);
+                        if ui.add(egui::Button::new("").fill(Color32::from_rgb(c[0],c[1],c[2])).min_size(Vec2::splat(24.0))).clicked() {
+                            if let Some(rgb) = *slot { d.set_rgb(rgb); d.mobile_hex = None; }
+                            else { *slot = Some(d.rgb); }
+                        }
+                    }
+                });
+                if ui.button("Add to custom colors").clicked() {
+                    let idx = custom.iter().position(Option::is_none).unwrap_or(0);
+                    custom[idx] = Some(d.rgb);
+                }
+            });
+            ui.horizontal(|ui| {
+                let valid = d.mobile_hex.as_deref().map_or(true, |s| parse_hex(s).is_some());
+                if ui.add_enabled(valid, egui::Button::new("Apply").min_size(Vec2::new(70.0, 30.0))).clicked() {
+                    result = DialogOut::Ok;
+                }
+                if ui.add(egui::Button::new("Cancel").min_size(Vec2::new(70.0, 30.0))).clicked() {
+                    result = DialogOut::Cancel;
+                }
+            });
+        });
+    if response.should_close() { return DialogOut::Cancel; }
+    if matches!(result, DialogOut::None) && before != d.rgb { DialogOut::Changed(d.rgb) } else { result }
 }
 
 pub fn parse_hex(s: &str) -> Option<[u8; 3]> {

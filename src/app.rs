@@ -7036,6 +7036,14 @@ impl RustudioApp {
         if let Some(sr) = self.ed.scripts.portrait_slider_rect {
             self.ed.mobile_drag_rects.push(sr);
         }
+        // The ribbon's custom color dialog must not depend on an open Properties panel.
+        #[cfg(target_os = "android")]
+        {
+            self.ed.render_color_dialog(&ctx);
+            let modal_open = self.is_modal_open(&ctx);
+            ctx.data_mut(|d| d.insert_temp(egui::Id::new("rustudio_modal_open"), modal_open));
+            rustudio_engine::touch_input::set_modal_open(modal_open);
+        }
         let modal_drag_rects = ctx.data_mut(|d| {
             std::mem::take(d.get_temp_mut_or_default::<Vec<egui::Rect>>(egui::Id::new("rustudio_modal_direct_drag")))
         });

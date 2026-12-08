@@ -989,6 +989,7 @@ impl Editor {
                     divider(ui);
                     let align_on = self.action_state("align").1 == Some(true);
                     self.rb(ui, "layout-align-center", "Align", "align", align_on, a);
+                    self.model_solid_menu(ui, a, false);
                 }
                 RibbonTab::Avatar => {
                     self.ribbon_tools(ui, a);
@@ -2077,6 +2078,30 @@ impl Editor {
         }
     }
 
+    /// Expose the existing BSP solid-modeling engine instead of placeholder tools.
+    fn model_solid_menu(&mut self, ui: &mut egui::Ui, act: &mut Option<String>, compact: bool) {
+        let actions = [("Union", "csg_union"), ("Intersect", "csg_intersect"), ("Negate", "csg_negate"), ("Separate", "csg_separate"), ("Ungroup", "ungroup"), ("Collision Groups", "collision_groups")];
+        let enabled = actions.iter().any(|(_, action)| self.action_state(action).0);
+        let resp = if compact {
+            self.rail_icon_btn(ui, "box-multiple", None, "Model Tools", false, enabled, None)
+        } else {
+            self.rb_icon(ui, "box-multiple", None, "Model Tools", false, enabled)
+        };
+        if !enabled { return; }
+        egui::Popup::menu(&resp)
+            .id(egui::Id::new(("mobilestudio_solid_modeling", compact)))
+            .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+            .show(|ui| {
+                ui.set_min_width(150.0);
+                for (label, action) in actions {
+                    if ui.add_enabled(self.action_state(action).0, egui::Button::new(label)).clicked() {
+                        *act = Some(action.to_string());
+                        ui.close();
+                    }
+                }
+            });
+    }
+
     fn rail_constraint_button(&mut self, ui: &mut egui::Ui, act: &mut Option<String>) {
         let (enabled, active) = self.action_state("constraint");
         let resp = self.rail_icon_btn(ui, "link", None, "Constraint", active == Some(true), enabled, None);
@@ -2400,7 +2425,7 @@ impl Editor {
         if right_max_h >= 44.0 {
             let (right_icons, right_dividers) = match self.ui.tab {
                 RibbonTab::Home => (8, 1),
-                RibbonTab::Model => (7, 1),
+                RibbonTab::Model => (8, 1),
                 RibbonTab::Avatar => (5, 0),
                 RibbonTab::Ui => (4, 1),
                 RibbonTab::Script => (7, 1),
@@ -2450,6 +2475,7 @@ impl Editor {
                                             Self::rail_divider(ui);
                                             let align_on = ed.action_state("align").1 == Some(true);
                                             ed.rail_action(ui, "layout-align-center", "Align", "align", align_on, a);
+                                            ed.model_solid_menu(ui, a, true);
                                         }
                                         RibbonTab::Avatar => {
                                             let clip_on = ed.action_state("clip_editor").1 == Some(true);

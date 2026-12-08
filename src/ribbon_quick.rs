@@ -203,8 +203,13 @@ impl Editor {
                 }
             }
             BrickPick::MoreColors => {
-                let rgb = current.map(rustudio_render::scene::brick_rgb).unwrap_or([163, 162, 165]);
-                self.open_color_dialog("Color", rgb);
+                let rgb = match self.game.doc.prop(parts[0], "Color") {
+                    Some(Variant::Color3uint8(c)) => [c.r, c.g, c.b],
+                    Some(Variant::Color3(c)) => [(c.r * 255.0).round() as u8, (c.g * 255.0).round() as u8, (c.b * 255.0).round() as u8],
+                    _ => current.map(rustudio_render::scene::brick_rgb).unwrap_or([163, 162, 165]),
+                };
+                self.open_color_dialog_for("Color", rgb, &parts);
+                ctx.request_repaint();
             }
         }
     }
