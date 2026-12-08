@@ -433,7 +433,7 @@ pub struct PlaySession {
     /// Place content loads only Roblox content while this session lives
     /// (assets::place_content_allowed).
     _scripts_running: Option<rustudio_core::assets::ScriptsRunning>,
-    saved_doc: Option<Document>,
+    pub(super) saved_doc: Option<Document>,
     saved_cam: Camera,
     saved_sel: Vec<Ref>,
     server: Option<SideState>,
@@ -961,6 +961,13 @@ impl Game {
         self.shown_front();
         self.doc.selection.clear();
         self.scene = rustudio_render::scene::Scene::default();
+        self.draw_cache = Default::default();
+        self.vf_scene = rustudio_render::scene::Scene::viewport_frames();
+        self.vf_draw_cache = Default::default();
+        if let Some(renderer) = self.renderer.as_mut() {
+            renderer.clear_items();
+        }
+        self.gui.on_document_changed();
         host.document_changed(&self.doc);
     }
 
@@ -1697,10 +1704,13 @@ impl Game {
         self.play_here = None;
         let rs = self.render_state.clone();
         self.trim_memory(rs.as_ref(), false);
-        // Immediately clear play touch state so no held thumbstick/jump or
-        // queued game touches linger after Stop Play.
-        self.touch.zones.playing = false;
-        let _ = self.touch.take_game_events();
+        // Immediately clear play touch & grab state so no held thumbstick/jump,
+        // leaked TouchOwner::Game finger, or camera look_grab lingers after Stop Play.
+        self.touch.reset_for_play_stop();
+        self.look_grab = None;
+        self.game_grab = None;
+        self.game_cursor_hidden = false;
+        self.highlight_index = None;
         crate::emote_wheel::close();
         drag_input::reset();
         // A TextBox focused in Play (the chat bar) doesn't keep the
@@ -1748,6 +1758,11 @@ impl Game {
         if let Some(other) = &s.other_doc {
             rustudio_physics::physics::clear_shared(other.id);
         }
+        for c in s.clients.iter().flatten() {
+            if let Some(doc) = &c.doc {
+                rustudio_physics::physics::clear_shared(doc.id);
+            }
+        }
         if let Some(d) = s.saved_doc.take() {
             self.doc = d;
         }
@@ -1772,6 +1787,7 @@ impl Game {
         self.textures.trim();
         rustudio_render::skin::clear_caches();
         rustudio_physics::physics_mesh::clear_shape_cache();
+        rustudio_physics::collision::clear_cache();
         rustudio_core::assets::clear_place_generated();
         rustudio_engine::runtime::clear_engine_caches();
         host.document_changed(&self.doc);
@@ -3891,11 +3907,13 @@ impl Game {
                 seen,
             )
         };
-        let usable = |doc: &Document, r: Ref| {
+        let seat_part = |doc: &Document, r: Ref| {
             doc.class_of(r)
                 .is_some_and(|c| c == "Seat" || c == "VehicleSeat")
                 && doc.dom.get_by_ref(r).is_some_and(|i| i.parent().is_some())
-                && !matches!(doc.prop(r, "Disabled"), Some(Variant::Bool(true)))
+        };
+        let usable = |doc: &Document, r: Ref| {
+            seat_part(doc, r) && !matches!(doc.prop(r, "Disabled"), Some(Variant::Bool(true)))
         };
         // The client's Sit going from true to false (its LocalScript stood up).
         let client_sit = matches!(self.owned_humanoid_prop(humanoid, "Sit"), Some(Variant::Bool(true)));
@@ -3904,7 +3922,9 @@ impl Game {
             ch.map(|c| std::mem::replace(&mut c.client_sit, client_sit) && !client_sit).unwrap_or(false)
         };
         if let Some(seat) = seat {
-            let gone = !usable(&self.doc, seat)
+            let by_weld = self.play.as_ref().and_then(|s| s.character.as_ref()).is_some_and(|c| c.dynamic.seat_by_weld);
+            let held = if by_weld { seat_part(&self.doc, seat) } else { usable(&self.doc, seat) };
+            let gone = !held
                 || self.doc.find_named(seat, "SeatWeld").is_none()
                 || client_stood
                 || matches!(self.doc.prop(humanoid, "Sit"), Some(Variant::Bool(false)));
@@ -3980,7 +4000,10 @@ impl Game {
                 (None, None) => None,
             }
         };
-        let pick = asked.filter(|r| usable(&self.doc, *r)).or(touched)?;
+        // Seat:Sit takes a Disabled seat too (upstream 6fddde3).
+        let asked = asked.filter(|r| seat_part(&self.doc, *r));
+        let by_sit = asked.is_some_and(|r| !usable(&self.doc, r));
+        let pick = asked.or(touched)?;
         self.with_side(Side::Server, |rt, _, _| {
             rt.spawn_global(
                 "__rs_seat",
@@ -3990,6 +4013,7 @@ impl Game {
         });
         if let Some(ch) = self.play.as_mut().and_then(|s| s.character.as_mut()) {
             ch.seat = Some(pick);
+            ch.dynamic.seat_by_weld = by_sit;
         }
         // Mirror the character's new seated CFrames onto the client document
         // right away so that when SeatWeld replicates to the client,

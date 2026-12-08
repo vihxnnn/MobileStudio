@@ -38,7 +38,7 @@ pub fn decode(bytes: &[u8]) -> Result<Rgba, String> {
 }
 
 #[cfg(target_os = "android")]
-const MAX_DECODE_DIM: u32 = 2048;
+const MAX_DECODE_DIM: u32 = 1024;
 #[cfg(not(target_os = "android"))]
 const MAX_DECODE_DIM: u32 = 4096;
 
@@ -660,7 +660,7 @@ pub type Decoded = Result<(Rgba, Option<Vec<u8>>, Option<Waiting>), String>;
 /// otherwise all sat in memory at once.
 static WAITING_BYTES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 #[cfg(target_os = "android")]
-const WAITING_LIMIT: usize = 48 << 20;
+const WAITING_LIMIT: usize = 16 << 20;
 #[cfg(not(target_os = "android"))]
 const WAITING_LIMIT: usize = 192 << 20;
 
@@ -688,7 +688,8 @@ pub fn decode_async(bytes: std::sync::Arc<Vec<u8>>, done: std::sync::mpsc::Sende
     let pool = POOL.get_or_init(|| {
         let (tx, rx) = mpsc::channel::<Job>();
         let rx = std::sync::Arc::new(Mutex::new(rx));
-        let n = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4).clamp(1, 8) / 2;
+        let max_workers = if cfg!(target_os = "android") { 2 } else { 4 };
+        let n = (std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4) / 2).clamp(1, max_workers);
         for i in 0..n.max(1) {
             let rx = rx.clone();
             let _ = std::thread::Builder::new().name(format!("tex-decode-{i}")).spawn(move || loop {

@@ -830,7 +830,7 @@ impl TouchLookController {
         if delta == Vec2::ZERO || !delta.is_finite() {
             return false;
         }
-        cam.rotate(delta.x, delta.y);
+        cam.rotate(delta.x, delta.y, &crate::studio_settings::camera_prefs());
         true
     }
 }

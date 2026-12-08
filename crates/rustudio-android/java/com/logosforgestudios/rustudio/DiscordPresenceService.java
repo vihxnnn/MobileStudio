@@ -135,6 +135,18 @@ public class DiscordPresenceService extends Service {
         return builder.build();
     }
 
+    // Android 14+ (API 34) callback; omit @Override so android-33 javac compiles cleanly.
+    public void onTimeout(int startId) {
+        stopForegroundSafe();
+        stopSelf();
+    }
+
+    // Android 15+ (API 35) callback; omit @Override so android-33 javac compiles cleanly.
+    public void onTimeout(int startId, int fgsType) {
+        stopForegroundSafe();
+        stopSelf();
+    }
+
     private boolean startForegroundSafe() {
         try {
             ensureNotificationChannel();

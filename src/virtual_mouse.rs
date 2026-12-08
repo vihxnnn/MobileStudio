@@ -478,6 +478,17 @@ impl VirtualMousePad {
                     Event::PointerMoved(_) | Event::PointerButton { .. } | Event::PointerGone
                 )
             });
+        } else if active_pad_touch {
+            if let Some(pad) = self.pad_rect {
+                // Even when another finger is touching outside the pad, strip synthetic
+                // pointer events whose coordinates fall inside the virtual touchpad so
+                // RMB/LMB pad taps never leak as press_origin on the overlay.
+                kept.retain(|e| match e {
+                    Event::PointerMoved(p) => !pad.contains(*p),
+                    Event::PointerButton { pos, .. } => !pad.contains(*pos),
+                    _ => true,
+                });
+            }
         }
         raw.events = kept;
 
@@ -1054,10 +1065,10 @@ impl VirtualMousePad {
             painter.text(rect.center(), Align2::CENTER_CENTER, label, FontId::proportional(11.0), text_col);
         };
 
-        paint_btn(lmb_rect, "LMB", lmb_active);
+        paint_btn(lmb_rect, "Left", lmb_active);
         paint_btn(lock_rect, if drag_lock { "Locked" } else { "Lock" }, drag_lock);
-        paint_btn(rmb_rect, "RMB", rmb_active);
-        paint_btn(mmb_rect, "MMB", mmb_active);
+        paint_btn(rmb_rect, "Right", rmb_active);
+        paint_btn(mmb_rect, "Mid", mmb_active);
 
         // Crisp diagonal resize grip ticks in the bottom-right corner.
         let grip_col = apply_opacity(

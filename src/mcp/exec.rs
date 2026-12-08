@@ -114,11 +114,12 @@ impl Editor {
             "file_sync_attach" => self.mcp_writable().and_then(|_| self.file_sync_mcp_attach(a)).map(|j| ToolResult::json(&j).into()),
             "file_sync_apply" => self.mcp_writable().and_then(|_| self.file_sync_mcp_apply(a)).map(|j| ToolResult::json(&j).into()),
             "file_sync_detach" => self.file_sync_mcp_detach(a).map(|j| ToolResult::json(&j).into()),
+            // Eclipse Animator tools: the plugin's handlers, run as Luau in the edit DataModel.
+            t if t.starts_with("eclipse_") => super::eclipse::luau_args(t, a).and_then(|args| self.mcp_run_luau(&args)),
             _ => self.mcp_call_extra(tool, a),
         };
         r.unwrap_or_else(|e| Step::Done(ToolResult::error(e)))
     }
-
     /// Edit-DataModel writes need edit mode.
     fn mcp_writable(&self) -> R<()> {
         if self.game.play.is_some() || self.game.is_starting_play() {

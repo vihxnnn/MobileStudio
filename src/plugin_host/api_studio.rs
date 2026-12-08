@@ -75,6 +75,13 @@ pub fn call(lua: &Lua, class: &str, name: &str, _this: Ref, args: &MultiValue) -
             }
             csg(lua, name, &parts)
         })(),
+        "StartDrag" => (|| {
+            if !matches!(argv(args, 1), Value::Table(_)) {
+                return Err(rt_err("Unable to cast value to Dictionary"));
+            }
+            vm::todo(lua, "Plugin:StartDrag");
+            ret0()
+        })(),
         _ => return None,
     };
     Some(r)
@@ -102,8 +109,17 @@ fn csg(lua: &Lua, name: &str, parts: &[Ref]) -> mlua::Result<MultiValue> {
     use rustudio_engine::runtime::domains::geometry::ops;
     match name {
         "Union" | "Intersect" => {
+            let main = {
+                let w = world(lua)?;
+                let d = w.d();
+                parts
+                    .iter()
+                    .copied()
+                    .find(|&r| d.class_of(r).as_deref() != Some("NegateOperation"))
+                    .unwrap_or(parts[0])
+            };
+            let parent = parent_of(lua, main)?;
             let r = ops::editor_csg(lua, name, parts)?;
-            let parent = parent_of(lua, parts[0])?;
             set_parent(lua, r, parent)?;
             for p in parts {
                 set_parent(lua, *p, Ref::none())?;

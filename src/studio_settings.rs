@@ -106,6 +106,21 @@ const HAS_EFFECT: &[(&str, &str)] = &[
     ("Studio", "AutoUpdateEnabled"),
     ("Studio", "Enable Autocomplete"),
     ("Studio", "Tab Width"),
+    ("Studio", "Active Color"),
+    ("Studio", "Select/Hover Color"),
+    ("Studio", "DraggerActiveColor"),
+    ("Studio", "DraggerPassiveColor"),
+    ("Studio", "DraggerShowMeasurement"),
+    ("Studio", "DraggerShowTargetSnap"),
+    ("Studio", "Pivot Snap To Geometry Color"),
+    ("Studio", "Use Bounding Box Move Handles"),
+    ("Studio", "Line Thickness"),
+    ("Studio", "Auto Clean Empty Line"),
+    ("Studio", "Auto Indent Rule"),
+    ("Studio", "Format On Type"),
+    ("Studio", "Show Light Guides"),
+    ("RenderSettings", "ShowBoundingBoxes"),
+    ("PhysicsSettings", "AreAnchorsShown"),
     ("Studio", "Indent Using Spaces"),
     ("Studio", "Script Editor Color Preset"),
     ("PhysicsSettings", "AllowSleep"),
@@ -606,6 +621,8 @@ pub fn camera_prefs() -> rustudio_render::camera::CameraPrefs {
         scroll_speed: camera_scroll_speed(),
         zoom_to_mouse: camera_zoom_to_mouse(),
         pan_speed: camera_pan_speed(),
+        look_sensitivity: rustudio_core::rustudio_settings::camera_sensitivity(),
+        invert_y: rustudio_core::rustudio_settings::camera_invert_y(),
     }
 }
 
@@ -838,7 +855,7 @@ impl Dialog {
         if q.is_empty() {
             return true;
         }
-        "themes dark light christmas xml import export palette color appearance".contains(&q)
+        "themes dark light rose pine christmas xml import export palette color appearance".contains(&q)
             || RUSTUDIO_PAGE_NAME.contains(&q)
     }
 
@@ -1654,6 +1671,7 @@ impl Dialog {
                 let mut builtins: Vec<(&str, &str, Option<&str>, theme::ThemePalette)> = vec![
                     ("dark", "Dark", None, theme::dark_palette()),
                     ("light", "Light", None, theme::light_palette()),
+                    ("rose-pine", "Rosé Pine", None, theme::rose_pine_palette()),
                 ];
                 if show_christmas {
                     let badge = if theme::is_christmas_season() { Some("NEW!") } else { None };
@@ -1951,7 +1969,7 @@ impl Dialog {
                     let vresp = ui.interact(
                         vr,
                         egui::Id::new(("rustudio_option_value", i)),
-                        if disabled || matches!(o.kind, OptKind::IntRange { .. } | OptKind::Action { .. }) {
+                        if disabled || matches!(o.kind, OptKind::Float { .. } | OptKind::IntRange { .. } | OptKind::Action { .. }) {
                             Sense::hover()
                         } else {
                             Sense::click()
@@ -1973,6 +1991,39 @@ impl Dialog {
                             }
                             if vresp.clicked() {
                                 rs::set_bool(o.key, !b);
+                            }
+                        }
+                        (OptKind::Float { default, min, max, slider_min, slider_max, log }, Shown::Float(current)) => {
+                            let mut val = current;
+                            let is_default = (val - default).abs() <= 1e-4;
+                            let mut reset = false;
+                            let mut child = ui.new_child(
+                                egui::UiBuilder::new()
+                                    .max_rect(vr.shrink2(Vec2::new(4.0, 1.0)))
+                                    .layout(egui::Layout::left_to_right(egui::Align::Center)),
+                            );
+                            child.spacing_mut().item_spacing.x = 6.0;
+                            let reset_w = if !is_default && !disabled { 42.0 } else { 0.0 };
+                            let slider_w = (child.available_width() - 64.0 - reset_w).clamp(60.0, 180.0);
+                            child.spacing_mut().slider_width = slider_w;
+                            let slider = egui::Slider::new(&mut val, slider_min..=slider_max)
+                                .logarithmic(log)
+                                .clamping(egui::SliderClamping::Never)
+                                .custom_formatter(|n, _| rs::format_float(n as f32))
+                                .custom_parser(|s| rs::parse_float(s, min, max).map(f64::from));
+                            let resp = child.add_enabled(!disabled, slider);
+                            if resp.changed() {
+                                rs::set_float(o.key, val, default, min, max);
+                            }
+                            if !is_default && !disabled
+                                && child
+                                    .add(egui::Button::new(egui::RichText::new("Reset").size(11.0).color(crate::studio_ui::theme::current().text_dim)).frame(false))
+                                    .clicked()
+                            {
+                                reset = true;
+                            }
+                            if reset {
+                                rs::set_float(o.key, default, default, min, max);
                             }
                         }
                         (OptKind::Choice(items), Shown::Choice(_)) if o.key == "fps" => {

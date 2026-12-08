@@ -1125,7 +1125,7 @@ const MIP_RETRY_FRAMES: u64 = 1800;
 pub fn mip_budget() -> u64 {
     static BUDGET: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     *BUDGET.get_or_init(|| {
-        let default_mb: u64 = if cfg!(target_os = "android") { 64 } else { 512 };
+        let default_mb: u64 = if cfg!(target_os = "android") { 24 } else { 512 };
         std::env::var("RUSTUDIO_GUI_MIP_BUDGET_MB").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(default_mb) << 20
     })
 }
@@ -2147,6 +2147,9 @@ impl WorldGuiPass {
         fog: [f32; 4],
         fog_rgb: [f32; 3],
     ) {
+        if batches.is_empty() {
+            return;
+        }
         let mut enc = rs.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("world gui") });
         let Some(up) = self.upload(rs, &mut enc, depth, batches, None, tone_curve, fog, fog_rgb, 1.0) else { return };
         {
@@ -2188,6 +2191,9 @@ impl WorldGuiPass {
         fog_rgb: [f32; 3],
         exposure: f32,
     ) -> bool {
+        if batches.is_empty() && fx.is_none_or(|f| f.draws.is_empty()) {
+            return false;
+        }
         let mut enc = rs.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("world gui effects") });
         let up = {
             let _b = rustudio_core::bench::scope("fx_upload");
@@ -2196,6 +2202,7 @@ impl WorldGuiPass {
         let Some(up) = up else { return false };
         let _b = rustudio_core::bench::scope("fx_encode");
         let device = &rs.device;
+        if size[0] == 0 || size[1] == 0 { return false; }
         if self.fx_tex.as_ref().is_none_or(|(s, _)| *s != size) {
             let view = device
                 .create_texture(&wgpu::TextureDescriptor {

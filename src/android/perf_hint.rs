@@ -226,6 +226,14 @@ pub fn frame(actual: Duration, target: Duration) {
         }
     };
     if give_up {
+        if let State::On(s) = &*state {
+            match &s.backend {
+                Backend::Ndk(ndk) => unsafe { (ndk.api.close_session)(ndk.ptr) },
+                Backend::Jni(session) => {
+                    let _ = with_env(|env| env.call_method(session.as_obj(), jni_str!("close"), jni_sig!("()V"), &[]).map(|_| ()));
+                }
+            }
+        }
         *state = State::Off;
     }
 }

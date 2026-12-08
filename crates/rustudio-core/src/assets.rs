@@ -2399,6 +2399,9 @@ const UPLOAD_BUDGET_MS: f32 = 6.0;
 /// upload is only a copy, so the time budget alone let a map load push
 /// hundreds of MB through the upload staging memory in a few frames.
 /// RUSTUDIO_UPLOAD_BUDGET_MB overrides it (0: no byte budget).
+#[cfg(target_os = "android")]
+const UPLOAD_BUDGET_BYTES: usize = 4 << 20;
+#[cfg(not(target_os = "android"))]
 const UPLOAD_BUDGET_BYTES: usize = 16 << 20;
 
 fn upload_budget_bytes() -> usize {
@@ -2439,7 +2442,7 @@ pub struct LoadedTexture {
 
 /// Released pixels kept around for the next composite that shares them.
 #[cfg(target_os = "android")]
-const LOOSE_PIXELS_BYTES: usize = 24 << 20;
+const LOOSE_PIXELS_BYTES: usize = 8 << 20;
 #[cfg(not(target_os = "android"))]
 const LOOSE_PIXELS_BYTES: usize = 192 << 20;
 

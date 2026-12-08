@@ -306,6 +306,14 @@ impl FloatingWindowState {
         {
             return;
         }
+        if !self.pos[0].is_finite()
+            || !self.pos[1].is_finite()
+            || !self.size[0].is_finite()
+            || !self.size[1].is_finite()
+            || !title_h.is_finite()
+        {
+            self.clamp_to_bounds(bounds, title_h);
+        }
         let max_w = (bounds.max.x - self.pos[0]).clamp(0.0, bounds.width());
         let max_h = (bounds.max.y - self.pos[1]).clamp(0.0, bounds.height());
         let min_w = self.min_size[0].min(max_w);
@@ -596,6 +604,23 @@ fn overlap_area(candidate: Rect, others: &[Rect]) -> f32 {
         .sum()
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WindowGestureKind {
+    Move,
+    ResizeSE,
+    ResizeE,
+    ResizeS,
+}
+
+#[derive(Debug, Clone)]
+struct ActiveWindowGesture {
+    win_id: String,
+    kind: WindowGestureKind,
+    pointer_origin: Pos2,
+    start_pos: [f32; 2],
+    start_size: [f32; 2],
+}
+
 /// Manages all touch-friendly floating editor windows inside the main viewport.
 #[derive(Debug, Clone)]
 pub struct MobileWindowManager {
@@ -603,6 +628,8 @@ pub struct MobileWindowManager {
     next_z: u64,
     touch_mode: bool,
     title_press: HashMap<String, TitlePressState>,
+    /// Active drag/resize gesture applied pre-layout for 0-frame lag and zero clamp drift.
+    active_gesture: Option<ActiveWindowGesture>,
     /// Preserves each window's preferred expanded height across transient
     /// viewport shrinks (e.g. Android soft keyboard open/close).
     preferred_height: HashMap<String, f32>,
@@ -627,6 +654,7 @@ impl MobileWindowManager {
             next_z: 1,
             touch_mode: cfg!(target_os = "android"),
             title_press: HashMap::new(),
+            active_gesture: None,
             preferred_height: HashMap::new(),
             newly_opened: Vec::new(),
             order_buf: Vec::new(),
@@ -914,8 +942,10 @@ impl MobileWindowManager {
             return;
         }
         let title_h = self.current_title_bar_height();
-        let edge_in = if self.touch_mode { 10.0 } else { 6.0 };
+        let edge_in = 2.0_f32;
         let edge_out = if self.touch_mode { 14.0 } else { 8.0 };
+        let corner_in = 4.0_f32;
+        let corner_out = if self.touch_mode { 18.0 } else { 10.0 };
         for w in self.windows.iter().filter(|w| !w.minimized && filter(w)) {
             let r = w.visible_rect(title_h);
             let title_r = Rect::from_min_max(r.min, Pos2::new(r.max.x, (r.min.y + title_h).min(r.max.y)));
@@ -923,10 +953,24 @@ impl MobileWindowManager {
             out.push(lay.drag_rect);
             if !w.collapsed {
                 let corner = Rect::from_min_max(
-                    Pos2::new(r.max.x - edge_in, r.max.y - edge_in),
-                    Pos2::new(r.max.x + edge_out, r.max.y + edge_out),
+                    Pos2::new(r.max.x - corner_in, r.max.y - corner_in),
+                    Pos2::new(r.max.x + corner_out, r.max.y + corner_out),
+                );
+                let right_r = Rect::from_min_max(
+                    Pos2::new(r.max.x - edge_in, (r.min.y + title_h).min(r.max.y)),
+                    Pos2::new(r.max.x + edge_out, corner.min.y.max((r.min.y + title_h).min(r.max.y))),
+                );
+                let bottom_r = Rect::from_min_max(
+                    Pos2::new(r.min.x, r.max.y - edge_in),
+                    Pos2::new(corner.min.x.max(r.min.x), r.max.y + edge_out),
                 );
                 out.push(corner);
+                if right_r.is_positive() {
+                    out.push(right_r);
+                }
+                if bottom_r.is_positive() {
+                    out.push(bottom_r);
+                }
             }
         }
     }
@@ -1082,11 +1126,6 @@ impl MobileWindowManager {
         }
 
         let title_h = self.current_title_bar_height();
-        let edge_hit = if self.touch_mode {
-            RESIZE_EDGE_HIT_TOUCH
-        } else {
-            RESIZE_EDGE_HIT_DESKTOP
-        };
         let top_z = self
             .windows
             .iter()
@@ -1106,6 +1145,60 @@ impl MobileWindowManager {
         let pointer_pos = ctx.input(|i| i.pointer.interact_pos());
         let popup_open = egui::Popup::is_any_open(ctx);
         let suppress_z_focus = modal_open || popup_open;
+
+        // Pre-layout zero-lag application of any active window move/resize gesture.
+        let mut gesture_applied_win: Option<String> = None;
+        let mut clear_stale_gesture = false;
+        if !primary_down || modal_open {
+            self.active_gesture = None;
+        } else if let (Some(g), Some(cur)) = (self.active_gesture.as_ref(), pointer_pos) {
+            if cur.is_finite() && g.pointer_origin.is_finite() {
+                if let Some(w_idx) = self.windows.iter().position(|w| w.id == g.win_id) {
+                    let total = cur - g.pointer_origin;
+                    ctx.data_mut(|d| {
+                        d.insert_temp(egui::Id::new("egui_dock_separator_dragged_this_frame"), true);
+                    });
+                    match g.kind {
+                        WindowGestureKind::Move => {
+                            self.windows[w_idx].pos = [
+                                g.start_pos[0] + total.x,
+                                g.start_pos[1] + total.y,
+                            ];
+                            self.windows[w_idx].clamp_to_bounds(bounds, title_h);
+                        }
+                        WindowGestureKind::ResizeSE => {
+                            self.windows[w_idx].size = [
+                                g.start_size[0] + total.x,
+                                g.start_size[1] + total.y,
+                            ];
+                            self.windows[w_idx].clamp_to_bounds(bounds, title_h);
+                            self.preferred_height.insert(g.win_id.clone(), self.windows[w_idx].size[1]);
+                        }
+                        WindowGestureKind::ResizeE => {
+                            self.windows[w_idx].size = [
+                                g.start_size[0] + total.x,
+                                g.start_size[1],
+                            ];
+                            self.windows[w_idx].clamp_to_bounds(bounds, title_h);
+                        }
+                        WindowGestureKind::ResizeS => {
+                            self.windows[w_idx].size = [
+                                g.start_size[0],
+                                g.start_size[1] + total.y,
+                            ];
+                            self.windows[w_idx].clamp_to_bounds(bounds, title_h);
+                            self.preferred_height.insert(g.win_id.clone(), self.windows[w_idx].size[1]);
+                        }
+                    }
+                    gesture_applied_win = Some(g.win_id.clone());
+                } else {
+                    clear_stale_gesture = true;
+                }
+            }
+        }
+        if clear_stale_gesture {
+            self.active_gesture = None;
+        }
 
         let mut actions = Vec::new();
         let mut to_remove: Vec<usize> = Vec::new();
@@ -1176,7 +1269,7 @@ impl MobileWindowManager {
                         ui.multiply_opacity(0.2 + 0.8 * appear_ease);
                     }
 
-                    let (win_rect, _bg_resp) = ui.allocate_exact_size(vis_size, Sense::click_and_drag());
+                    let (win_rect, _bg_resp) = ui.allocate_exact_size(vis_size, Sense::hover());
                     let painter = ui.painter().clone();
 
                     // Promote focus on pointer press anywhere inside the window, unless a
@@ -1239,11 +1332,22 @@ impl MobileWindowManager {
 
                     // Tabler vector icon + clipped window title text.
                     let title_clip = painter.with_clip_rect(layout.title_text_rect);
-                    let has_tabler = ui.fonts_mut(|f| {
-                        f.families()
-                            .iter()
-                            .any(|fam| *fam == egui::FontFamily::Name("tabler".into()))
-                    });
+                    let has_tabler = {
+                        static HAS_TABLER: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+                        match HAS_TABLER.load(std::sync::atomic::Ordering::Relaxed) {
+                            1 => false,
+                            2 => true,
+                            _ => {
+                                let found = ui.fonts_mut(|f| {
+                                    f.families()
+                                        .iter()
+                                        .any(|fam| *fam == egui::FontFamily::Name("tabler".into()))
+                                });
+                                HAS_TABLER.store(if found { 2 } else { 1 }, std::sync::atomic::Ordering::Relaxed);
+                                found
+                            }
+                        }
+                    };
                     let text_x = if has_tabler {
                         let icon_sz = if self.touch_mode { 14.0 } else { 13.0 };
                         let icon_rect = Rect::from_center_size(
@@ -1396,33 +1500,44 @@ impl MobileWindowManager {
 
                     if title_resp.dragged() {
                         to_focus = Some(idx);
-                        let delta = title_resp.drag_delta();
-                        if let Some(state) = self.title_press.get_mut(&win_id) {
-                            state.accumulated_dist += delta.length();
-                            let current = title_resp.interact_pointer_pos().or(pointer_pos);
-                            let displacement = current
-                                .map(|c| c.distance(state.press_origin))
-                                .unwrap_or(state.accumulated_dist);
-                            if !state.moved_beyond_slop
-                                && (state.accumulated_dist > TITLE_TAP_SLOP
-                                    || displacement > TITLE_TAP_SLOP)
-                            {
-                                state.moved_beyond_slop = true;
-                                if let Some(cur) = current {
-                                    let total = cur - state.press_origin;
-                                    self.windows[idx].pos = [
-                                        state.start_window_pos[0] + total.x,
-                                        state.start_window_pos[1] + total.y,
-                                    ];
-                                    self.windows[idx].clamp_to_bounds(bounds, title_h);
-                                } else {
+                        ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new("egui_dock_separator_dragged_this_frame"), true));
+                        let already_applied = gesture_applied_win.as_deref() == Some(win_id.as_str());
+                        if !already_applied {
+                            let delta = title_resp.drag_delta();
+                            if let Some(state) = self.title_press.get_mut(&win_id) {
+                                state.accumulated_dist += delta.length();
+                                let current = title_resp.interact_pointer_pos().or(pointer_pos);
+                                let displacement = current
+                                    .map(|c| c.distance(state.press_origin))
+                                    .unwrap_or(state.accumulated_dist);
+                                if !state.moved_beyond_slop
+                                    && (state.accumulated_dist > TITLE_TAP_SLOP
+                                        || displacement > TITLE_TAP_SLOP)
+                                {
+                                    state.moved_beyond_slop = true;
+                                    if let Some(cur) = current {
+                                        let total = cur - state.press_origin;
+                                        self.windows[idx].pos = [
+                                            state.start_window_pos[0] + total.x,
+                                            state.start_window_pos[1] + total.y,
+                                        ];
+                                        self.windows[idx].clamp_to_bounds(bounds, title_h);
+                                        self.active_gesture = Some(ActiveWindowGesture {
+                                            win_id: win_id.clone(),
+                                            kind: WindowGestureKind::Move,
+                                            pointer_origin: state.press_origin,
+                                            start_pos: state.start_window_pos,
+                                            start_size: self.windows[idx].size,
+                                        });
+                                    } else {
+                                        self.windows[idx].drag_by(delta, bounds, title_h);
+                                    }
+                                } else if state.moved_beyond_slop {
                                     self.windows[idx].drag_by(delta, bounds, title_h);
                                 }
-                            } else if state.moved_beyond_slop {
+                            } else {
                                 self.windows[idx].drag_by(delta, bounds, title_h);
                             }
-                        } else {
-                            self.windows[idx].drag_by(delta, bounds, title_h);
                         }
                     }
 
@@ -1463,9 +1578,9 @@ impl MobileWindowManager {
 
                     // Expanded body content & non-occluding resize grips.
                     if show_body {
-                        let edge_in = if self.touch_mode { 6.0 } else { 4.0 };
-                        let edge_out = (edge_hit - edge_in).max(6.0);
-                        let corner_out = if self.touch_mode { 14.0 } else { 8.0 };
+                        let edge_in = 2.0_f32;
+                        let edge_out = if self.touch_mode { 14.0 } else { 8.0 };
+                        let corner_out = if self.touch_mode { 18.0 } else { 10.0 };
                         let body_rect = Rect::from_min_max(
                             Pos2::new(win_rect.min.x + 2.0, title_rect.max.y + 1.0),
                             Pos2::new(
@@ -1504,8 +1619,20 @@ impl MobileWindowManager {
                         }
                         if corner_resp.drag_started() || corner_resp.dragged() {
                             to_focus = Some(idx);
-                            self.windows[idx].resize_by(corner_resp.drag_delta(), bounds, title_h);
-                            self.preferred_height.insert(win_id.clone(), self.windows[idx].size[1]);
+                            ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new("egui_dock_separator_dragged_this_frame"), true));
+                            if gesture_applied_win.as_deref() != Some(win_id.as_str()) {
+                                if let Some(origin) = corner_resp.interact_pointer_pos().or(pointer_pos) {
+                                    self.active_gesture = Some(ActiveWindowGesture {
+                                        win_id: win_id.clone(),
+                                        kind: WindowGestureKind::ResizeSE,
+                                        pointer_origin: origin - corner_resp.drag_delta(),
+                                        start_pos: self.windows[idx].pos,
+                                        start_size: self.windows[idx].size,
+                                    });
+                                }
+                                self.windows[idx].resize_by(corner_resp.drag_delta(), bounds, title_h);
+                                self.preferred_height.insert(win_id.clone(), self.windows[idx].size[1]);
+                            }
                         }
 
                         // Right edge resize strip outside body_rect.
@@ -1524,11 +1651,23 @@ impl MobileWindowManager {
                             }
                             if right_resp.drag_started() || right_resp.dragged() {
                                 to_focus = Some(idx);
-                                self.windows[idx].resize_by(
-                                    Vec2::new(right_resp.drag_delta().x, 0.0),
-                                    bounds,
-                                    title_h,
-                                );
+                                ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new("egui_dock_separator_dragged_this_frame"), true));
+                                if gesture_applied_win.as_deref() != Some(win_id.as_str()) {
+                                    if let Some(origin) = right_resp.interact_pointer_pos().or(pointer_pos) {
+                                        self.active_gesture = Some(ActiveWindowGesture {
+                                            win_id: win_id.clone(),
+                                            kind: WindowGestureKind::ResizeE,
+                                            pointer_origin: origin - right_resp.drag_delta(),
+                                            start_pos: self.windows[idx].pos,
+                                            start_size: self.windows[idx].size,
+                                        });
+                                    }
+                                    self.windows[idx].resize_by(
+                                        Vec2::new(right_resp.drag_delta().x, 0.0),
+                                        bounds,
+                                        title_h,
+                                    );
+                                }
                             }
                         }
 
@@ -1548,12 +1687,24 @@ impl MobileWindowManager {
                             }
                             if bottom_resp.drag_started() || bottom_resp.dragged() {
                                 to_focus = Some(idx);
-                                self.windows[idx].resize_by(
-                                    Vec2::new(0.0, bottom_resp.drag_delta().y),
-                                    bounds,
-                                    title_h,
-                                );
-                                self.preferred_height.insert(win_id.clone(), self.windows[idx].size[1]);
+                                ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new("egui_dock_separator_dragged_this_frame"), true));
+                                if gesture_applied_win.as_deref() != Some(win_id.as_str()) {
+                                    if let Some(origin) = bottom_resp.interact_pointer_pos().or(pointer_pos) {
+                                        self.active_gesture = Some(ActiveWindowGesture {
+                                            win_id: win_id.clone(),
+                                            kind: WindowGestureKind::ResizeS,
+                                            pointer_origin: origin - bottom_resp.drag_delta(),
+                                            start_pos: self.windows[idx].pos,
+                                            start_size: self.windows[idx].size,
+                                        });
+                                    }
+                                    self.windows[idx].resize_by(
+                                        Vec2::new(0.0, bottom_resp.drag_delta().y),
+                                        bounds,
+                                        title_h,
+                                    );
+                                    self.preferred_height.insert(win_id.clone(), self.windows[idx].size[1]);
+                                }
                             }
                         }
 

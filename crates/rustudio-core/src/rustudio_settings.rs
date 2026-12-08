@@ -60,6 +60,15 @@ pub enum OptKind {
     Bool,
     /// (saved value, shown text)
     Choice(&'static [(&'static str, &'static str)]),
+    /// Continuous numeric setting with a slider and typed input.
+    Float {
+        default: f32,
+        min: f32,
+        max: f32,
+        slider_min: f32,
+        slider_max: f32,
+        log: bool,
+    },
     Path,
     /// Whole-number setting clamped to `min..=max` with an optional unit suffix (e.g. "s").
     IntRange { min: u64, max: u64, suffix: &'static str },
@@ -109,16 +118,20 @@ pub enum BuiltinTool {
     ViewSelector,
     RigBuilder,
     MaterialPicker,
+    AnimationEditor,
+    UiEditor,
 }
 
 impl BuiltinTool {
-    pub const ALL: [BuiltinTool; 6] = [
+    pub const ALL: [BuiltinTool; 8] = [
         BuiltinTool::Toolbox,
         BuiltinTool::TerrainEditor,
         BuiltinTool::Draggers,
         BuiltinTool::ViewSelector,
         BuiltinTool::RigBuilder,
         BuiltinTool::MaterialPicker,
+        BuiltinTool::AnimationEditor,
+        BuiltinTool::UiEditor,
     ];
 
     pub fn key(self) -> &'static str {
@@ -129,6 +142,8 @@ impl BuiltinTool {
             BuiltinTool::ViewSelector => "builtin_view_selector",
             BuiltinTool::RigBuilder => "builtin_rig_builder",
             BuiltinTool::MaterialPicker => "builtin_material_picker",
+            BuiltinTool::AnimationEditor => "builtin_animation_editor",
+            BuiltinTool::UiEditor => "builtin_ui_editor",
         }
     }
 
@@ -140,6 +155,8 @@ impl BuiltinTool {
             BuiltinTool::ViewSelector => "RUSTUDIO_BUILTIN_VIEW_SELECTOR",
             BuiltinTool::RigBuilder => "RUSTUDIO_BUILTIN_RIG_BUILDER",
             BuiltinTool::MaterialPicker => "RUSTUDIO_BUILTIN_MATERIAL_PICKER",
+            BuiltinTool::AnimationEditor => "RUSTUDIO_BUILTIN_ANIMATION_EDITOR",
+            BuiltinTool::UiEditor => "RUSTUDIO_BUILTIN_UI_EDITOR",
         }
     }
 
@@ -164,6 +181,10 @@ impl BuiltinTool {
             Some(BuiltinTool::RigBuilder)
         } else if stem.eq_ignore_ascii_case("MaterialPicker") {
             Some(BuiltinTool::MaterialPicker)
+        } else if stem.eq_ignore_ascii_case("AnimationClipEditor") {
+            Some(BuiltinTool::AnimationEditor)
+        } else if stem.eq_ignore_ascii_case("UIEditor") {
+            Some(BuiltinTool::UiEditor)
         } else {
             None
         }
@@ -181,6 +202,8 @@ pub struct BuiltinToolChoices {
     pub view_selector: ToolImpl,
     pub rig_builder: ToolImpl,
     pub material_picker: ToolImpl,
+    pub animation_editor: ToolImpl,
+    pub ui_editor: ToolImpl,
 }
 
 impl BuiltinToolChoices {
@@ -194,6 +217,8 @@ impl BuiltinToolChoices {
             view_selector: builtin_tool_impl(BuiltinTool::ViewSelector),
             rig_builder: builtin_tool_impl(BuiltinTool::RigBuilder),
             material_picker: builtin_tool_impl(BuiltinTool::MaterialPicker),
+            animation_editor: builtin_tool_impl(BuiltinTool::AnimationEditor),
+            ui_editor: builtin_tool_impl(BuiltinTool::UiEditor),
         }
     }
 
@@ -208,6 +233,8 @@ impl BuiltinToolChoices {
             view_selector: ToolImpl::Roblox,
             rig_builder: ToolImpl::Roblox,
             material_picker: ToolImpl::Roblox,
+            animation_editor: ToolImpl::Roblox,
+            ui_editor: ToolImpl::Roblox,
         }
     }
 
@@ -219,6 +246,8 @@ impl BuiltinToolChoices {
             BuiltinTool::ViewSelector => self.view_selector,
             BuiltinTool::RigBuilder => self.rig_builder,
             BuiltinTool::MaterialPicker => self.material_picker,
+            BuiltinTool::AnimationEditor => self.animation_editor,
+            BuiltinTool::UiEditor => self.ui_editor,
         }
     }
 
@@ -507,6 +536,44 @@ pub const OPTS: &[Opt] = &[
         kind: OptKind::Bool,
     },
     Opt {
+        key: "camera_sensitivity",
+        cat: "Camera",
+        label: "Camera sensitivity",
+        desc: "Scales viewport camera mouse look speed (right-drag and Alt-drag orbit). Lower this if a high-DPI mouse feels too sensitive. 1.00 matches Studio.",
+        env: "RUSTUDIO_CAMERA_SENSITIVITY",
+        kind: OptKind::Float {
+            default: CAMERA_SENSITIVITY_DEFAULT,
+            min: CAMERA_SENSITIVITY_MIN,
+            max: CAMERA_SENSITIVITY_MAX,
+            slider_min: 0.05,
+            slider_max: 4.0,
+            log: true,
+        },
+    },
+    Opt {
+        key: "play_mouse_sensitivity",
+        cat: "Camera",
+        label: "Playtest mouse sensitivity",
+        desc: "Scales raw mouse look input during Play (multiplies Roblox's in-game Camera Sensitivity). Lower this if a high-DPI mouse feels too fast in Play. 1.00 matches Studio.",
+        env: "RUSTUDIO_PLAY_MOUSE_SENSITIVITY",
+        kind: OptKind::Float {
+            default: CAMERA_SENSITIVITY_DEFAULT,
+            min: CAMERA_SENSITIVITY_MIN,
+            max: CAMERA_SENSITIVITY_MAX,
+            slider_min: 0.05,
+            slider_max: 4.0,
+            log: true,
+        },
+    },
+    Opt {
+        key: "camera_invert_y",
+        cat: "Camera",
+        label: "Invert camera Y",
+        desc: "Inverts vertical mouse look when right-dragging or Alt-dragging in the editor viewport.",
+        env: "RUSTUDIO_CAMERA_INVERT_Y",
+        kind: OptKind::Bool,
+    },
+    Opt {
         key: "solver",
         cat: "Physics",
         label: "Physics solver",
@@ -619,6 +686,22 @@ pub const OPTS: &[Opt] = &[
         kind: OptKind::Choice(TOOL_IMPLS),
     },
     Opt {
+        key: "builtin_animation_editor",
+        cat: "Plugins",
+        label: "Animation Editor",
+        desc: "Use rustudio's native Animation Editor or Roblox's built-in AnimationClipEditor plugin. Applies when opening a place or restarting.",
+        env: "RUSTUDIO_BUILTIN_ANIMATION_EDITOR",
+        kind: OptKind::Choice(TOOL_IMPLS),
+    },
+    Opt {
+        key: "builtin_ui_editor",
+        cat: "Plugins",
+        label: "UI Editor",
+        desc: "Use rustudio's native 2D GUI gizmos or Roblox's built-in UIEditor plugin. Applies when opening a place or restarting.",
+        env: "RUSTUDIO_BUILTIN_UI_EDITOR",
+        kind: OptKind::Choice(TOOL_IMPLS),
+    },
+    Opt {
         key: "project_any_path",
         cat: "Projects",
         label: "Let project files reach outside their repository",
@@ -641,6 +724,14 @@ pub const OPTS: &[Opt] = &[
         desc: "Seconds between background auto-save snapshots (3–300s, default 10s).",
         env: "RUSTUDIO_AUTOSAVE_INTERVAL",
         kind: OptKind::IntRange { min: 3, max: 300, suffix: "s" },
+    },
+    Opt {
+        key: "debug_logging",
+        cat: "Diagnostics",
+        label: "Debug logging",
+        desc: "Records extra diagnostic lines for troubleshooting. Off by default on desktop; on by default on Android.",
+        env: "RUSTUDIO_DEBUG_LOGGING",
+        kind: OptKind::Bool,
     },
     Opt {
         key: "update_check",
@@ -701,7 +792,10 @@ pub fn init(persist: bool) {
     let mut s = STORE.write().unwrap();
     s.vals = Some(vals);
     s.file = Some(f);
+    SETTINGS_GEN.fetch_add(1, std::sync::atomic::Ordering::Release);
 }
+
+static SETTINGS_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
 fn saved(key: &str) -> Option<Value> {
     STORE.read().unwrap().vals.as_ref()?.get(key).cloned()
@@ -724,6 +818,7 @@ pub fn set(key: &str, v: Option<Value>) {
     };
     if changed {
         s.dirty = Some(Instant::now());
+        SETTINGS_GEN.fetch_add(1, std::sync::atomic::Ordering::Release);
     }
 }
 
@@ -756,6 +851,120 @@ pub fn tick() {
 
 fn env(name: &str) -> Option<String> {
     std::env::var_os(name).map(|v| v.to_string_lossy().into_owned())
+}
+
+pub const CAMERA_SENSITIVITY_DEFAULT: f32 = 1.0;
+pub const CAMERA_SENSITIVITY_MIN: f32 = 0.01;
+pub const CAMERA_SENSITIVITY_MAX: f32 = 10.0;
+
+/// Parses a positive numeric multiplier ("0.25", "0.25x", "25%") clamped to `[min, max]`.
+pub fn parse_float(raw: &str, min: f32, max: f32) -> Option<f32> {
+    let t = raw.trim();
+    if t.is_empty() {
+        return None;
+    }
+    let val = if let Some(pct) = t.strip_suffix('%') {
+        pct.trim().parse::<f32>().ok()? / 100.0
+    } else {
+        t.trim_end_matches(|c: char| c == 'x' || c == 'X')
+            .trim()
+            .parse::<f32>()
+            .ok()?
+    };
+    (val.is_finite() && val > 0.0).then(|| val.clamp(min, max))
+}
+
+pub fn format_float(v: f32) -> String {
+    format!("{v:.2}")
+}
+
+pub fn resolve_float(env: Option<&str>, saved: Option<&Value>, default: f32, min: f32, max: f32) -> f32 {
+    if let Some(raw) = env {
+        return parse_float(raw, min, max).unwrap_or(default);
+    }
+    if let Some(v) = saved {
+        if let Some(n) = v.as_f64() {
+            let f = n as f32;
+            if f.is_finite() && f > 0.0 {
+                return f.clamp(min, max);
+            }
+        } else if let Some(s) = v.as_str() {
+            if let Some(f) = parse_float(s, min, max) {
+                return f;
+            }
+        }
+    }
+    default
+}
+
+pub fn resolve_bool_off_default(env: Option<&str>, saved: Option<&Value>) -> bool {
+    match env {
+        Some(v) => {
+            let v = v.trim();
+            v == "1" || v.eq_ignore_ascii_case("true") || v.eq_ignore_ascii_case("on")
+        }
+        None => saved.and_then(Value::as_bool).unwrap_or(false),
+    }
+}
+
+pub fn resolve_bool_on_default(env: Option<&str>, saved: Option<&Value>) -> bool {
+    match env {
+        Some(v) => {
+            let v = v.trim();
+            !(v == "0" || v.eq_ignore_ascii_case("false") || v.eq_ignore_ascii_case("off"))
+        }
+        None => saved.and_then(Value::as_bool).unwrap_or(true),
+    }
+}
+
+pub fn camera_sensitivity() -> f32 {
+    resolve_float(
+        env("RUSTUDIO_CAMERA_SENSITIVITY").as_deref(),
+        saved("camera_sensitivity").as_ref(),
+        CAMERA_SENSITIVITY_DEFAULT,
+        CAMERA_SENSITIVITY_MIN,
+        CAMERA_SENSITIVITY_MAX,
+    )
+}
+
+pub fn play_mouse_sensitivity() -> f32 {
+    resolve_float(
+        env("RUSTUDIO_PLAY_MOUSE_SENSITIVITY").as_deref(),
+        saved("play_mouse_sensitivity").as_ref(),
+        CAMERA_SENSITIVITY_DEFAULT,
+        CAMERA_SENSITIVITY_MIN,
+        CAMERA_SENSITIVITY_MAX,
+    )
+}
+
+pub fn camera_invert_y() -> bool {
+    resolve_bool_off_default(
+        env("RUSTUDIO_CAMERA_INVERT_Y").as_deref(),
+        saved("camera_invert_y").as_ref(),
+    )
+}
+
+pub fn debug_logging() -> bool {
+    if cfg!(target_os = "android") {
+        return resolve_bool_on_default(
+            env("RUSTUDIO_DEBUG_LOGGING").as_deref(),
+            saved("debug_logging").as_ref(),
+        );
+    }
+    resolve_bool_off_default(
+        env("RUSTUDIO_DEBUG_LOGGING").as_deref(),
+        saved("debug_logging").as_ref(),
+    )
+}
+
+pub fn set_float(key: &str, v: f32, default: f32, min: f32, max: f32) {
+    if !v.is_finite() {
+        return;
+    }
+    let clamped = v.clamp(min, max);
+    let rounded = ((clamped as f64) * 10_000.0).round() / 10_000.0;
+    let keep = (rounded - default as f64).abs() > 1e-4;
+    set(key, keep.then(|| serde_json::json!(rounded)));
 }
 
 /// The solver: `RUSTUDIO_SOLVER` (as before: unset/empty/studio, rapier,
@@ -1082,6 +1291,7 @@ pub fn restart_pending(o: &Opt) -> bool {
         Shown::Choice(n) => n.to_string(),
         Shown::Path(p) => p,
         Shown::Int(n) => n.to_string(),
+        Shown::Float(f) => format_float(f),
         Shown::Action => String::new(),
     };
     let mut first = FIRST_SHOWN.lock().unwrap_or_else(|e| e.into_inner());
@@ -1093,6 +1303,7 @@ pub fn restart_pending(o: &Opt) -> bool {
 pub enum Shown {
     Bool(bool),
     Choice(usize),
+    Float(f32),
     Path(String),
     Int(u64),
     Action,
@@ -1176,11 +1387,35 @@ fn resolve_choice_index(
 }
 
 pub fn performance_choice(key: &str) -> usize {
+    thread_local! {
+        static CACHE: std::cell::RefCell<(u64, Vec<(&'static str, usize)>)> =
+            const { std::cell::RefCell::new((0, Vec::new())) };
+    }
     let o = opt(key);
     let OptKind::Choice(items) = o.kind else { return 0 };
+    let generation = SETTINGS_GEN.load(std::sync::atomic::Ordering::Acquire);
+    let cached = CACHE.with(|c| {
+        let mut b = c.borrow_mut();
+        if b.0 != generation {
+            b.0 = generation;
+            b.1.clear();
+            return None;
+        }
+        b.1.iter().find(|(k, _)| *k == o.key).map(|(_, v)| *v)
+    });
+    if let Some(idx) = cached {
+        return idx;
+    }
     let env_val = env(o.env);
     let saved_val = saved(key).and_then(|v| v.as_str().map(str::to_owned));
-    resolve_choice_index(key, items, env_val.as_deref(), saved_val.as_deref(), choice_default(key))
+    let idx = resolve_choice_index(key, items, env_val.as_deref(), saved_val.as_deref(), choice_default(key));
+    CACHE.with(|c| {
+        let mut b = c.borrow_mut();
+        if b.0 == generation {
+            b.1.push((o.key, idx));
+        }
+    });
+    idx
 }
 
 /// The selected choice's saved id for a Performance row ("50", "low", "off"),
@@ -1605,6 +1840,9 @@ pub fn ui_scale_choice_index() -> usize {
     UI_SCALE_CHOICES.iter().position(|&c| c == key).unwrap_or(6)
 }
 
+#[cfg(target_os = "android")]
+pub const AUTOSAVE_INTERVAL_DEFAULT_SECS: u64 = 60;
+#[cfg(not(target_os = "android"))]
 pub const AUTOSAVE_INTERVAL_DEFAULT_SECS: u64 = 10;
 pub const AUTOSAVE_INTERVAL_MIN_SECS: u64 = 3;
 pub const AUTOSAVE_INTERVAL_MAX_SECS: u64 = 300;
@@ -1695,6 +1933,9 @@ pub fn shown(o: &Opt) -> Shown {
         "virtual_mouse_reset_layout" => Shown::Action,
         "display_cutout_mode" => Shown::Choice(performance_choice("display_cutout_mode")),
         "discord_rpc" => Shown::Bool(discord_rpc_enabled()),
+        "camera_sensitivity" => Shown::Float(camera_sensitivity()),
+        "play_mouse_sensitivity" => Shown::Float(play_mouse_sensitivity()),
+        "camera_invert_y" => Shown::Bool(camera_invert_y()),
         key if o.cat == "Performance" && matches!(o.kind, OptKind::Choice(_)) => Shown::Choice(performance_choice(key)),
         "solver" => Shown::Choice(if solver_now() == SolverKind::Rapier { 1 } else { 0 }),
         "spin_guard" => Shown::Bool(spin_guard_now()),
@@ -1708,10 +1949,13 @@ pub fn shown(o: &Opt) -> Shown {
         "builtin_view_selector" => Shown::Choice(usize::from(builtin_tool_impl(BuiltinTool::ViewSelector) == ToolImpl::Roblox)),
         "builtin_rig_builder" => Shown::Choice(usize::from(builtin_tool_impl(BuiltinTool::RigBuilder) == ToolImpl::Roblox)),
         "builtin_material_picker" => Shown::Choice(usize::from(builtin_tool_impl(BuiltinTool::MaterialPicker) == ToolImpl::Roblox)),
+        "builtin_animation_editor" => Shown::Choice(usize::from(builtin_tool_impl(BuiltinTool::AnimationEditor) == ToolImpl::Roblox)),
+        "builtin_ui_editor" => Shown::Choice(usize::from(builtin_tool_impl(BuiltinTool::UiEditor) == ToolImpl::Roblox)),
         "project_any_path" => Shown::Bool(project_any_path()),
         "classic_death_sound" => Shown::Bool(classic_death_sound_fetch()),
         "autosave_enabled" => Shown::Bool(autosave_enabled()),
         "autosave_interval_secs" => Shown::Int(autosave_interval_secs()),
+        "debug_logging" => Shown::Bool(debug_logging()),
         "update_check" => Shown::Bool(update_check()),
         "local_assets" => Shown::Path(local_assets().map(|p| p.display().to_string()).unwrap_or_default()),
         _ => Shown::Bool(false),
@@ -1749,7 +1993,9 @@ pub fn bool_default(key: &str) -> bool {
         | "virtual_mouse"
         | "virtual_mouse_natural_scroll"
         | "discord_rpc"
-        | "discord_prompt_seen" => false,
+        | "discord_prompt_seen"
+        | "camera_invert_y" => false,
+        "debug_logging" => cfg!(target_os = "android"),
         "mobile_floating_windows" | "editor_joystick" => cfg!(target_os = "android"),
         _ => true,
     }
@@ -1979,6 +2225,7 @@ mod tests {
             match (o.kind, shown(o)) {
                 (OptKind::Bool, Shown::Bool(_))
                 | (OptKind::Choice(_), Shown::Choice(_))
+                | (OptKind::Float { .. }, Shown::Float(_))
                 | (OptKind::Path, Shown::Path(_))
                 | (OptKind::IntRange { .. }, Shown::Int(_))
                 | (OptKind::Action { .. }, Shown::Action) => {}
@@ -2083,6 +2330,8 @@ mod tests {
             view_selector: ToolImpl::Roblox,
             rig_builder: ToolImpl::Roblox,
             material_picker: ToolImpl::Roblox,
+            animation_editor: ToolImpl::Roblox,
+            ui_editor: ToolImpl::Roblox,
         };
         for tool in BuiltinTool::ALL {
             assert!(!off.use_roblox(tool));

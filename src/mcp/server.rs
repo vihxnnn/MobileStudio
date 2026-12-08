@@ -232,6 +232,15 @@ pub fn token_ok(header: Option<&str>, token: &str) -> bool {
     given.len() == token.len() && given.bytes().zip(token.bytes()).fold(0u8, |acc, (a, b)| acc | (a ^ b)) == 0
 }
 
+/// The MCP endpoint's paths: `/`, `/mcp` and `/mcp/<token>`. None for any
+/// other path, else the token the path carries, if it does.
+fn endpoint(path: &str) -> Option<Option<&str>> {
+    match path {
+        "/" | "/mcp" => Some(None),
+        _ => path.strip_prefix("/mcp/").filter(|t| !t.is_empty() && !t.contains('/')).map(Some),
+    }
+}
+
 fn connection(stream: TcpStream, tx: &Sender<Job>, shared: &Arc<Mutex<Shared>>, stop: &AtomicBool) {
     let _ = stream.set_read_timeout(Some(Duration::from_secs(120)));
     let Ok(mut out) = stream.try_clone() else { return };
@@ -276,16 +285,20 @@ fn handle(req: &Request, out: &mut TcpStream, tx: &Sender<Job>, shared: &Arc<Mut
         let s = shared.lock().unwrap();
         (s.token.clone(), s.require_token)
     };
-    if require && !token_ok(req.header("authorization"), &token) {
+    // Unknown paths are 404 before the token check, so a client probing for
+    // OAuth metadata (/.well-known/...) isn't told to sign in.
+    let Some(url_token) = endpoint(path) else {
+        return respond(out, "404 Not Found", &[], b"not found");
+    };
+    // The token comes in the header, or as /mcp/<token> for clients that
+    // can't send one (Claude's custom connectors with "No sign-in").
+    if require && !token_ok(req.header("authorization"), &token) && !token_ok(url_token, &token) {
         return respond(
             out,
             "401 Unauthorized",
             &[("Content-Type", "application/json".into()), ("WWW-Authenticate", "Bearer".into())],
             br#"{"error":"rustudio MCP: missing or wrong token (Authorization: Bearer <token>; the MCP panel in rustudio's top bar shows it)"}"#,
         );
-    }
-    if path != "/mcp" && path != "/" {
-        return respond(out, "404 Not Found", &[], b"not found");
     }
     let session = req.header("mcp-session-id").map(String::from);
     match req.method.as_str() {
@@ -475,6 +488,16 @@ mod tests {
         assert!(!token_ok(Some("Bearer abc124"), "abc123"));
         assert!(!token_ok(Some("Bearer abc"), "abc123"));
         assert!(!token_ok(None, "abc123"));
+    }
+
+    #[test]
+    fn endpoint_paths() {
+        assert_eq!(endpoint("/mcp"), Some(None));
+        assert_eq!(endpoint("/"), Some(None));
+        assert_eq!(endpoint("/mcp/abc"), Some(Some("abc")));
+        assert_eq!(endpoint("/mcp/"), None);
+        assert_eq!(endpoint("/mcp/abc/def"), None);
+        assert_eq!(endpoint("/.well-known/oauth-protected-resource"), None);
     }
 
     #[test]

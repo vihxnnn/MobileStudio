@@ -255,6 +255,100 @@ pub fn dark_palette() -> ThemePalette {
     }
 }
 
+/// Built-in Rosé Pine (Dark) theme (`rose-pine`, ported from upstream #108).
+pub fn rose_pine_palette() -> ThemePalette {
+    ThemePalette {
+        is_light: false,
+
+        // Core Surfaces
+        canvas: rgb(0x19, 0x17, 0x24),
+        bar: rgb(0x19, 0x17, 0x24),
+        chrome: rgb(0x19, 0x17, 0x24),
+        panel: rgb(0x1F, 0x1D, 0x2F),
+        panel_alt: rgb(0x26, 0x23, 0x3A),
+        card: rgb(0x1F, 0x1D, 0x2F),
+        card_hover: rgb(0x2E, 0x2B, 0x47),
+        input_bg: rgb(0x26, 0x23, 0x3A),
+        pill_bg: rgb(0x26, 0x23, 0x3A),
+        pill_hover: rgb(0x2E, 0x2B, 0x47),
+        popup_bg: rgb(0x1F, 0x1D, 0x2F),
+        overlay_scrim: rgba(0x11, 0x10, 0x19, 0xB8),
+
+        // Borders & Dividers
+        border: rgb(0x40, 0x3D, 0x52),
+        border_subtle: rgb(0x26, 0x23, 0x3A),
+        border_strong: rgb(0x52, 0x4F, 0x67),
+        divider: rgb(0x40, 0x3D, 0x52),
+
+        // Text
+        text: rgb(0xE0, 0xDE, 0xF4),
+        text_muted: rgb(0x90, 0x8C, 0xAA),
+        text_dim: rgb(0x6E, 0x6A, 0x86),
+        text_on_accent: rgb(0x19, 0x17, 0x24),
+
+        // Accents & Semantic
+        accent: rgb(0xEB, 0xBC, 0xBA),
+        accent_hover: rgb(0xF2, 0xCD, 0xCB),
+        accent_soft: rgba(0xEB, 0xBC, 0xBA, 0x33),
+        accent_secondary: rgb(0xC4, 0xA7, 0xE7),
+        success: rgb(0x9C, 0xCF, 0xD8),
+        warning: rgb(0xF6, 0xC1, 0x77),
+        danger: rgb(0xEB, 0x6F, 0x92),
+        info: rgb(0x9C, 0xCF, 0xD8),
+
+        // Selection & Tabs
+        selection: rgb(0x40, 0x3D, 0x52),
+        selection_text: rgb(0xE0, 0xDE, 0xF4),
+        tab_active: rgb(0x26, 0x23, 0x3A),
+        tab_inactive: rgb(0x19, 0x17, 0x24),
+        tab_hover: rgb(0x2E, 0x2B, 0x47),
+        hover: rgb(0x2E, 0x2B, 0x47),
+
+        // Scrollbars & Controls
+        scrollbar_bg: rgb(0x19, 0x17, 0x24),
+        scrollbar_thumb: rgb(0x40, 0x3D, 0x52),
+        checkbox_bg: rgb(0x26, 0x23, 0x3A),
+        slider_track: rgb(0x40, 0x3D, 0x52),
+        slider_fill: rgb(0xC4, 0xA7, 0xE7),
+
+        // Specialized Panels
+        start_sidebar: rgb(0x19, 0x17, 0x24),
+        start_canvas: rgb(0x19, 0x17, 0x24),
+        start_card: rgb(0x1F, 0x1D, 0x2F),
+        start_card_hover: rgb(0x2E, 0x2B, 0x47),
+
+        explorer_row_alt: rgb(0x21, 0x20, 0x2E),
+        explorer_selected: rgb(0x40, 0x3D, 0x52),
+
+        output_info: rgb(0x9C, 0xCF, 0xD8),
+        output_warn: rgb(0xF6, 0xC1, 0x77),
+        output_error: rgb(0xEB, 0x6F, 0x92),
+        output_print: rgb(0xE0, 0xDE, 0xF4),
+
+        anim_bg: rgb(0x19, 0x17, 0x24),
+        anim_header: rgb(0x1F, 0x1D, 0x2F),
+        anim_track_even: rgb(0x1F, 0x1D, 0x2F),
+        anim_track_odd: rgb(0x1C, 0x1A, 0x2A),
+        anim_playhead: rgb(0xEB, 0xBC, 0xBA),
+        anim_keyframe: rgb(0x9C, 0xCF, 0xD8),
+        anim_keyframe_selected: rgb(0xF6, 0xC1, 0x77),
+        anim_accent: rgb(0xC4, 0xA7, 0xE7),
+        anim_event: rgb(0xEB, 0x6F, 0x92),
+
+        script_bg: rgb(0x19, 0x17, 0x24),
+        script_gutter: rgb(0x1F, 0x1D, 0x2F),
+        script_line_highlight: rgba(0x40, 0x3D, 0x52, 0x80),
+
+        status_bar: rgb(0x19, 0x17, 0x24),
+        status_playing: rgb(0x31, 0x74, 0x8F),
+
+        joystick_bg: rgb(0x19, 0x17, 0x24),
+        joystick_ring: rgb(0xE0, 0xDE, 0xF4),
+        joystick_knob: rgb(0xEB, 0xBC, 0xBA),
+        joystick_accent: rgb(0xC4, 0xA7, 0xE7),
+    }
+}
+
 /// Built-in crisp modern studio Light theme (`light`).
 pub fn light_palette() -> ThemePalette {
     ThemePalette {
@@ -493,14 +587,28 @@ fn state() -> &'static RwLock<ThemeState> {
     })
 }
 
-/// Returns the active `ThemePalette` (zero heap allocations).
+/// Returns the active `ThemePalette` (zero heap allocations, lock-free thread-local cache).
 pub fn current() -> ThemePalette {
-    state().read().unwrap().palette
+    use std::cell::Cell;
+    thread_local! {
+        static CACHE: Cell<(u64, ThemePalette)> = Cell::new((u64::MAX, dark_palette()));
+    }
+    let gen = GENERATION.load(Ordering::Relaxed);
+    CACHE.with(|c| {
+        let (cached_gen, pal) = c.get();
+        if cached_gen == gen {
+            pal
+        } else {
+            let fresh = state().read().unwrap().palette;
+            c.set((gen, fresh));
+            fresh
+        }
+    })
 }
 
 /// Returns true if the active theme uses light polarity.
 pub fn is_light() -> bool {
-    state().read().unwrap().palette.is_light
+    current().is_light
 }
 
 /// Returns the active theme identifier (`"dark"`, `"light"`, `"christmas"`, or imported theme ID).
@@ -521,6 +629,8 @@ fn palette_for_id(id: &str, imported: &[CustomTheme]) -> Option<(String, ThemePa
         Some(("light".to_string(), light_palette()))
     } else if norm.eq_ignore_ascii_case("christmas") {
         Some(("christmas".to_string(), christmas_palette()))
+    } else if norm.eq_ignore_ascii_case("rose-pine") || norm.eq_ignore_ascii_case("rustudio.rose-pine") {
+        Some(("rose-pine".to_string(), rose_pine_palette()))
     } else {
         imported
             .iter()
@@ -1032,7 +1142,7 @@ fn slugify_theme_id(name: &str) -> String {
     } else {
         trimmed
     };
-    if matches!(base.as_str(), "dark" | "light" | "christmas") {
+    if matches!(base.as_str(), "dark" | "light" | "christmas" | "rose-pine") {
         format!("custom-{base}")
     } else {
         base

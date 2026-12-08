@@ -556,6 +556,18 @@ impl PluginUi {
         }
     }
 
+    /// Returns the plugin `CoreGui` object under `p`, if any (e.g. F3X toolbars
+    /// drawn over the viewport).
+    pub fn core_object_at(&self, p: egui::Pos2) -> Option<Ref> {
+        self.core.core_hit_at(p)
+    }
+
+    /// True when a painted or interactive `CoreGui` object (such as a floating
+    /// plugin toolbar or button) covers screen point `p`.
+    pub fn core_gui_at(&self, p: Pos2) -> bool {
+        self.core.core_hit_at(p).is_some()
+    }
+
     /// ViewportFrames drawn inside edit plugin widgets or CoreGui.
     pub fn collect_viewport_frames(&self, out: &mut HashSet<Ref>) {
         out.extend(self.core.viewport_frames().iter().copied());
@@ -697,6 +709,13 @@ fn str_prop(d: &Document, r: Ref, name: &str) -> String {
         Some(Variant::Content(c)) => c.as_uri().unwrap_or("").to_string(),
         _ => String::new(),
     }
+}
+
+/// Whether widget `r` still has a panel: a widget the plugin destroyed
+/// stays in the DataModel (Lua may still hold it) with no parent, and its
+/// panel goes, as in Studio.
+fn widget_alive(d: &Document, r: Ref) -> bool {
+    r.is_some() && d.dom.get_by_ref(r).is_some_and(|i| i.parent().is_some())
 }
 
 fn key_name(k: egui::Key) -> Option<&'static str> {
@@ -892,7 +911,7 @@ impl Editor {
         let play_now = self.game.play.is_some();
         let ui_rev = self.plugins.ui_rev();
         static PLUGIN_DEBUG: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        let debug_on = *PLUGIN_DEBUG.get_or_init(|| std::env::var_os("RUSTUDIO_PLUGIN_DEBUG").is_some());
+        let debug_on = *PLUGIN_DEBUG.get_or_init(|| { static DBG: std::sync::OnceLock<bool> = std::sync::OnceLock::new(); *DBG.get_or_init(|| std::env::var_os("RUSTUDIO_PLUGIN_DEBUG").is_some()) });
         if !play_now
             && !self.plugin_ui.had_play
             && self.plugin_ui.slots.is_empty()
@@ -1050,7 +1069,7 @@ impl Editor {
                     s.r = Ref::none();
                     s.plugin = None;
                 }
-                let alive = s.r.is_some() && doc.exists(s.r);
+                let alive = widget_alive(doc, s.r);
                 let enabled = alive && matches!(doc.prop(s.r, "Enabled"), Some(Variant::Bool(true)));
                 s.enabled = enabled;
                 s.want = enabled && at == front;
@@ -1159,7 +1178,7 @@ impl Editor {
             let c = float_client(rs.float[0], rs.float[1]);
             let want = egui::vec2(c[0].max(rs.min_size[0]), c[1].max(rs.min_size[1]));
             let d = want - rect.size();
-            if std::env::var_os("RUSTUDIO_PLUGIN_DEBUG").is_some() {
+            if { static DBG: std::sync::OnceLock<bool> = std::sync::OnceLock::new(); *DBG.get_or_init(|| std::env::var_os("RUSTUDIO_PLUGIN_DEBUG").is_some()) } {
                 eprintln!("[plugin-float] {} content {:?} want {want:?} win {:?} area {:?}", s.key, rect.size(), s.win, r.dock_area);
             }
             // (the last correction changed nothing: the window is held by the
@@ -1381,19 +1400,26 @@ impl Editor {
                 _ => None,
             })
         });
+        let vp_layer = resp.layer_id;
+        let on_vp_layer = |p: Pos2| {
+            ctx.layer_id_at(p).is_none_or(|l| {
+                l == vp_layer || l.order == egui::Order::Background
+            })
+        };
         let pointer = primary_press_pos
+            .filter(|p| on_vp_layer(*p))
             .or_else(|| resp.hover_pos())
             .or_else(|| if self.toolbox_drag_in_live() { ctx.pointer_hover_pos() } else { None })
             .or_else(|| {
                 if self.plugin_ui.view_buttons[0]
                     || ctx.input(|i| i.pointer.any_down() || i.pointer.any_pressed() || i.pointer.any_released())
                 {
-                    ctx.input(|i| i.pointer.interact_pos())
+                    ctx.input(|i| i.pointer.interact_pos()).filter(|p| on_vp_layer(*p))
                 } else {
                     None
                 }
             })
-            .or(event_pos)
+            .or_else(|| event_pos.filter(|p| on_vp_layer(*p)))
             .filter(|p| rect.contains(*p));
         let prev_xy = self.plugin_ui.view.xy;
         let was_over = prev_xy.is_some();
@@ -1405,8 +1431,13 @@ impl Editor {
         if let Some(p) = pointer {
             let ray = self.game.cam.ray(rect, p);
             let xy_rel = [p.x - rect.min.x, p.y - rect.min.y];
-            let need_pick = active_plugin
-                || ctx.input(|i| i.pointer.any_down() || i.pointer.any_pressed() || i.pointer.any_released());
+            let camera_orbiting = !allow_input
+                || self.game.look_grab.is_some()
+                || self.game.touch.mode() == Some(rustudio_engine::touch_input::Mode::Look);
+            let primary_active = ctx.input(|i| {
+                i.pointer.primary_down() || i.pointer.primary_pressed() || i.pointer.primary_released()
+            });
+            let need_pick = !camera_orbiting && (active_plugin || primary_active);
             let hit = if need_pick {
                 let filter = self.plugins.edit_mouse_target_filter();
                 let cam_sig = {
@@ -1462,7 +1493,7 @@ impl Editor {
             ..
         } = self;
         let gui_took = if show_gui {
-            if std::env::var_os("RUSTUDIO_NO_GUI").is_none() {
+            if { static NO_GUI: std::sync::OnceLock<bool> = std::sync::OnceLock::new(); !*NO_GUI.get_or_init(|| std::env::var_os("RUSTUDIO_NO_GUI").is_some()) } {
                 plugin_ui.core.draw(
                     ctx,
                     painter,
@@ -1517,7 +1548,10 @@ impl Editor {
         // The active plugin's PluginMouse (F57: not over interactive CoreGui GUI).
         let active = self.plugins.active_plugin().is_some();
         let exclusive = self.plugins.active_plugin_exclusive_mouse();
-        let (sync_adorn_hit, sync_handles_hit) = if self.plugins.is_idle() {
+        let camera_orbiting = !allow_input
+            || self.game.look_grab.is_some()
+            || self.game.touch.mode() == Some(rustudio_engine::touch_input::Mode::Look);
+        let (sync_adorn_hit, sync_handles_hit) = if self.plugins.is_idle() || camera_orbiting {
             (false, false)
         } else if let Some(p) = pointer {
             let xy_key = [p.x, p.y];
@@ -1537,7 +1571,12 @@ impl Editor {
             (s.adorn_hot || sync_adorn_hit, s.adorn_handles || sync_handles_hit)
         };
         let mut took = gui_took
-            || (over_gui && ctx.input(|i| i.pointer.primary_down() || i.pointer.primary_pressed()))
+            || (over_gui && ctx.input(|i| {
+                i.pointer.primary_down()
+                    || i.pointer.primary_pressed()
+                    || i.pointer.secondary_down()
+                    || i.pointer.secondary_pressed()
+            }))
             || (adorn_hot && pointer.is_some())
             || (exclusive && pointer.is_some());
         let mut defer_b1_up = false;
@@ -1684,8 +1723,10 @@ impl Editor {
                 (i.pointer.delta(), w)
             });
             let gp = over_gui || adorn_handles;
-            let want_uis_move = active
-                || ctx.input(|i| i.pointer.any_down() || i.pointer.any_pressed() || i.pointer.any_released());
+            let any_btn_active = ctx.input(|i| {
+                i.pointer.any_down() || i.pointer.any_pressed() || i.pointer.any_released()
+            });
+            let want_uis_move = !camera_orbiting && (active || any_btn_active || over_gui);
             if want_uis_move && (delta != egui::Vec2::ZERO || !was_over || pos_changed) {
                 let d = if delta != egui::Vec2::ZERO {
                     [delta.x, delta.y]
@@ -2849,6 +2890,7 @@ impl Editor {
                                         "CylinderHandleAdornment" => {
                                             let h = num_prop("Height", 1.0) * 0.5;
                                             let r_ad = num_prop("Radius", 1.0);
+                                            let r_ad = if r_ad.is_finite() && r_ad > 0.0 { r_ad } else { 0.0 };
                                             let inner_r = num_prop("InnerRadius", 0.0).clamp(0.0, r_ad);
                                             let ring_r = if inner_r > 1e-4 { (r_ad + inner_r) * 0.5 } else { r_ad };
                                             const RING_SEGS: usize = 16;
@@ -3023,7 +3065,7 @@ impl Editor {
                     // SAFETY: the context document stays put during this lookup.
                     let doc = unsafe { &*doc };
                     if let Some(s) = self.plugin_ui.slots.iter().find(|s| {
-                        s.at == at && s.key.starts_with(&prefix) && doc.exists(s.r)
+                        s.at == at && s.key.starts_with(&prefix) && widget_alive(doc, s.r)
                             && (str_prop(doc, s.r, "Title") == wname || str_prop(doc, s.r, "Name") == wname)
                     }) {
                         key = s.key.clone();

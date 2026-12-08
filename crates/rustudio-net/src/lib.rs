@@ -27,6 +27,7 @@
 pub mod error;
 pub mod handshake;
 pub mod joinscript;
+pub mod jupiter;
 pub mod live;
 pub mod matchmaker;
 pub mod model;

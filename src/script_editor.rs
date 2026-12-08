@@ -946,7 +946,7 @@ fn toggle_comment_lines(text: &str, sel_start: usize, sel_end: usize) -> (String
 /// 1-based line number of `byte_idx` in `text`.
 fn line_of_byte(text: &str, byte_idx: usize) -> usize {
     let end = byte_idx.min(text.len());
-    text[..end].bytes().filter(|&b| b == b'\n').count() + 1
+    text.as_bytes()[..end].iter().filter(|&&b| b == b'\n').count() + 1
 }
 
 /// A highlighted layout job; the error line gets a red wavy-looking underline.
@@ -2884,28 +2884,50 @@ impl Editor {
                             buf.text.chars().take(idx).filter(|&c| c == '\n').count() + 1
                         });
                     let lines = buf.text.split('\n').count().max(1);
-                    let digits = lines.to_string().len().max(2);
-                    let mut gutter = LayoutJob::default();
-                    for n in 1..=lines {
-                        let c = if Some(n) == error_line {
-                            pal.danger
-                        } else if Some(n) == active_line_1based {
-                            pal.text
-                        } else {
-                            pal.text_dim
-                        };
-                        let nl = if n == lines { "" } else { "\n" };
-                        gutter.append(
-                            &format!("{n:>digits$}{nl}"),
-                            0.0,
-                            TextFormat {
-                                font_id: font.clone(),
-                                color: c,
-                                ..Default::default()
-                            },
-                        );
-                    }
-                    let galley = ui.fonts_mut(|f| f.layout_job(gutter));
+                    let gutter_key = (
+                        lines,
+                        error_line,
+                        active_line_1based,
+                        font.size.to_bits(),
+                        pal.danger.to_array(),
+                        pal.text.to_array(),
+                        pal.text_dim.to_array(),
+                    );
+                    let gutter_cache_id = egui::Id::new(("script_gutter_galley", r));
+                    let cached_gutter: Option<Arc<egui::Galley>> = ui.ctx().data(|d| {
+                        d.get_temp::<((usize, Option<usize>, Option<usize>, u32, [u8; 4], [u8; 4], [u8; 4]), Arc<egui::Galley>)>(gutter_cache_id)
+                            .and_then(|(k, g)| (k == gutter_key).then_some(g))
+                    });
+                    let galley = if let Some(g) = cached_gutter {
+                        g
+                    } else {
+                        let digits = lines.to_string().len().max(2);
+                        let mut gutter = LayoutJob::default();
+                        for n in 1..=lines {
+                            let c = if Some(n) == error_line {
+                                pal.danger
+                            } else if Some(n) == active_line_1based {
+                                pal.text
+                            } else {
+                                pal.text_dim
+                            };
+                            let nl = if n == lines { "" } else { "\n" };
+                            gutter.append(
+                                &format!("{n:>digits$}{nl}"),
+                                0.0,
+                                TextFormat {
+                                    font_id: font.clone(),
+                                    color: c,
+                                    ..Default::default()
+                                },
+                            );
+                        }
+                        let g = ui.fonts_mut(|f| f.layout_job(gutter));
+                        ui.ctx().data_mut(|d| {
+                            d.insert_temp(gutter_cache_id, (gutter_key, Arc::clone(&g)));
+                        });
+                        g
+                    };
                     let bp_pad = 14.0;
                     let (rect, gutter_resp) = ui.allocate_exact_size(
                         egui::vec2(galley.size().x + 10.0 + bp_pad, galley.size().y.max(row_h)),
@@ -2962,12 +2984,44 @@ impl Editor {
                     ui.painter()
                         .galley(rect.min + egui::vec2(4.0 + bp_pad, 2.0), galley, pal.text_dim);
 
+                    let hl_cache_id = egui::Id::new(("script_hl_galley", r));
+                    let matches_hash = {
+                        use std::hash::{Hash, Hasher};
+                        let mut h = std::collections::hash_map::DefaultHasher::new();
+                        highlight_matches.hash(&mut h);
+                        highlight_active_match.hash(&mut h);
+                        h.finish()
+                    };
+                    let theme_sig = (pal.script_bg.to_array(), pal.text.to_array(), pal.accent.to_array());
                     let mut layouter = |ui: &egui::Ui,
                                         text: &dyn egui::TextBuffer,
                                         wrap_w: f32|
                      -> Arc<egui::Galley> {
+                        let s = text.as_str();
+                        let text_hash = {
+                            use std::hash::{Hash, Hasher};
+                            let mut h = std::collections::hash_map::DefaultHasher::new();
+                            s.hash(&mut h);
+                            h.finish()
+                        };
+                        let key = (
+                            text_hash,
+                            s.len(),
+                            error_line,
+                            wrap,
+                            if wrap { wrap_w.to_bits() } else { 0 },
+                            font.size.to_bits(),
+                            matches_hash,
+                            theme_sig,
+                        );
+                        if let Some(g) = ui.ctx().data(|d| {
+                            d.get_temp::<((u64, usize, Option<usize>, bool, u32, u32, u64, ([u8; 4], [u8; 4], [u8; 4])), Arc<egui::Galley>)>(hl_cache_id)
+                                .and_then(|(k, g)| (k == key).then_some(g))
+                        }) {
+                            return g;
+                        }
                         let mut job = highlight_with_matches(
-                            text.as_str(),
+                            s,
                             error_line,
                             font.clone(),
                             &highlight_matches,
@@ -2976,7 +3030,11 @@ impl Editor {
                         if wrap {
                             job.wrap.max_width = wrap_w;
                         }
-                        ui.fonts_mut(|f| f.layout_job(job))
+                        let g = ui.fonts_mut(|f| f.layout_job(job));
+                        ui.ctx().data_mut(|d| {
+                            d.insert_temp(hl_cache_id, (key, Arc::clone(&g)));
+                        });
+                        g
                     };
                     let prev_surrender = if bar_keep_kb && focused {
                         Some(ui.ctx().options_mut(|o| {

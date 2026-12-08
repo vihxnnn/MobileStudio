@@ -30,6 +30,8 @@
 
 pub mod api;
 pub mod builtin_lazy;
+pub mod builtin_suite;
+pub mod native;
 pub mod edit_sync;
 mod glue;
 pub mod widgets_ui;
@@ -185,6 +187,7 @@ pub struct PluginHost {
     play_ui: SharedPlayUi,
     deferred_rev: u64,
     pending_triggers: Vec<PendingTrigger>,
+    native: native::NativePluginHost,
 }
 
 #[derive(Default)]
@@ -234,6 +237,7 @@ impl Default for PluginHost {
             play_ui: Default::default(),
             deferred_rev: 0,
             pending_triggers: Vec::new(),
+            native: native::NativePluginHost::default(),
         }
     }
 }
@@ -494,7 +498,7 @@ impl PluginHost {
         let builtin_ids: std::collections::HashSet<PluginId> = self
             .specs
             .iter()
-            .filter(|s| s.source.is_builtin())
+            .filter(|s| s.source.is_builtin() && !matches!(s.source, PluginSource::Bundled(_)))
             .map(|s| s.id)
             .collect();
         if !builtin_ids.is_empty() {
@@ -563,6 +567,169 @@ impl PluginHost {
 
     /// Edit-DataModel ribbon / shortcuts model combining running plugins with
     /// deferred built-in stubs in load order.
+    /// Loads every bundled Rustudio Luau plugin in `dir` that isn't disabled in
+    /// the Built-in Suite preferences.
+    pub fn load_bundled_dir(&mut self, dir: &std::path::Path) -> Vec<Result<PluginId, String>> {
+        match source::bundled_dir_order(dir) {
+            Ok(list) => {
+                let mut out = Vec::new();
+                for src in list {
+                    if !self.native.is_suite_disabled(&src.plugin_name()) {
+                        out.push(self.load(src));
+                    }
+                }
+                out
+            }
+            Err(e) => {
+                self.log.push((Level::Error, format!("Bundled plugins folder: {e}")));
+                vec![Err(e)]
+            }
+        }
+    }
+
+    /// Loads Rustudio's bundled Luau plugin suite from `rustudio_suite_plugins_dir()`
+    /// if the directory exists.
+    pub fn load_bundled_suite(&mut self) -> Vec<Result<PluginId, String>> {
+        if !self.enabled {
+            return Vec::new();
+        }
+        let Some(dir) = source::rustudio_suite_plugins_dir() else {
+            return Vec::new();
+        };
+        self.load_bundled_dir(&dir)
+    }
+
+    /// Snapshot of all discovered bundled Luau plugins in `rustudio_suite_plugins_dir()`,
+    /// paired with their live host state (used by Manage Plugins -> Built-in Suite).
+    pub fn bundled_suite_entries(&self) -> Vec<(String, String, std::path::PathBuf, bool, Vec<String>)> {
+        let Some(dir) = source::rustudio_suite_plugins_dir() else {
+            return Vec::new();
+        };
+        let Ok(sources) = source::bundled_dir_order(&dir) else {
+            return Vec::new();
+        };
+        sources
+            .into_iter()
+            .filter_map(|src| {
+                let path = src.path()?.to_path_buf();
+                let plugin_id = src.plugin_name();
+                let display = plugin_id
+                    .strip_prefix("rustudio_")
+                    .unwrap_or(&plugin_id)
+                    .to_string();
+                let live = self
+                    .specs
+                    .iter()
+                    .find(|s| s.source.is_bundled() && s.source.path() == Some(path.as_path()));
+                let enabled = live.is_some() && !self.native.is_suite_disabled(&plugin_id);
+                let errors = live.map(|s| s.errors.clone()).unwrap_or_default();
+                Some((plugin_id, display, path, enabled, errors))
+            })
+            .collect()
+    }
+
+    /// Enables or disables a bundled Luau plugin live (loading or unloading it
+    /// immediately and persisting the preference).
+    pub fn set_bundled_enabled(&mut self, path: &std::path::Path, on: bool) {
+        let src = PluginSource::Bundled(path.to_path_buf());
+        let id_str = src.plugin_name();
+        self.native.set_suite_enabled_pref(&id_str, on);
+        let existing = self
+            .specs
+            .iter()
+            .find(|s| s.source.is_bundled() && s.source.path() == Some(path))
+            .map(|s| s.id);
+        if on {
+            if existing.is_none() && self.enabled {
+                let _ = self.load(src);
+            }
+        } else if let Some(pid) = existing {
+            self.unload(pid);
+        }
+    }
+
+    /// Hot-reloads a bundled Luau plugin from disk.
+    pub fn reload_bundled(&mut self, path: &std::path::Path) {
+        if let Some(pid) = self
+            .specs
+            .iter()
+            .find(|s| s.source.is_bundled() && s.source.path() == Some(path))
+            .map(|s| s.id)
+        {
+            self.reload(pid);
+        } else if self.enabled {
+            let _ = self.load(PluginSource::Bundled(path.to_path_buf()));
+        }
+    }
+
+    /// Allocates a unique [`PluginId`] in this host's id space.
+    pub fn alloc_id(&mut self) -> PluginId {
+        let id = PluginId(self.next);
+        self.next += 1;
+        id
+    }
+
+    /// Modular native Rust plugins hosted inside this `PluginHost`.
+    pub fn native(&self) -> &native::NativePluginHost {
+        &self.native
+    }
+
+    pub fn native_mut(&mut self) -> &mut native::NativePluginHost {
+        &mut self.native
+    }
+
+    /// Registers a modular native Rust plugin factory in this host.
+    pub fn register_native_factory(&mut self, entry: native::NativePluginEntry) {
+        self.native.register_factory(entry);
+    }
+
+    /// Loads a registered modular native Rust plugin by its stable `native_id`.
+    pub fn load_native(&mut self, native_id: &str) -> Result<PluginId, String> {
+        let next = &mut self.next;
+        self.native.load(native_id, || {
+            let id = PluginId(*next);
+            *next += 1;
+            id
+        })
+    }
+
+    /// Unloads a running modular native Rust plugin by its stable `native_id`.
+    pub fn unload_native(&mut self, native_id: &str, ctx: Option<&mut native::NativeHostCtx<'_>>) -> bool {
+        self.native.unload(native_id, ctx)
+    }
+
+    /// Synchronizes loaded native Rust built-in plugins against `choices`.
+    pub fn sync_native_builtins(
+        &mut self,
+        choices: rustudio_core::rustudio_settings::BuiltinToolChoices,
+        ctx: Option<&mut native::NativeHostCtx<'_>>,
+    ) {
+        let next = &mut self.next;
+        self.native.sync_builtin_choices(
+            choices,
+            || {
+                let id = PluginId(*next);
+                *next += 1;
+                id
+            },
+            ctx,
+        );
+    }
+
+    /// Typed read access to a loaded native plugin.
+    pub fn native_plugin<T: native::NativePlugin>(&self, native_id: &str) -> Option<&T> {
+        self.native.get::<T>(native_id)
+    }
+
+    /// Typed mutable access to a loaded native plugin.
+    pub fn native_plugin_mut<T: native::NativePlugin>(&mut self, native_id: &str) -> Option<&mut T> {
+        self.native.get_mut::<T>(native_id)
+    }
+
+    pub fn edit_lua_for_document(&self, doc: &Document) -> Option<&mlua::Lua> {
+        self.edit.as_ref().filter(|e| e.doc_id == doc.id).map(|e| &e.rt.lua)
+    }
+
     pub fn ui_model_for_edit(&self, doc: &Document) -> ui_ribbon::UiModel {
         let mut live = match self.edit_lua() {
             Some(lua) => ui_ribbon::snapshot(lua, doc),
@@ -950,7 +1117,7 @@ impl PluginHost {
         let pending = self.sync.take(doc);
         let cmds = std::mem::take(&mut self.cmds);
         #[cfg(target_os = "android")]
-        let deferred_cmds = &mut self.cmds;
+        let _ = &self.cmds;
         let specs = &mut self.specs;
         let log = &mut self.log;
         let deferred_rev = &mut self.deferred_rev;
@@ -971,12 +1138,7 @@ impl PluginHost {
         let lent = pending.fire(&e.rt);
         pre(&e.rt);
         let mut loaded_any = false;
-        #[cfg(target_os = "android")]
-        let tick_start = std::time::Instant::now();
-        let mut cmds_iter = cmds.into_iter().peekable();
-        while let Some(c) = cmds_iter.next() {
-            #[cfg(target_os = "android")]
-            let is_load = matches!(c, Cmd::Load(_) | Cmd::Reload(_));
+        for c in cmds {
             match c {
                 Cmd::Load(id) => loaded_any |= run_load(&e.rt, specs, id, log),
                 Cmd::Wake(id) => {
@@ -1051,19 +1213,10 @@ impl PluginHost {
                     }
                 }
             }
-            #[cfg(target_os = "android")]
-            if is_load && tick_start.elapsed().as_millis() >= 1500 {
-                if cmds_iter.peek().is_some() {
-                    let mut rest: Vec<Cmd> = cmds_iter.collect();
-                    rest.append(deferred_cmds);
-                    *deferred_cmds = rest;
-                }
-                break;
-            }
         }
         if loaded_any {
             vm::start_later(&e.rt);
-            e.rt.dispatch();
+            e.rt.dispatch_unbounded();
         }
         if !pending_triggers.is_empty() {
             flush_pending_triggers(&e.rt, pending_triggers, log);
@@ -1096,22 +1249,22 @@ impl PluginHost {
             if keep.len() != d.selection.len() {
                 w.dm().selection = keep;
                 drop(w);
+                let seq = rustudio_engine::runtime::world(&e.rt.lua).map(|w| w.conn_seq()).unwrap_or(0);
                 if let Some(mut v) = vm::vm(&e.rt.lua) {
-                    v.selection_fires += 1;
+                    v.selection_fires.push(seq);
                 }
             }
         }
-        // Selection:Set / Add / Remove of this frame, after the callers yielded.
-        let fires = vm::vm(&e.rt.lua).map(|mut v| std::mem::take(&mut v.selection_fires)).unwrap_or(0);
-        if fires > 0 {
+        let fires = vm::vm(&e.rt.lua).map(|mut v| std::mem::take(&mut v.selection_fires)).unwrap_or_default();
+        if !fires.is_empty() {
             let sel = rustudio_engine::runtime::world(&e.rt.lua).ok().and_then(|w| {
                 let d = w.d();
                 d.find_child(d.dom.root_ref(), "Selection")
             });
             if let Some(sel) = sel {
-                for _ in 0..fires {
-                    e.rt.fire(sel, "SelectionChanged", vec![]);
-                    e.rt.fire(sel, "SelectionChangedThisFrame", vec![]);
+                for seq in fires {
+                    e.rt.fire_bare_at_seq(sel, "SelectionChanged", vec![], seq);
+                    e.rt.fire_bare_at_seq(sel, "SelectionChangedThisFrame", vec![], seq);
                 }
                 e.rt.dispatch();
             }

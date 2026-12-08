@@ -441,7 +441,10 @@ fn doc_call(lua: &Lua, name: &str, this: Ref, args: &MultiValue) -> Option<mlua:
                 }
             }
             let old = source_of(lua, s)?;
-            edits.sort_by(|a, b| b.0.cmp(&a.0));
+            edits.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+            if edits.windows(2).any(|w| w[0].0 < w[1].1) {
+                return Err(rt_err("Range is not valid"));
+            }
             let mut chars: Vec<char> = old.chars().collect();
             let mut changes = Vec::new();
             for (a, b, t) in &edits {

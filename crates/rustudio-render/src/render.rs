@@ -5410,16 +5410,19 @@ impl Renderer {
         });
         let (w, h) = (width.max(1), height.max(1));
         let full_levels = mip_levels(w, h);
-        let (mips, levels) = if rgba.len() == (w * h * 4) as usize {
+        let base_bytes = (w as usize).saturating_mul(h as usize).saturating_mul(4);
+        let (w, h, mips, levels) = if rgba.len() == base_bytes {
             let ready = rustudio_core::texture::ready_mips(rgba);
             let mips = ready.unwrap_or_else(|| rustudio_core::texture::mip_chain(w, h, rgba));
-            (std::borrow::Cow::Owned(mips), full_levels)
+            (w, h, std::borrow::Cow::Owned(mips), full_levels)
+        } else if rgba.len() < base_bytes {
+            (1u32, 1u32, std::borrow::Cow::Owned(vec![255u8, 255, 255, 255]), 1u32)
         } else {
             let full_size: usize = (0..full_levels).map(|level| {
                 ((w >> level).max(1) * (h >> level).max(1) * 4) as usize
             }).sum();
             let levels = if rgba.len() == full_size { full_levels } else { 1 };
-            (std::borrow::Cow::Borrowed(rgba), levels)
+            (w, h, std::borrow::Cow::Borrowed(rgba), levels)
         };
         let tex = device.create_texture_with_data(
             queue,
@@ -5954,8 +5957,12 @@ impl Renderer {
         self.materials.cpu.push(maps.clone());
         self.materials.layers.insert(maps.pack, layer);
         if layer >= self.materials.capacity || self.materials.size != crate::matpack::LAYER_SIZE {
-            let step: u32 = if cfg!(target_os = "android") { 4 } else { 8 };
-            let cap = ((layer + 1).div_ceil(step) * step).max(step);
+            let needed = (layer + 1).max(4);
+            let cap = if needed <= 16 {
+                needed.next_power_of_two()
+            } else {
+                needed.div_ceil(8) * 8
+            };
             let params = std::mem::take(&mut self.materials.params);
             let mut grown = MaterialArrays::with_params(device, crate::matpack::LAYER_SIZE, cap, self.materials.max_param_layers, params);
             grown.layers = std::mem::take(&mut self.materials.layers);
@@ -6292,6 +6299,8 @@ impl Renderer {
     fn step_gl_builder(&mut self, device: &wgpu::Device) -> bool {
         let (max_pipelines_per_frame, frame_budget) = if self.caps.is_powervr() {
             (1usize, std::time::Duration::from_millis(12))
+        } else if cfg!(target_os = "android") {
+            (4usize, std::time::Duration::from_millis(25))
         } else {
             (2usize, std::time::Duration::from_millis(25))
         };
@@ -6888,7 +6897,7 @@ impl Renderer {
         let occlusion_enabled = !*NO_OCCLUSION.get_or_init(|| std::env::var_os("RUSTUDIO_NO_OCCLUSION").is_some());
         if occlusion_enabled {
             let vp_bits = frame.cull_view_proj.to_cols_array().map(f32::to_bits);
-            let occ_key = (vp_bits, self.caster_gen, draw_distance.to_bits());
+            let occ_key = (vp_bits, self.static_gen, draw_distance.to_bits());
             let skip_occ = self.dyn_occluders.is_empty() && self.occlusion_cache_key == Some(occ_key);
             if !skip_occ {
             let _occ_scope = rustudio_core::bench::scope("r_occlusion");
@@ -6996,9 +7005,7 @@ impl Renderer {
             };
             let tris_per_inst = self.meshes.get(b.key.0).map_or(0, |m| m.count / 3);
             let per_inst_occ = occ_vis == crate::occlusion::Visibility::Partial && tris_per_inst >= 2000;
-            if (straddles_frustum || straddles_dist || per_inst_occ || b.has_hidden)
-                && (b.count > 32 || b.has_hidden)
-            {
+            if straddles_frustum || straddles_dist || per_inst_occ || b.has_hidden {
                 let mut run_start = u32::MAX;
                 for slot in b.start..b.start + n {
                     let raw = &self.st.raw[slot as usize];
@@ -8305,9 +8312,9 @@ impl Renderer {
                         view: &target.see,
                         depth_slice: None,
                         resolve_target: None,
-                        // (not cleared: only the tiles written below are
-                        // drawn into and decoded, SeeBounds)
-                        ops: wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store },
+                        // Clear to transparent in on-chip tile memory (zero-bandwidth
+                        // on Mali/Adreno TBDR instead of full-screen DRAM LoadOp::Load).
+                        ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT), store: wgpu::StoreOp::Store },
                     })],
                     depth_stencil_attachment: None,
                     timestamp_writes: None,

@@ -584,10 +584,12 @@ impl Editor {
             }
             let sel_set: Option<HashSet<Ref>> = (self.game.doc.selection.len() > 8)
                 .then(|| self.game.doc.selection.iter().copied().collect());
+            let show_plus = crate::studio_settings::flag("Studio", "Show plus button on hover in Explorer", true);
+            let touch_mode = cfg!(target_os = "android") || rustudio_core::rustudio_settings::mobile_floating_windows();
             for i in range {
                 let (r, depth) = rows[i];
                 let top = ui.cursor().min.y;
-                self.explorer_row(ui, r, depth, i, row_w, sel_set.as_ref(), &mut actions);
+                self.explorer_row(ui, r, depth, i, row_w, sel_set.as_ref(), show_plus, touch_mode, &mut actions);
                 drawn.push((r, Rect::from_min_max(egui::pos2(ui.min_rect().min.x, top), egui::pos2(ui.max_rect().max.x, top + ROW_H))));
                 self.hud.explorer_rows += 1;
             }
@@ -691,7 +693,7 @@ impl Editor {
         }
     }
 
-    fn explorer_row(&mut self, ui: &mut egui::Ui, r: Ref, depth: usize, row_idx: usize, row_w: f32, sel_set: Option<&HashSet<Ref>>, actions: &mut Vec<RowAction>) {
+    fn explorer_row(&mut self, ui: &mut egui::Ui, r: Ref, depth: usize, row_idx: usize, row_w: f32, sel_set: Option<&HashSet<Ref>>, show_plus: bool, touch_mode: bool, actions: &mut Vec<RowAction>) {
         let pal = crate::studio_ui::theme::current();
         let Some(inst) = self.game.doc.dom.get_by_ref(r) else {
             return;
@@ -784,8 +786,7 @@ impl Editor {
         // The "+" just right of the name while the row is hovered (Studio's quick insert).
         // Only measure text width when the row is actually hot so we don't lay out every
         // visible row's name twice per frame.
-        let show_plus = crate::studio_settings::flag("Studio", "Show plus button on hover in Explorer", true);
-        let touch_mode = cfg!(target_os = "android") || rustudio_core::rustudio_settings::mobile_floating_windows();
+
         let row_hot = show_plus
             && (ui.rect_contains_pointer(rect) || (touch_mode && selected))
             && !egui::DragAndDrop::has_any_payload(ui.ctx());

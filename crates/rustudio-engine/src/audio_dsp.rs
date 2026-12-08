@@ -165,7 +165,7 @@ impl State {
                     let delay = base * (1. + depth * phase.sin()) * RATE as f32;
                     let at = (self.cursor as f32 + self.delay.len() as f32 - delay)
                         .rem_euclid(self.delay.len() as f32);
-                    let a = at as usize;
+                    let a = (at as usize) % self.delay.len();
                     let b = (a + 1) % self.delay.len();
                     let wet = self.delay[a][c] * (1. - at.fract()) + self.delay[b][c] * at.fract();
                     self.delay[self.cursor][c] = x[c] + if flange { wet * 0.5 } else { 0. };
@@ -184,7 +184,7 @@ impl State {
                         let at =
                             (self.cursor as f32 + self.delay.len() as f32 - 1. - phase * window)
                                 .rem_euclid(self.delay.len() as f32);
-                        let i = at as usize;
+                        let i = (at as usize) % self.delay.len();
                         let y = self.delay[i][c] * (1. - at.fract())
                             + self.delay[(i + 1) % self.delay.len()][c] * at.fract();
                         wet += y * (1. - (2. * phase - 1.).abs());

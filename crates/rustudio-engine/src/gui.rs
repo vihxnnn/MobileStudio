@@ -468,7 +468,8 @@ fn decode_off_thread(job: Box<dyn FnOnce() + Send>) {
     let pool = POOL.get_or_init(|| {
         let (tx, rx) = mpsc::channel::<Job>();
         let rx = Arc::new(Mutex::new(rx));
-        for i in 0..2 {
+        let workers = if cfg!(target_os = "android") { 1 } else { 2 };
+        for i in 0..workers {
             let rx = rx.clone();
             let _ = std::thread::Builder::new().name(format!("gui-decode-{i}")).spawn(move || loop {
                 let job = rx.lock().ok().and_then(|r| r.recv().ok());
@@ -551,6 +552,9 @@ pub struct Gui {
     em_ratio: HashMap<FontFamily, f32>,
     /// TextScaled sizes and reusable measurements of their size probes.
     text_fit: walk::TextFitCache,
+    /// Cached AutomaticCanvasSize content measurements keyed by (ScrollingFrame, rect_size, scale, acs).
+    /// Survives CanvasPosition-only marks so scrolling doesn't re-measure O(N^2) child subtrees.
+    pub(super) acs_cache: HashMap<(Ref, u32, u32, u32, u32), egui::Vec2>,
     hits: Vec<Hit>,
     hits_gen: u64,
     drag_rects_cache: std::cell::RefCell<Option<((u64, [u32; 4]), Vec<Rect>)>>,
@@ -620,6 +624,7 @@ pub struct Gui {
     world_roots_set: HashSet<Ref>,
     /// Handle adornments under Workspace (gui_adorn.rs).
     adorn_roots: HashSet<Ref>,
+    pub pass_through_layers: Vec<egui::LayerId>,
     /// Adornments under the LocalPlayer's PlayerGui (`adorn_pg_of`), kept
     /// from the journal; their tree order once asked for (None: stale).
     adorn_pg: HashSet<Ref>,
@@ -1959,7 +1964,29 @@ pub(crate) fn fallback_fonts() -> &'static [&'static [u8]] {
                 files.push(cjk);
             }
         }
-        files.extend(rustudio_core::platform::fallback_font_files().iter().map(std::path::PathBuf::from));
+        #[cfg(any(target_os = "ios", target_os = "android"))]
+        let mut sys_budget: u64 = 8 * 1024 * 1024;
+        for p in rustudio_core::platform::fallback_font_files().iter().map(std::path::PathBuf::from) {
+            #[cfg(any(target_os = "ios", target_os = "android"))]
+            {
+                let is_ttc = p
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .is_some_and(|e| e.eq_ignore_ascii_case("ttc") || e.eq_ignore_ascii_case("otc"));
+                if is_ttc {
+                    continue;
+                }
+                let Ok(meta) = std::fs::metadata(&p) else {
+                    continue;
+                };
+                let len = meta.len();
+                if len == 0 || len > 6 * 1024 * 1024 || len > sys_budget {
+                    continue;
+                }
+                sys_budget -= len;
+            }
+            files.push(p);
+        }
         files
             .iter()
             .filter_map(|p| std::fs::read(p).ok())
@@ -2017,7 +2044,7 @@ impl Gui {
 
     #[cfg(target_os = "android")]
     fn enforce_image_budget(&mut self, keep_key: &str) {
-        const MAX_GUI_IMAGE_BYTES: usize = 32 << 20;
+        const MAX_GUI_IMAGE_BYTES: usize = 20 << 20;
         let img_bytes = |k: &str, size: [usize; 2]| -> usize {
             let base = size[0].saturating_mul(size[1]).saturating_mul(4);
             if !k.ends_with("#nearest") && self.mips.get(k).is_some_and(|m| !m.is_empty()) {
@@ -2033,7 +2060,39 @@ impl Gui {
                 Img::Ready(_, size) => Some(img_bytes(k, *size)),
                 Img::Failed => None,
             })
+            .chain(self.fx_images.values().filter_map(|v| {
+                let h = v.as_ref()?;
+                let size = h.size();
+                Some(size[0].saturating_mul(size[1]).saturating_mul(4))
+            }))
             .fold(0usize, usize::saturating_add);
+        if total_bytes > MAX_GUI_IMAGE_BYTES && !self.fx_images.is_empty() {
+            let mut fx_evict: Vec<(String, u64, usize)> = self
+                .fx_images
+                .iter()
+                .filter_map(|(k, v)| {
+                    let h = v.as_ref()?;
+                    let size = h.size();
+                    if k.as_str() == keep_key {
+                        return None;
+                    }
+                    let tick = self.image_last_used.get(k).copied().unwrap_or(0);
+                    if tick == self.image_use_tick {
+                        return None;
+                    }
+                    Some((k.clone(), tick, size[0].saturating_mul(size[1]).saturating_mul(4)))
+                })
+                .collect();
+            fx_evict.sort_by_key(|(_, tick, _)| *tick);
+            for (k, _, bytes) in fx_evict {
+                if total_bytes <= MAX_GUI_IMAGE_BYTES {
+                    break;
+                }
+                self.fx_images.remove(&k);
+                self.image_last_used.remove(&k);
+                total_bytes = total_bytes.saturating_sub(bytes);
+            }
+        }
         if total_bytes <= MAX_GUI_IMAGE_BYTES {
             return;
         }
@@ -2128,6 +2187,29 @@ impl Gui {
         self.focus = None;
         self.hovered.clear();
         self.pressed = [None; 2];
+        self.dragging = None;
+        self.scrollbar_drag = None;
+        self.touch_fingers.clear();
+        self.hits.clear();
+        self.hits_gen = self.hits_gen.wrapping_add(1);
+        self.drag_rects_cache.borrow_mut().take();
+        self.core_drag_rects_cache.borrow_mut().take();
+        self.scroll_rects_cache.borrow_mut().take();
+        self.last_over_sink = false;
+        self.last_wheel_sunk = false;
+        self.events.clear();
+        self.tb_text = None;
+        self.tb_doc_base = None;
+        self.tb_selecting = None;
+        self.tb_last_click = None;
+        self.tb_held_key = None;
+        self.acs_cache.clear();
+        {
+            let mut sh = share();
+            sh.focus = None;
+            sh.pressed = None;
+            sh.touch_down = false;
+        }
         self.text_fit.clear();
         self.p2d.clear();
         self.p2d.shrink_to_fit();
@@ -2786,13 +2868,17 @@ impl Gui {
             }
             if inst.class == "ScreenGui" {
                 let si = enum_u32(d.prop(parent, "ScreenInsets"));
-                let (target, canvas, _) = self.screen_root(viewport, si, 0.0, [0.0; 4], false);
-                let origin = match target {
-                    input::Target::Screen(o) => o,
-                    _ => viewport.min,
+                let emulated = Self::device_emulator_enabled();
+                let eff_safe = if emulated { Self::device_emulator_safe_insets() } else { [0.0; 4] };
+                let ignore = !emulated || matches!(si, Some(0) | Some(1));
+                let inset = if ignore { 0.0 } else { mech::GUI_TOP_INSET };
+                let (target, canvas, _) = self.screen_root(viewport, si, inset, eff_safe, false);
+                let (origin, disp_scale) = match target {
+                    input::Target::Screen { origin: o, scale } => (o, scale),
+                    _ => (viewport.min, 1.0),
                 };
-                let base = Rect::from_min_size(origin, egui::vec2(canvas[0], canvas[1]));
-                let scale = self.ancestor_ui_scale(d, parent);
+                let base = Rect::from_min_size(origin, egui::vec2(canvas[0] * disp_scale, canvas[1] * disp_scale));
+                let scale = self.ancestor_ui_scale(d, parent) * disp_scale;
                 return walk::padded(d, parent, base, scale);
             }
             break;

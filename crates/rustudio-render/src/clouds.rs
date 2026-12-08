@@ -159,10 +159,19 @@ fn read_dds(bytes: &[u8]) -> Option<(Dds, bool)> {
     }
     let u = |o: usize| u32::from_le_bytes(bytes[o..o + 4].try_into().unwrap());
     let (h, w) = (u(12), u(16));
+    if w == 0 || h == 0 || w > 4096 || h > 4096 {
+        return None;
+    }
     let depth = u(24).max(1);
-    let mips = u(28).max(1);
+    if depth > 512 {
+        return None;
+    }
+    let mips = u(28).clamp(1, 16);
     let fourcc = &bytes[84..88];
     let (mut off, bc1, bpp, swap) = if fourcc == b"DX10" {
+        if bytes.len() < 148 {
+            return None;
+        }
         // DXGI 61 R8_UNORM, 28 R8G8B8A8_UNORM.
         match u(128) {
             61 => (148usize, false, 1usize, false),
@@ -181,13 +190,16 @@ fn read_dds(bytes: &[u8]) -> Option<(Dds, bool)> {
     let mut out = Vec::new();
     let (mut mw, mut mh, mut md) = (w, h, depth);
     for _ in 0..mips {
-        let slice_n = (mw.div_ceil(4) * mh.div_ceil(4) * 8) as usize;
+        let slice_n = (mw.div_ceil(4) as usize)
+            .checked_mul(mh.div_ceil(4) as usize)?
+            .checked_mul(8)?;
         let n = if bc1 {
-            slice_n * md as usize
+            slice_n.checked_mul(md as usize)?
         } else {
-            (mw * mh * md) as usize * bpp
+            (mw as usize).checked_mul(mh as usize)?.checked_mul(md as usize)?.checked_mul(bpp)?
         };
-        let src = bytes.get(off..off + n)?;
+        let end = off.checked_add(n)?;
+        let src = bytes.get(off..end)?;
         off += n;
         let data = if bc1 {
             let mut decoded = Vec::with_capacity((mw * mh * md * 4) as usize);

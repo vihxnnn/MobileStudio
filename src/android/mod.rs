@@ -255,7 +255,8 @@ pub fn run(app: AndroidApp) {
     // content: URI): copied into the app's folder and opened.
     let open = storage::launch_file(&app);
 
-    let wgpu_options = crate::offscreen::wgpu_options_with(false, crate::wgpu_setup);
+    let no_vsync = rustudio_core::rustudio_settings::performance_value("present") != "fifo";
+    let wgpu_options = crate::offscreen::wgpu_options_with(no_vsync, crate::wgpu_setup);
     let options = eframe::NativeOptions {
         renderer: eframe::Renderer::Wgpu,
         viewport: egui::ViewportBuilder::default().with_title("MobileStudio").with_app_id("rustudio"),
