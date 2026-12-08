@@ -354,6 +354,24 @@ pub fn notify_network_changed_global() {
     notify_app_resumed_global();
 }
 
+/// Stop presence when the user removes the app task, without signing out.
+pub fn notify_app_closed_global() {
+    if let Some(lock) = WORKER_WAKE.get() {
+        if let Ok(guard) = lock.lock() {
+            if let Some(pair) = guard.as_ref() {
+                if let Ok(mut w) = pair.0.lock() {
+                    w.enabled = false;
+                    w.pending_authorize = false;
+                    w.pending_clear = true;
+                    w.input_dirty = true;
+                }
+                pair.1.notify_all();
+            }
+        }
+    }
+}
+
+
 #[cfg(target_os = "android")]
 mod ffi {
     use super::{SharedState, TokenExchangeOutcome};
@@ -1019,7 +1037,8 @@ impl DiscordRpc {
         if !enabled || matches!(self.state, AuthState::Error(_)) {
             return false;
         }
-        self.state == AuthState::Connected
+        self.state.is_busy()
+            || self.state == AuthState::Connected
             || self.ever_connected
             || self.next_reconnect_at.is_some()
     }
@@ -3577,8 +3596,12 @@ mod tests {
 
         // Disabled -> service off.
         assert!(!rpc.should_run_background_service(false));
-        // Enabled but not yet connected -> service off.
+        // Idle without a connection attempt -> service off.
         assert!(!rpc.should_run_background_service(true));
+        // Start the service during authorization, before the user switches apps.
+        rpc.state = AuthState::Authorizing;
+        assert!(rpc.should_run_background_service(true));
+        rpc.state = AuthState::NotConnected;
 
         // Connected -> service on.
         let _ = rpc.step_state_machine(

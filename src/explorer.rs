@@ -26,6 +26,8 @@ const AUTO_SCROLL_EDGE: f32 = 24.0;
 pub struct ExplorerState {
     pub expanded: HashSet<Ref>,
     pub renaming: Option<(Ref, String)>,
+    rename_shift: bool,
+    rename_symbols: bool,
     pub filter: String,
     pub scroll_to: Option<Ref>,
     anchor: Option<Ref>,
@@ -622,6 +624,72 @@ impl Editor {
         for a in actions {
             self.apply_row_action(a, &rows);
         }
+        if cfg!(target_os = "android") {
+            self.mobile_rename_dialog(ui.ctx(), &rows);
+        }
+    }
+
+    /// A stable dialog outside the virtualized rows; the compact keyboard does
+    /// not request Android IME focus. Tap the field for the system keyboard.
+    fn mobile_rename_dialog(&mut self, ctx: &egui::Context, rows: &[(Ref, usize)]) {
+        let Some((r, mut name)) = self.explorer.renaming.clone() else { return };
+        if self.game.doc.dom.get_by_ref(r).is_none() {
+            self.explorer.renaming = None;
+            return;
+        }
+        let mut accept = false;
+        let mut cancel = false;
+        let mut shift = self.explorer.rename_shift;
+        let mut symbols = self.explorer.rename_symbols;
+        let field_id = egui::Id::new(("mobile_rename_field", r));
+        let modal_id = egui::Id::new("mobile_rename_dialog");
+        egui::Modal::new(modal_id)
+            .area(egui::Modal::default_area(modal_id).anchor(egui::Align2::CENTER_TOP, egui::vec2(0.0, 8.0)))
+            .show(ctx, |ui| {
+            let width = (ctx.content_rect().width() - 40.0).clamp(160.0, 340.0);
+            ui.set_width(width);
+            ui.heading("Rename object");
+            let edit = ui.add(egui::TextEdit::singleline(&mut name).id(field_id).desired_width(width));
+            ui.horizontal(|ui| {
+                if ui.add_enabled(!name.trim().is_empty(), egui::Button::new("Rename")).clicked() { accept = true; }
+                if ui.button("Cancel").clicked() { cancel = true; }
+                if ui.button("Clear").clicked() { name.clear(); }
+            });
+            if !edit.has_focus() && !edit.lost_focus() {
+                ui.small("Compact keyboard • tap name for system keyboard");
+                let keys = if symbols { ["1234567890", "!@#$%&*()-", "_+=.,:;?/" ] } else { ["qwertyuiop", "asdfghjkl", "zxcvbnm_-"] };
+                for line in keys {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 2.0;
+                        let key_width = ((width - 20.0) / 10.0).max(12.0);
+                        for ch in line.chars() {
+                            let ch = if shift { ch.to_ascii_uppercase() } else { ch };
+                            if ui.add_sized([key_width, 23.0], egui::Button::new(ch.to_string())).clicked() {
+                                name.push(ch);
+                                shift = false;
+                            }
+                        }
+                    });
+                }
+                ui.horizontal(|ui| {
+                    if ui.button(if symbols { "ABC" } else { "123" }).clicked() { symbols = !symbols; }
+                    if ui.selectable_label(shift, "Shift").clicked() { shift = !shift; }
+                    if ui.button("Space").clicked() { name.push(' '); }
+                    if ui.button("⌫").clicked() { name.pop(); }
+                });
+            }
+            if edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) && !name.trim().is_empty() { accept = true; }
+            if ui.input(|i| i.key_pressed(egui::Key::Escape)) && !edit.has_focus() { cancel = true; }
+        });
+        self.explorer.rename_shift = shift;
+        self.explorer.rename_symbols = symbols;
+        if cancel || accept {
+            ctx.memory_mut(|m| m.surrender_focus(field_id));
+            if accept { self.apply_row_action(RowAction::Rename(r, name), rows); }
+            else { self.explorer.renaming = None; }
+        } else {
+            self.explorer.renaming = Some((r, name));
+        }
     }
 
     /// Arrow keys: Up / Down move the selection (Shift extends it), Left
@@ -812,7 +880,7 @@ impl Editor {
         }
 
         let renaming = self.explorer.renaming.as_ref().is_some_and(|(rr, _)| *rr == r);
-        if renaming {
+        if renaming && !cfg!(target_os = "android") {
             let edit_rect = Rect::from_min_max(Pos2::new(text_pos.x, rect.min.y + 1.0), Pos2::new(rect.max.x - 4.0, rect.max.y - 1.0));
             let mut text = self.explorer.renaming.as_ref().map(|(_, t)| t.clone()).unwrap_or_default();
             let edit = ui.put(edit_rect, egui::TextEdit::singleline(&mut text).margin(Vec2::new(2.0, 0.0)));
@@ -1125,6 +1193,8 @@ impl Editor {
             RowAction::StartRename(r) => {
                 let name = self.game.doc.dom.get_by_ref(r).map(|i| i.name.clone()).unwrap_or_default();
                 self.explorer.renaming = Some((r, name));
+                self.explorer.rename_shift = false;
+                self.explorer.rename_symbols = false;
             }
             RowAction::Rename(r, name) => {
                 self.explorer.renaming = None;
