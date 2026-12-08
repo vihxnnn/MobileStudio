@@ -133,7 +133,7 @@ pub struct PluginVm {
     /// Selection:Set / Add / Remove calls that changed the selection this
     /// frame: one SelectionChanged each, fired after the callers yield
     ///.
-    pub selection_fires: u32,
+    pub selection_fires: Vec<u64>,
 }
 
 /// Something a plugin asked of the editor; the host passes these on.
@@ -163,6 +163,17 @@ impl PluginVm {
     pub fn owner_of(&self, r: Ref) -> Option<&VmPlugin> {
         self.plugins.iter().find(|p| p.root == r || p.owned.contains(&r) || p.mouse == Some(r))
     }
+
+    pub fn plugin_root_for_script(&self, script: Ref) -> Option<Ref> {
+        self.plugins
+            .iter()
+            .find(|plugin| {
+                plugin.code.contains(&script)
+                    || plugin.scripts.contains(&script)
+                    || plugin.later.contains(&script)
+            })
+            .map(|plugin| plugin.root)
+    }
 }
 
 pub fn vm(lua: &Lua) -> Option<mlua::AppDataRefMut<'_, PluginVm>> {
@@ -178,7 +189,13 @@ pub fn install(lua: &Lua) {
 
 /// The top of `r`'s ancestor chain that is a loaded plugin's root.
 pub fn plugin_root_of(lua: &Lua, r: Ref) -> Option<Ref> {
-    let roots: Vec<Ref> = lua.app_data_ref::<PluginVm>()?.plugins.iter().map(|p| p.root).collect();
+    let roots: Vec<Ref> = {
+        let app = lua.app_data_ref::<PluginVm>()?;
+        if let Some(root) = app.plugin_root_for_script(r) {
+            return Some(root);
+        }
+        app.plugins.iter().map(|plugin| plugin.root).collect()
+    };
     if roots.is_empty() {
         return None;
     }
@@ -260,6 +277,9 @@ pub fn make_owned(lua: &Lua, owner: Ref, class: &str, props: Vec<(&str, Variant)
 pub fn record_ui(lua: &Lua, owner: Ref, r: Ref, kind: UiKind) {
     if let Some(mut v) = vm(lua) {
         let Some(id) = v.by_root(owner).map(|p| p.id) else { return };
+        if std::env::var_os("RUSTUDIO_PLUGIN_TRACE").is_some() {
+            eprintln!("[plugin-trace] record_ui plugin={id:?} ref={r:?} kind={kind:?}");
+        }
         v.ui.push(UiItem { plugin: id, r, kind });
         v.ui_rev = v.ui_rev.wrapping_add(1);
     }

@@ -25,7 +25,8 @@ static POOL: LazyLock<Mutex<mpsc::Sender<Job>>> = LazyLock::new(|| {
     let (tx, rx) = mpsc::channel::<Job>();
     let rx = Arc::new(Mutex::new(rx));
     let n = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4) / 2;
-    for i in 0..n.clamp(1, crate::mech::ASSET_WORK_THREADS) {
+    let max_workers = if cfg!(target_os = "android") { 2 } else { crate::mech::ASSET_WORK_THREADS };
+    for i in 0..n.clamp(1, max_workers) {
         let rx = rx.clone();
         let _ = std::thread::Builder::new().name(format!("asset-work-{i}")).spawn(move || loop {
             let job = rx.lock().ok().and_then(|r| r.recv().ok());

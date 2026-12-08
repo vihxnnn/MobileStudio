@@ -57,6 +57,11 @@ pub struct Snippets {
     pub json_stdio: String,
 }
 
+/// The URL for a client that can't send a header: the token is its last part.
+pub fn connector_url(mcp_url: &str, token: &str) -> String {
+    format!("{}/{token}", mcp_url.trim_end_matches('/'))
+}
+
 /// The connect commands / configs for a URL and token.
 pub fn snippets(url: &str, token: Option<&str>) -> Snippets {
     let exe = exe();
@@ -636,10 +641,12 @@ impl Editor {
                 .show(ui, |ui| {
                     let tok = self.mcp.settings.token.as_str();
                     let combined = format!("URL: {pub_url}\nToken: {tok}");
+                    let claude_url = connector_url(pub_url, tok);
                     ui.horizontal_wrapped(|ui| {
                         copy_button(ui, t, "direct_url", "Copy Direct URL", pub_url, false);
                         copy_button(ui, t, "direct_tok", "Copy Token", tok, false);
                         copy_button(ui, t, "direct_both", "Copy URL + Token", &combined, false);
+                        copy_button(ui, t, "direct_claude_connector", "Copy Claude connector URL", &claude_url, false);
                     });
                     ui.add_space(4.0);
                     let mut preview = combined;
@@ -1403,6 +1410,11 @@ impl Editor {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn connector_url_ends_with_the_token() {
+        assert_eq!(super::connector_url("https://x.loca.lt/mcp", "abc"), "https://x.loca.lt/mcp/abc");
+    }
+
     #[test]
     fn snippets_carry_the_url_and_token() {
         let s = super::snippets("http://127.0.0.1:44755/mcp", Some("abc"));

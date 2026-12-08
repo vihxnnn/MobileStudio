@@ -127,6 +127,11 @@ impl<Tab> DockArea<'_, Tab> {
                 self.render_nodes(ui, tab_viewer, state, surf_index, fade_style);
             }
         });
+        if ui.input(|i| i.pointer.primary_down()) && state.floating_drag.is_some_and(|(s, _, _)| s == surf_index) {
+            ui.ctx().data_mut(|d| {
+                d.insert_temp(egui::Id::new("egui_dock_separator_dragged_this_frame"), true);
+            });
+        }
 
         if !open {
             self.to_remove.push(TabRemoval::Window(surf_index));

@@ -110,7 +110,13 @@ pub unsafe fn with_native_activity<T>(
         // SAFETY: `clazz` is the framework's global reference to the
         // Activity, live as long as the ANativeActivity is.
         let activity = unsafe { env.as_cast_raw::<JObject>(&clazz)? };
-        f(env, &activity)
+        let r = f(env, &activity);
+        if env.exception_check() {
+            if let Err(e) = env.exception_catch() {
+                return Err(e);
+            }
+        }
+        r
     })
     .map_err(|e: jni::errors::Error| e.to_string())
 }
@@ -1094,7 +1100,22 @@ pub fn display_cutout_insets() -> [i32; 4] {
     if sdk_int() < 28 {
         return [0; 4];
     }
-    with_activity(|env, activity| {
+    static FALLBACK_CACHED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    static FALLBACK_PX: [std::sync::atomic::AtomicI32; 4] = [
+        std::sync::atomic::AtomicI32::new(0),
+        std::sync::atomic::AtomicI32::new(0),
+        std::sync::atomic::AtomicI32::new(0),
+        std::sync::atomic::AtomicI32::new(0),
+    ];
+    if FALLBACK_CACHED.load(std::sync::atomic::Ordering::Relaxed) {
+        return [
+            FALLBACK_PX[0].load(std::sync::atomic::Ordering::Relaxed),
+            FALLBACK_PX[1].load(std::sync::atomic::Ordering::Relaxed),
+            FALLBACK_PX[2].load(std::sync::atomic::Ordering::Relaxed),
+            FALLBACK_PX[3].load(std::sync::atomic::Ordering::Relaxed),
+        ];
+    }
+    let res = with_activity(|env, activity| {
         let window = env.call_method(activity, jni_str!("getWindow"), jni_sig!("()Landroid/view/Window;"), &[])?.l()?;
         let decor = env.call_method(&window, jni_str!("getDecorView"), jni_sig!("()Landroid/view/View;"), &[])?.l()?;
         let insets = env
@@ -1127,7 +1148,12 @@ pub fn display_cutout_insets() -> [i32; 4] {
             ])
         }
     })
-    .unwrap_or([0; 4])
+    .unwrap_or([0; 4]);
+    for i in 0..4 {
+        FALLBACK_PX[i].store(res[i], std::sync::atomic::Ordering::Relaxed);
+    }
+    FALLBACK_CACHED.store(true, std::sync::atomic::Ordering::Relaxed);
+    res
 }
 
 /// Requests or releases Android API 26+ pointer capture on RustudioActivity's captureView.

@@ -339,7 +339,7 @@ pub fn fire_gui_events(rt: &Runtime, events: Vec<rustudio_engine::gui::GuiEvent>
                         .ok()
                         .is_some_and(|w| w.listening.contains(&r));
                     if !listening {
-                        return;
+                        continue;
                     }
                 }
                 let vals: Vec<Value> = args
@@ -604,8 +604,12 @@ pub fn step_smooth_scrolls(rt: &rustudio_engine::runtime::Runtime, dt: f32) {
                 m.0.remove(&r);
                 continue;
             };
+            if !s.pos.is_finite() || !s.vel.is_finite() || !s.target.is_finite() {
+                m.0.remove(&r);
+                continue;
+            }
             s.target = s.target.clamp(glam::Vec2::ZERO, max);
-            s.acc += dt.max(0.0);
+            s.acc += dt.clamp(0.0, 0.1);
             let frame = 1.0 / 60.0;
             while s.acc >= frame * 0.999 {
                 s.acc -= frame;

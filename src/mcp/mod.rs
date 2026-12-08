@@ -23,6 +23,7 @@
 //! polled each frame until done.
 
 pub mod bridge;
+pub mod eclipse;
 mod exec;
 mod exec_extra;
 pub mod project_apply;
@@ -424,6 +425,11 @@ impl Mcp {
     pub(crate) fn next_eval_id(&mut self) -> u64 {
         self.next_id += 1;
         self.next_id
+    }
+
+    /// Calls still running or waiting for user confirmation.
+    pub(crate) fn has_work(&self) -> bool {
+        !self.pending.is_empty() || !self.confirm.is_empty()
     }
 }
 

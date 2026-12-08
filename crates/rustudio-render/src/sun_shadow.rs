@@ -338,6 +338,8 @@ pub struct SunShadows {
     last_dyn_gen: u64,
     dyn_idle_frames: u8,
     frame: u64,
+    /// Whether any camera-dirty cascade was deferred by the Android stagger.
+    cam_stale: bool,
     /// Last cascade array uploaded into `pass_buf`, to skip redundant uniform writes.
     last_uploaded: Option<[Cascade; CASCADES]>,
 }
@@ -500,7 +502,7 @@ impl SunShadows {
         };
         let h_pipe = pipe("sun shadow blur across", "fs_h", &[Some(&h_layout)]);
         let v_pipe = pipe("sun shadow blur down", "fs_v", &[Some(&pass_layout), Some(&v_layout)]);
-        SunShadows { atlas_view, temp_view, pass_buf, pass_layout, pass_bg, h_bg, v_bg, h_pipe, v_pipe, drawn: [None; CASCADES], drawn_dyn: [0; CASCADES], last_dyn_gen: 0, dyn_idle_frames: 0, frame: 0, last_uploaded: None }
+        SunShadows { atlas_view, temp_view, pass_buf, pass_layout, pass_bg, h_bg, v_bg, h_pipe, v_pipe, drawn: [None; CASCADES], drawn_dyn: [0; CASCADES], last_dyn_gen: 0, dyn_idle_frames: 0, frame: 0, cam_stale: false, last_uploaded: None }
     }
 
     /// The cascades to redraw this frame. Cascade 0 follows the camera, so
@@ -523,28 +525,27 @@ impl SunShadows {
         } else {
             !dyn_active
         };
-        let cold_start = self.drawn.iter().any(Option::is_none);
-        let mut android_budget: u8 = if cfg!(target_os = "android") && !cold_start { 1 } else { CASCADES as u8 };
-        std::array::from_fn(|i| {
+        let out = std::array::from_fn(|i| {
             let now = Drawn { cascade: cascades[i], scene };
             let stale_dyn = self.drawn_dyn[i] != dyn_gen;
-            let turn = moving && stale_dyn && if cfg!(target_os = "android") {
-                [f % 2 == 0, f % 4 == 1, f % 8 == 3, f % 16 == 7][i]
-            } else {
-                [true, f % 2 == 0, f % 4 == 1, f % 8 == 3][i]
-            };
-            // Wait for 4 idle frames on Android before flushing all staggered
-            // cascades so a single reused PlayWorker frame never causes a 4-cascade spike.
+            let turn = moving
+                && stale_dyn
+                && if cfg!(target_os = "android") {
+                    [f % 2 == 0, f % 4 == 1, f % 8 == 3, f % 16 == 7][i]
+                } else {
+                    [true, f % 2 == 0, f % 4 == 1, f % 8 == 3][i]
+                };
             let settle_flush = allow_settle && stale_dyn;
-            let want = turn || settle_flush || self.drawn[i] != Some(now);
-            let due = want && android_budget > 0;
+            let cam_dirty = self.drawn[i] != Some(now);
+            let due = turn || settle_flush || cam_dirty;
             if due {
-                android_budget -= 1;
                 self.drawn[i] = Some(now);
                 self.drawn_dyn[i] = dyn_gen;
             }
             due
-        })
+        });
+        self.cam_stale = false;
+        out
     }
 
     /// Whether any cascade has not yet rendered the latest dynamic-caster state.

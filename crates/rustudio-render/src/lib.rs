@@ -37,3 +37,42 @@ pub mod lighting;
 pub mod scene;
 pub mod camera;
 pub mod snapshot;
+
+/// Stack size for compiling large WGSL shaders via `naga` on Android/iOS.
+pub const SHADER_STACK_SIZE: usize = 8 * 1024 * 1024;
+
+#[cfg(any(target_os = "ios", target_os = "android"))]
+std::thread_local! {
+    static IN_SHADER_STACK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Runs `f` on an 8 MiB stack on iOS/Android (inline on other targets).
+#[cfg(any(target_os = "ios", target_os = "android"))]
+pub(crate) fn with_shader_stack<R: Send>(f: impl FnOnce() -> R + Send) -> R {
+    if IN_SHADER_STACK.with(|c| c.get()) {
+        return f();
+    }
+    let cell = std::sync::Mutex::new(Some(f));
+    std::thread::scope(|s| {
+        match std::thread::Builder::new()
+            .name("android-shader".into())
+            .stack_size(SHADER_STACK_SIZE)
+            .spawn_scoped(s, || {
+                IN_SHADER_STACK.with(|c| c.set(true));
+                let f = cell.lock().unwrap_or_else(|e| e.into_inner()).take().unwrap();
+                f()
+            }) {
+            Ok(h) => h.join().unwrap_or_else(|e| std::panic::resume_unwind(e)),
+            Err(_) => {
+                let f = cell.lock().unwrap_or_else(|e| e.into_inner()).take().unwrap();
+                f()
+            }
+        }
+    })
+}
+
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
+#[inline(always)]
+pub(crate) fn with_shader_stack<R: Send>(f: impl FnOnce() -> R + Send) -> R {
+    f()
+}

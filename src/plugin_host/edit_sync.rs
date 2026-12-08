@@ -445,7 +445,7 @@ impl EditSync {
                             let t = (was_in || sink.trees.len() > before)
                                 && !old_unsaved
                                 && !rustudio_core::doc::in_unsaved_service(d, r);
-                            if t && std::env::var_os("RUSTUDIO_PLUGIN_DEBUG_MARKS").is_some() {
+                            if t && { static DBG: std::sync::OnceLock<bool> = std::sync::OnceLock::new(); *DBG.get_or_init(|| std::env::var_os("RUSTUDIO_PLUGIN_DEBUG_MARKS").is_some()) } {
                                 eprintln!("plugin touched tree {:?} {:?}", d.class_of(r), d.dom.get_by_ref(r).map(|i| i.name.clone()));
                             }
                             touched |= t;
@@ -493,7 +493,7 @@ impl EditSync {
                             && (r == root || self.parents.contains_key(&r))
                             && !self.was_in_unsaved_service(d, r)
                             && !rustudio_core::doc::in_unsaved_service(d, r);
-                        if t && std::env::var_os("RUSTUDIO_PLUGIN_DEBUG_MARKS").is_some() {
+                        if t && { static DBG: std::sync::OnceLock<bool> = std::sync::OnceLock::new(); *DBG.get_or_init(|| std::env::var_os("RUSTUDIO_PLUGIN_DEBUG_MARKS").is_some()) } {
                             eprintln!("plugin touched {:?}.{name}", d.class_of(r));
                         }
                         touched |= t

@@ -55,7 +55,7 @@ pub(super) fn local_player_gui(d: &Document) -> Option<Ref> {
 /// vtable Studio) that is refilled only when marked (the frame stats
 /// time UILayout, FillGuiVertices and Render2d apart, Studio).
 pub(super) struct RootCache {
-    key: [u32; 13],
+    key: [u32; 14],
     shapes: Vec<Shape>,
     hits: Vec<Hit>,
     /// Stats.UI2D: draw calls, triangles.
@@ -102,8 +102,8 @@ pub(super) struct CacheWith {
 /// What a GUI root is drawn onto.
 #[derive(Clone, Copy)]
 pub(crate) enum Target {
-    /// Screen: canvas (0,0) at this point.
-    Screen(Pos2),
+    /// Screen: canvas (0,0) at `origin`, uniformly scaled by `scale` (1.0 in playtest / normal edit).
+    Screen { origin: Pos2, scale: f32 },
     /// A part's face: canvas corners top-left, top-right, bottom-left (world).
     Surface { tl: Vec3, tr: Vec3, bl: Vec3 },
     /// Billboard: canvas centred on this screen point (its world anchor).
@@ -113,15 +113,43 @@ pub(crate) enum Target {
 #[derive(Clone, Copy, Debug)]
 struct DevicePresetSpec {
     label: &'static str,
+    /// Logical points (matching Playtest's `Camera.ViewportSize` / egui points).
     width: u32,
     height: u32,
+    /// Logical safe-area insets `[left, top, right, bottom]` in landscape / portrait.
+    safe_landscape: [f32; 4],
+    safe_portrait: [f32; 4],
 }
 
 const DEVICE_PRESETS: &[DevicePresetSpec] = &[
-    DevicePresetSpec { label: "Desktop 1080p (16:9)", width: 1920, height: 1080 },
-    DevicePresetSpec { label: "iPhone 15 (19.5:9)", width: 2556, height: 1179 },
-    DevicePresetSpec { label: "Pixel 7 (20:9)", width: 2400, height: 1080 },
-    DevicePresetSpec { label: "iPad Pro (4:3)", width: 2732, height: 2048 },
+    DevicePresetSpec {
+        label: "Desktop 1080p (16:9)",
+        width: 1920,
+        height: 1080,
+        safe_landscape: [0.0, 0.0, 0.0, 0.0],
+        safe_portrait: [0.0, 0.0, 0.0, 0.0],
+    },
+    DevicePresetSpec {
+        label: "iPhone 15 (19.5:9)",
+        width: 852,
+        height: 393,
+        safe_landscape: [59.0, 0.0, 59.0, 21.0],
+        safe_portrait: [0.0, 59.0, 0.0, 34.0],
+    },
+    DevicePresetSpec {
+        label: "Pixel 7 (20:9)",
+        width: 914,
+        height: 412,
+        safe_landscape: [36.0, 0.0, 0.0, 16.0],
+        safe_portrait: [0.0, 36.0, 0.0, 24.0],
+    },
+    DevicePresetSpec {
+        label: "iPad Pro (4:3)",
+        width: 1366,
+        height: 1024,
+        safe_landscape: [0.0, 24.0, 0.0, 20.0],
+        safe_portrait: [0.0, 24.0, 0.0, 20.0],
+    },
 ];
 
 #[derive(Clone, Copy, Debug)]
@@ -140,6 +168,9 @@ impl Default for DeviceEmulatorConfig {
         }
     }
 }
+
+static DEVICE_EMULATOR_ENABLED_ATOMIC: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
 
 fn device_emulator_state() -> &'static std::sync::RwLock<DeviceEmulatorConfig> {
     static STATE: std::sync::OnceLock<std::sync::RwLock<DeviceEmulatorConfig>> =
@@ -244,8 +275,13 @@ impl Gui {
         self.tb_selecting = None;
         self.tb_held_key = None;
         self.scrollbar_drag = None;
+        self.dragging = None;
+        self.pressed = [None; 2];
+        self.touch_fingers.clear();
         let mut sh = super::share();
         sh.focus = None;
+        sh.pressed = None;
+        sh.touch_down = false;
         sh.focus_req.clear();
         sh.focus_events.clear();
     }
@@ -537,6 +573,10 @@ impl Gui {
             if let Some((g, p)) = listed {
                 self.memo_up(d, p, g);
             }
+            let is_canvas_pos_only = matches!(*m, doc::Mark::Prop(_, n) if n.as_str() == "CanvasPosition");
+            if !is_canvas_pos_only {
+                self.acs_cache.clear();
+            }
             let hit = read.map(|x| x.0).or(listed.map(|x| x.0));
             if let Some(g) = hit {
                 if self.cache.remove(&g).is_some() && why_on {
@@ -709,7 +749,7 @@ impl Gui {
         }
     }
 
-    fn reuse_billboard_canvas(&mut self, g: Ref, key: [u32; 13]) {
+    fn reuse_billboard_canvas(&mut self, g: Ref, key: [u32; 14]) {
         const BILLBOARD_ROOTS: usize = 128;
         const CANVASES_PER_ROOT: usize = 8;
         const VERTICES_PER_CANVAS: usize = 4096;
@@ -923,9 +963,42 @@ impl Gui {
 
     /// Computes effective device safe insets relative to `rect` inside `win_rect`.
     /// Returns `[0; 4]` in Edit mode so docked Studio viewports are never clipped by phone cutouts.
+    pub(crate) fn device_emulator_safe_insets() -> [f32; 4] {
+        let cfg = device_emulator_state()
+            .read()
+            .map(|c| *c)
+            .unwrap_or_default();
+        if !cfg.enabled {
+            return [0.0; 4];
+        }
+        let spec = DEVICE_PRESETS
+            .get(cfg.preset)
+            .unwrap_or(&DEVICE_PRESETS[0]);
+        if cfg.landscape {
+            spec.safe_landscape
+        } else {
+            spec.safe_portrait
+        }
+    }
+
+    pub fn active_display_scale(rect: Rect, playing: bool) -> f32 {
+        if playing || !Self::device_emulator_enabled() || rect.width() <= 1.0 || rect.height() <= 1.0 {
+            return 1.0;
+        }
+        let screen = Self::active_screen_rect(rect, false);
+        let (lw, lh) = Self::device_emulator_resolution();
+        let sx = screen.width() / (lw.max(1) as f32);
+        let sy = screen.height() / (lh.max(1) as f32);
+        sx.min(sy).clamp(0.05, 4.0)
+    }
+
     pub(crate) fn effective_safe_insets(playing: bool, rect: Rect, win_rect: Rect) -> [f32; 4] {
         if !playing {
-            return [0.0; 4];
+            return if Self::device_emulator_enabled() {
+                Self::device_emulator_safe_insets()
+            } else {
+                [0.0; 4]
+            };
         }
         let [raw_l, raw_t, raw_r, raw_b] = crate::runtime::domains::gui_input::device_safe_insets();
         [
@@ -937,15 +1010,14 @@ impl Gui {
     }
 
     /// Returns whether the Edit-mode Device Emulator is currently enabled.
+    #[inline]
     pub fn device_emulator_enabled() -> bool {
-        device_emulator_state()
-            .read()
-            .map(|c| c.enabled)
-            .unwrap_or(false)
+        DEVICE_EMULATOR_ENABLED_ATOMIC.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// Enables or disables the Edit-mode Device Emulator.
     pub fn set_device_emulator_enabled(enabled: bool) {
+        DEVICE_EMULATOR_ENABLED_ATOMIC.store(enabled, std::sync::atomic::Ordering::Relaxed);
         if let Ok(mut c) = device_emulator_state().write() {
             c.enabled = enabled;
         }
@@ -955,6 +1027,7 @@ impl Gui {
     pub fn toggle_device_emulator() -> bool {
         if let Ok(mut c) = device_emulator_state().write() {
             c.enabled = !c.enabled;
+            DEVICE_EMULATOR_ENABLED_ATOMIC.store(c.enabled, std::sync::atomic::Ordering::Relaxed);
             c.enabled
         } else {
             false
@@ -1174,7 +1247,7 @@ impl Gui {
         // 2:1 (18:9) sits cleanly between 16:9 desktop (1.78) and 20:9 phone (2.22),
         // keeping standard desktop viewports untouched while preventing 2x-3x horizontal
         // stretching on ultra-wide Android edit strips. 0.45 matches 9:20 portrait phones.
-        const MAX_EDIT_ASPECT: f32 = 2.0;
+        const MAX_EDIT_ASPECT: f32 = 2.4;
         const MIN_EDIT_ASPECT: f32 = 0.45;
         let w = rect.width();
         let h = rect.height();
@@ -1200,44 +1273,63 @@ impl Gui {
         safe_insets: [f32; 4],
         playing: bool,
     ) -> (Target, [f32; 2], [f32; 2]) {
-        let rect = Self::active_screen_rect(rect, playing);
+        let screen = Self::active_screen_rect(rect, playing);
+        let emulated = !playing && Self::device_emulator_enabled();
+        let (logical_w, logical_h, scale) = if emulated && screen.width() > 1.0 && screen.height() > 1.0 {
+            let (rw, rh) = Self::device_emulator_resolution();
+            let lw = rw.max(1) as f32;
+            let lh = rh.max(1) as f32;
+            let sc = (screen.width() / lw).min(screen.height() / lh).clamp(0.05, 4.0);
+            (lw, lh, sc)
+        } else {
+            (screen.width(), screen.height(), 1.0)
+        };
         let [sl, st, sr, sb] = safe_insets;
-        let top_ref = if playing { mech::GUI_TOP_INSET } else { 0.0 };
+        let top_ref = if playing || emulated { mech::GUI_TOP_INSET } else { 0.0 };
         match insets {
             Some(0) => (
-                Target::Screen(rect.min),
-                [rect.width(), rect.height()],
+                Target::Screen { origin: screen.min, scale },
+                [logical_w, logical_h],
                 [0.0, -top_ref],
             ),
             Some(1) => {
-                let w = (rect.width() - sl - sr).max(0.0);
-                let h = (rect.height() - st - sb).max(0.0);
+                let w = (logical_w - sl - sr).max(0.0);
+                let h = (logical_h - st - sb).max(0.0);
                 (
-                    Target::Screen(Pos2::new(rect.left() + sl, rect.top() + st)),
+                    Target::Screen {
+                        origin: Pos2::new(screen.left() + sl * scale, screen.top() + st * scale),
+                        scale,
+                    },
                     [w, h],
                     [sl, st - top_ref],
                 )
             }
             Some(3) => {
                 let bar = self.topbar_inset.unwrap_or_else(|| {
-                    crate::gui::fallback_topbar_inset(rect.width(), self.topbar_chat.unwrap_or(true))
+                    crate::gui::fallback_topbar_inset(logical_w, self.topbar_chat.unwrap_or(true))
                 });
                 let min_x = bar.min.x.max(sl);
-                let max_x = bar.max.x.min(rect.width() - sr).max(min_x);
+                let max_x = bar.max.x.min(logical_w - sr).max(min_x);
                 let min_y = bar.min.y.max(st);
                 let max_y = bar.max.y.max(min_y);
                 (
-                    Target::Screen(rect.min + egui::vec2(min_x, min_y)),
+                    Target::Screen {
+                        origin: screen.min + egui::vec2(min_x * scale, min_y * scale),
+                        scale,
+                    },
                     [max_x - min_x, max_y - min_y],
                     [min_x, min_y - top_ref],
                 )
             }
             _ => {
                 let top = inset.max(st);
-                let w = (rect.width() - sl - sr).max(0.0);
-                let h = (rect.height() - top - sb).max(0.0);
+                let w = (logical_w - sl - sr).max(0.0);
+                let h = (logical_h - top - sb).max(0.0);
                 (
-                    Target::Screen(Pos2::new(rect.left() + sl, rect.top() + top)),
+                    Target::Screen {
+                        origin: Pos2::new(screen.left() + sl * scale, screen.top() + top * scale),
+                        scale,
+                    },
                     [w, h],
                     [sl, top - top_ref],
                 )
@@ -1362,11 +1454,12 @@ impl Gui {
                         // ScreenGui, whose icons sit at Y scale 0.5 of it, next to the
                         // chat button.
                         let si = enum_u32(d.prop(g, "ScreenInsets"));
+                        let emulate_play_insets = inp.playing || (inp.roots == Roots::View && Self::device_emulator_enabled());
                         let eff_safe = Self::effective_safe_insets(inp.playing, rect, ctx.viewport_rect());
-                        let clip_safe = inp.playing
+                        let clip_safe = emulate_play_insets
                             && matches!(si, Some(1))
                             && boolp(d, g, "ClipToDeviceSafeArea", true);
-                        let ignore = !inp.playing || matches!(si, Some(0) | Some(1));
+                        let ignore = !emulate_play_insets || matches!(si, Some(0) | Some(1));
                         let inset = if ignore { 0.0 } else { mech::GUI_TOP_INSET };
                         let (target, canvas, abs_offset) = self.screen_root(rect, si, inset, eff_safe, inp.playing);
                         roots.push(Root {
@@ -1483,7 +1576,7 @@ impl Gui {
                         order: 0,
                         dist: 0.0,
                         gui: w,
-                        target: Target::Screen(rect.min),
+                        target: Target::Screen { origin: rect.min, scale: 1.0 },
                         canvas: [rect.width(), rect.height()],
                         abs_offset: [0.0, 0.0],
                             clip_safe: false,
@@ -1508,7 +1601,7 @@ impl Gui {
                                     order: 1_000_000 + num(d, g, "DisplayOrder", 0.0) as i64,
                                     dist: 0.0,
                                     gui: g,
-                                    target: Target::Screen(rect.min),
+                                    target: Target::Screen { origin: rect.min, scale: 1.0 },
                                     canvas: [rect.width(), rect.height()],
                                     abs_offset: [0.0, 0.0],
                                     clip_safe: false,
@@ -1603,9 +1696,16 @@ impl Gui {
             }
         }
         // Back to front: 3D GUIs (far first, AlwaysOnTop after), then ScreenGuis by DisplayOrder.
-        {
+        if roots.len() > 1 {
             let _sort = rustudio_core::bench::scope("gui_z_sort");
-            roots.sort_by(|a, b| a.order.cmp(&b.order).then_with(|| b.dist.total_cmp(&a.dist)));
+            let mut keys: Vec<(i64, f32, usize)> = roots
+                .iter()
+                .enumerate()
+                .map(|(i, r)| (r.order, r.dist, i))
+                .collect();
+            keys.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| b.1.total_cmp(&a.1)).then_with(|| a.2.cmp(&b.2)));
+            let mut slots: Vec<Option<Root>> = roots.into_iter().map(Some).collect();
+            roots = keys.into_iter().map(|(_, _, i)| slots[i].take().unwrap()).collect();
         }
         drop(place);
 
@@ -1665,24 +1765,31 @@ impl Gui {
                 // −58 in a CoreUISafeInsets gui shows under the top bar;
                 // TopbarPlus's dropdowns hang below its TopbarSafeInsets gui).
                 match root.target {
-                    Target::Screen(o) => {
+                    Target::Screen { origin: o, scale } => {
+                        let inv = if scale > 1e-4 { 1.0 / scale } else { 1.0 };
                         let screen_clip_rect = if inp.roots == Roots::View {
                             Self::active_screen_rect(rect, inp.playing)
                         } else {
                             rect
                         };
                         let base = Rect::from_min_max(
-                            screen_clip_rect.min - o.to_vec2(),
-                            screen_clip_rect.max - o.to_vec2(),
+                            Pos2::ZERO + (screen_clip_rect.min - o) * inv,
+                            Pos2::ZERO + (screen_clip_rect.max - o) * inv,
                         );
                         if root.clip_safe {
                             let [sl, st, sr, sb] = Self::effective_safe_insets(inp.playing, rect, ctx.viewport_rect());
                             if sl > 0.0 || st > 0.0 || sr > 0.0 || sb > 0.0 {
                                 let safe_view = Rect::from_min_max(
-                                    Pos2::new(rect.min.x + sl, rect.min.y + st),
-                                    Pos2::new((rect.max.x - sr).max(rect.min.x + sl), (rect.max.y - sb).max(rect.min.y + st)),
+                                    Pos2::new(screen_clip_rect.min.x + sl * scale, screen_clip_rect.min.y + st * scale),
+                                    Pos2::new(
+                                        (screen_clip_rect.max.x - sr * scale).max(screen_clip_rect.min.x + sl * scale),
+                                        (screen_clip_rect.max.y - sb * scale).max(screen_clip_rect.min.y + st * scale),
+                                    ),
                                 );
-                                base.intersect(Rect::from_min_max(safe_view.min - o.to_vec2(), safe_view.max - o.to_vec2()))
+                                base.intersect(Rect::from_min_max(
+                                    Pos2::ZERO + (safe_view.min - o) * inv,
+                                    Pos2::ZERO + (safe_view.max - o) * inv,
+                                ))
                             } else {
                                 base
                             }
@@ -1733,17 +1840,17 @@ impl Gui {
             // A GUI nothing touched since it was walked is drawn from what
             // that walk made: a ScreenGui's screen triangles as they are, a
             // SurfaceGui's / BillboardGui's canvas triangles projected again.
-            let screen_root = matches!(root.target, Target::Screen(_));
+            let screen_root = matches!(root.target, Target::Screen { .. });
             let key = {
-                let (ox, oy, kind) = match root.target {
-                    Target::Screen(o) => (o.x, o.y, 0.0),
-                    Target::Surface { .. } => (0.0, 0.0, 1.0),
-                    Target::Billboard(..) => (0.0, 0.0, 2.0),
+                let (ox, oy, sc, kind) = match root.target {
+                    Target::Screen { origin: o, scale } => (o.x, o.y, scale, 0.0),
+                    Target::Surface { .. } => (0.0, 0.0, 1.0, 1.0),
+                    Target::Billboard(..) => (0.0, 0.0, 1.0, 2.0),
                 };
                 [
                     ox, oy, root.canvas[0], root.canvas[1], root.abs_offset[0], root.abs_offset[1],
                     clip.min.x, clip.min.y, clip.max.x, clip.max.y, ctx.pixels_per_point(),
-                    global_z as u32 as f32, kind,
+                    global_z as u32 as f32, kind, sc,
                 ]
                 .map(f32::to_bits)
             };
@@ -1790,7 +1897,7 @@ impl Gui {
             // tone-mapped with the scene, as Studio's); AlwaysOnTop ones and
             // ScreenGuis to egui over the view (Studio draws AlwaysOnTop
             // colours as they are: tools/fidelity gui-depth).
-            let world = !matches!(target, Target::Screen(_)) && !root.on_top;
+            let world = !matches!(target, Target::Screen { .. }) && !root.on_top;
             let light = root.light;
             // A canvas point's reverse-Z depth (SurfaceGui: its world point;
             // BillboardGui: its anchor's).
@@ -1813,7 +1920,7 @@ impl Gui {
                 let w = match target {
                     Target::Surface { .. } => surface_point(p).expect("a surface"),
                     Target::Billboard(_, at) => at,
-                    Target::Screen(_) => return (1.0, 0.0),
+                    Target::Screen { .. } => return (1.0, 0.0),
                 };
                 depth_at(w)
             };
@@ -1841,7 +1948,7 @@ impl Gui {
             };
             let map = |p: Pos2| -> Option<Pos2> {
                 match target {
-                    Target::Screen(o) => Some(o + p.to_vec2()),
+                    Target::Screen { origin: o, scale } => Some(o + p.to_vec2() * scale),
                     Target::Billboard(..) => Some(billboard_origin + p.to_vec2()),
                     Target::Surface { .. } => project(surface_point(p)?),
                 }
@@ -1915,7 +2022,7 @@ impl Gui {
                         global_z,
                         abs_offset: root.abs_offset,
                         screen: match root.target {
-                            Target::Screen(p) => Some(p),
+                            Target::Screen { origin: p, .. } => Some(p),
                             _ => None,
                         },
                         cur: Ref::none(),
@@ -1962,7 +2069,7 @@ impl Gui {
                             global_z,
                             abs_offset: root.abs_offset,
                             screen: match root.target {
-                                Target::Screen(p) => Some(p),
+                                Target::Screen { origin: p, .. } => Some(p),
                                 _ => None,
                             },
                             cur: Ref::none(),
@@ -2157,7 +2264,7 @@ impl Gui {
                 } else {
                     // Screen roots are already clipped to the canvas. Retain one
                     // mesh per consecutive texture run, preserving alpha order.
-                    if let Target::Screen(origin) = target {
+                    if let Target::Screen { origin, scale } = target {
                         if out.len() > out_from {
                             if let Some(Shape::Mesh(last)) = out.last_mut() {
                                 if last.texture_id == mesh.texture_id {
@@ -2165,7 +2272,7 @@ impl Gui {
                                     let offset = last.vertices.len() as u32;
                                     last.indices.extend(mesh.indices.iter().map(|i| offset + i));
                                     last.vertices.extend(mesh.vertices.iter().map(|vertex| Vertex {
-                                        pos: origin + vertex.pos.to_vec2(),
+                                        pos: origin + vertex.pos.to_vec2() * scale,
                                         ..*vertex
                                     }));
                                     ui2d.1 += (mesh.indices.len() / 3) as u64;
@@ -2406,6 +2513,26 @@ impl Gui {
         self.last_over_sink
     }
 
+    pub fn pointer_layer_ok(&self, ctx: &egui::Context, resp_layer: egui::LayerId, p: Pos2) -> bool {
+        ctx.layer_id_at(p).is_none_or(|l| {
+            l == resp_layer
+                || (resp_layer.order == egui::Order::Background && l.order == egui::Order::Background)
+                || (self.pass_through_layers.contains(&l) && self.core_hit_at(p).is_some())
+        })
+    }
+
+    pub fn core_hit_at(&self, p: Pos2) -> Option<Ref> {
+        self.hits
+            .iter()
+            .rev()
+            .find(|h| {
+                (h.painted || h.button || h.textbox || h.sink)
+                    && point_in_quad(&h.quad, p)
+                    && h.clip.is_none_or(|c| point_in_quad(&c, p))
+            })
+            .map(|h| h.r)
+    }
+
     /// The last frame's mouse wheel was consumed by a GUI object.
     pub fn wheel_sunk(&self) -> bool {
         self.last_wheel_sunk
@@ -2490,6 +2617,8 @@ impl Gui {
                 .iter()
                 .rposition(|h| h.textbox || (h.active && !h.button && !h.scrolling))
                 .unwrap_or(0);
+            // Only occlude behind a modal non-button Active frame if there isn't a
+            // direct parent GuiButton right below a decorative Active child label.
             let under: Vec<Hit> = all_under[occlude_idx..].to_vec();
             let now: HashSet<Ref> = under.iter().map(|h| h.r).collect();
             let input = |state: TouchState, dx: f32, dy: f32| GuiArg::Touch { id: t.id, state, x, y, dx, dy };
@@ -2502,7 +2631,12 @@ impl Gui {
                         .find(|h| h.scrollbar.is_some() && point_in_quad(&h.quad, t.pos) && h.clip.is_none_or(|c| point_in_quad(&c, t.pos)))
                         .cloned();
                     let top_sink = under.iter().rev().find(|h| h.textbox || h.active || h.drag).cloned();
-                    let top_press = under.iter().rev().find(|h| h.textbox || h.active || h.button || h.drag).cloned();
+                    let top_press = under
+                        .iter()
+                        .rev()
+                        .find(|h| h.sink && (h.button || h.textbox))
+                        .or_else(|| under.iter().rev().find(|h| h.textbox || h.active || h.button || h.drag))
+                        .cloned();
                     // A finger anywhere else ends text editing (unless IME is mid-resize settle).
                     if !crate::touch_input::is_ime_resizing() {
                     if let Some(f) = self.focus.filter(|f| sb_hit.is_some() || top_press.as_ref().is_none_or(|t| t.r != *f)) {
@@ -2662,7 +2796,8 @@ impl Gui {
                     }
                     if let Some(sf) = f.scroll {
                         let far = ((x - f.start.0).powi(2) + (y - f.start.1).powi(2)).sqrt();
-                        if !f.scrolled && far > mech::TOUCH_TAP_SLOP_PX {
+                        let scroll_slop = mech::TOUCH_TAP_SLOP_PX.max(16.0);
+                        if !f.scrolled && far > scroll_slop {
                             f.scrolled = true;
                             if let Some(pr) = f.pressed {
                                 if super::share().pressed == Some(pr) {
@@ -2741,10 +2876,18 @@ impl Gui {
                         if t.state == TouchState::End {
                             if let Some(h) = self.hits.iter().find(|h| h.r == pr && h.button).cloned() {
                                 self.events.push(GuiEvent::Fire(pr, "MouseButton1Up", vec![GuiArg::Num(x as f64), GuiArg::Num(y as f64)]));
-                                let top = under.iter().rev().find(|h| h.textbox || h.active || h.button || h.drag);
+                                let top = under
+                                    .iter()
+                                    .rev()
+                                    .find(|h| h.sink && (h.button || h.textbox))
+                                    .or_else(|| under.iter().rev().find(|h| h.textbox || h.active || h.button || h.drag));
+                                let drift = ((x - f.start.0).powi(2) + (y - f.start.1).powi(2)).sqrt();
+                                let hit_ok = top.is_some_and(|t| t.r == pr)
+                                    || (drift <= mech::TOUCH_TAP_SLOP_PX.max(16.0)
+                                        && all_under.iter().any(|u| u.r == pr));
                                 // (a finger that scrolled the list the button
                                 // is in was scrolling, not clicking)
-                                if top.is_some_and(|t| t.r == pr) && !f.scrolled {
+                                if hit_ok && !f.scrolled {
                                     self.events.push(GuiEvent::Fire(pr, "MouseButton1Click", vec![]));
                                     if h.active {
                                         self.events.push(GuiEvent::Fire(pr, "Activated", vec![input(TouchState::End, dx, dy), GuiArg::Num(1.0)]));
@@ -2823,8 +2966,22 @@ impl Gui {
                 .collect(),
             None => Vec::new(),
         };
-        let top = under.iter().rev().find(|h| h.sink).cloned();
-        self.last_over_sink = top.is_some() || self.scrollbar_drag.is_some();
+        let top_sink = under.iter().rev().find(|h| h.sink).cloned();
+        let top = if top_sink.as_ref().is_some_and(|h| h.scrollbar.is_some()) {
+            top_sink.clone()
+        } else {
+            let barrier = under
+                .iter()
+                .rposition(|h| h.sink && !h.button && !h.textbox && !h.scrolling)
+                .unwrap_or(0);
+            under[barrier..]
+                .iter()
+                .rev()
+                .find(|h| h.sink && (h.button || h.textbox))
+                .cloned()
+                .or_else(|| top_sink.clone())
+        };
+        self.last_over_sink = top_sink.is_some() || self.scrollbar_drag.is_some();
         self.last_wheel_sunk = false;
         // GUI coordinates: from the view's top-left, below the top bar inset (as InputObject.Position).
         let inset = self.input_inset.unwrap_or(mech::GUI_TOP_INSET);

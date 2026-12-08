@@ -535,11 +535,37 @@ fn decode_jobs() -> &'static std::sync::mpsc::Sender<DecodeJob> {
     })
 }
 
+thread_local! {
+    /// Compressed audio bytes decoded on this (the game) thread since the
+    /// frame's media step began.
+    static SYNC_DECODED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+fn begin_frame_decodes() {
+    SYNC_DECODED.with(|c| c.set(0));
+}
+
+fn take_sync_decode(len: usize) -> bool {
+    SYNC_DECODED.with(|c| {
+        let used = c.get() + len;
+        let fits = used <= rustudio_core::mech::AUDIO_SYNC_DECODE_BYTES;
+        if fits {
+            c.set(used);
+        }
+        fits
+    })
+}
+
 fn decode(id: &str, bytes: Arc<Vec<u8>>, eager: bool) -> Got {
-    // AudioPlayer keeps the small-file fast path. Legacy Sound readiness
-    // is polled by the frame loop. A compressed track can take a long time
-    // to decode even when the file is small.
-    if (eager || rustudio_core::sim_clock::on()) && bytes.len() < 1 << 21 {
+    // An AudioPlayer's cached asset is ready in the frame it is parented while
+    // this frame's game-thread decoding stays within AUDIO_SYNC_DECODE_BYTES;
+    // larger or later ones decode on the worker pool to avoid 150-200 ms stalls.
+    let sync = if rustudio_core::sim_clock::on() {
+        bytes.len() < 1 << 21
+    } else {
+        eager && take_sync_decode(bytes.len())
+    };
+    if sync {
         return match crate::audio::decode_pcm(&bytes) {
             Ok(p) => {
                 let p = Arc::new(p);
@@ -1822,6 +1848,7 @@ pub fn step(lua: &Lua, dt: f64) -> mlua::Result<()> {
     if lua.app_data_ref::<Media>().is_none() {
         return Ok(());
     }
+    begin_frame_decodes();
     let edit = world(lua)?.mode == RunMode::Edit;
     if edit {
         // Edit mode does not play place audio or eagerly decode every Sound

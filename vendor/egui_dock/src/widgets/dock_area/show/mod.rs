@@ -473,6 +473,25 @@ impl<Tab> DockArea<'_, Tab> {
                 debug_assert!(!rect.any_nan() && rect.is_finite());
                 let rect = expand_to_pixel(rect, pixels_per_point);
 
+                // Zero-lag pre-layout update for an actively dragged separator.
+                let (primary_down, pointer_pos) = ui.input(|i| (i.pointer.primary_down(), i.pointer.interact_pos()));
+                if primary_down {
+                    if let (Some(p), Some((surf, node, start_coord, start_frac))) = (
+                        pointer_pos,
+                        ui.ctx().data(|d| d.get_temp::<(usize, usize, f32, f32)>(egui::Id::new("egui_dock_active_sep"))),
+                    ) {
+                        if surf == path.surface.0 && node == path.node.0 {
+                            let range = rect.max.dim_point - rect.min.dim_point;
+                            if range > 0.0 {
+                                let min = (style.separator.extra / range).min(1.0);
+                                let max = 1.0 - min;
+                                let (min, max) = (min.min(max), max.max(min));
+                                split.fraction = (start_frac + (p.dim_point - start_coord) / range).clamp(min, max);
+                            }
+                        }
+                    }
+                }
+
                 let dim_size = rect.dim_size();
                 let midpoint = if dim_size > 0.0 {
                     rect.min.dim_point + dim_size * split.fraction
@@ -595,9 +614,26 @@ impl<Tab> DockArea<'_, Tab> {
                 );
 
                 let is_dragged = response.dragged() || pill_dragged;
-                if is_dragged {
+                let (primary_down, cur_ptr) = ui.input(|i| (i.pointer.primary_down(), i.pointer.interact_pos()));
+                let mut applied_pre_layout = false;
+                if !primary_down {
+                    ui.ctx().data_mut(|d| {
+                        d.remove_temp::<(usize, usize, f32, f32)>(egui::Id::new("egui_dock_active_sep"));
+                    });
+                } else if is_dragged {
                     ui.ctx().data_mut(|d| {
                         d.insert_temp(egui::Id::new("egui_dock_separator_dragged_this_frame"), true);
+                        let key = egui::Id::new("egui_dock_active_sep");
+                        match d.get_temp::<(usize, usize, f32, f32)>(key) {
+                            Some((s, n, _, _)) if s == path.surface.0 && n == path.node.0 => {
+                                applied_pre_layout = true;
+                            }
+                            _ => {
+                                if let Some(p) = cur_ptr {
+                                    d.insert_temp(key, (path.surface.0, path.node.0, p.dim_point, split.fraction));
+                                }
+                            }
+                        }
                     });
                 }
                 let color = if is_dragged {
@@ -628,7 +664,7 @@ impl<Tab> DockArea<'_, Tab> {
                 // otherwise it may overlap on other separator / bodies when
                 // shrunk fast.
                 let range = rect.max.dim_point - rect.min.dim_point;
-                if range > 0.0 {
+                if range > 0.0 && (!applied_pre_layout || arrow_key_offset.is_some()) {
                     let min = (style.separator.extra / range).min(1.0);
                     let max = 1.0 - min;
                     let (min, max) = (min.min(max), max.max(min));

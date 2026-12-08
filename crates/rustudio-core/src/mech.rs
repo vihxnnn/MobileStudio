@@ -199,6 +199,9 @@ pub fn format_time_of_day(hours: f32) -> String {
     format!("{:02}:{:02}:{:02}", secs / 3600, secs / 60 % 60, secs % 60)
 }
 pub const MAX_LIGHTS: usize = 256; // nearest lights drawn per frame
+#[cfg(target_os = "android")]
+pub const SHADOW_MAP_TEXELS: u32 = 1024;
+#[cfg(not(target_os = "android"))]
 pub const SHADOW_MAP_TEXELS: u32 = 2048; // the depth map the sun's cascades are drawn into one at a time: the largest tile (SUN_CASCADE_TILES)
 pub const SHADOW_LOD_SCALE: f32 = 2.0; // casters can be this much smaller on screen than drawn parts before they're skipped
 pub const ENV_SPEC_ROUGHNESS: f32 = 0.5; // the roughness of every material for the sky reflection and the sun highlight (Studio: 0.089 + 0.911 × a per-material vertex value, VARYING4.w; the table isn't read yet; estimated from Place B Newer's N1 road)
@@ -236,11 +239,11 @@ pub const LIGHTOCC_MAX_STEPS: f32 = 24.0; // samples per light at most (one per 
 
 // Undo
 #[cfg(target_os = "android")]
-pub const UNDO_LIMIT: usize = 100;
+pub const UNDO_LIMIT: usize = 50;
 #[cfg(not(target_os = "android"))]
 pub const UNDO_LIMIT: usize = 500;
 #[cfg(target_os = "android")]
-pub const UNDO_BYTE_BUDGET: usize = 64 * 1024 * 1024;
+pub const UNDO_BYTE_BUDGET: usize = 24 * 1024 * 1024;
 #[cfg(not(target_os = "android"))]
 pub const UNDO_BYTE_BUDGET: usize = 256 * 1024 * 1024;
 pub const UNDO_PENDING_CAP: usize = 10_000;
@@ -799,18 +802,33 @@ pub const EVSM_SHADOW_BIAS: f32 = 0.0075; // Globals.shadowBias: minimum varianc
 pub const EVSM_BLEED_CUT: f32 = 0.2; // light-bleed reduction: clamp((p − 0.2) × 1.25) (the shader's constants)
 pub const LSHADOW_TAN_HALF_FOV: f32 = 1.053_774; // each cube face's projection scale 0.94896 = 1/tan(46.5°): 93° faces
 pub const LSHADOW_NEAR: f32 = 0.1; // face near plane (far = Range)
+#[cfg(target_os = "android")]
+pub const LSHADOW_ATLAS: u32 = 1024;
+#[cfg(not(target_os = "android"))]
 pub const LSHADOW_ATLAS: u32 = 2048; // rustudio's atlas side (Studio packs faces at 3/32 × 1/20 of its atlas; its size isn't read yet)
+#[cfg(target_os = "android")]
+pub const LSHADOW_FACE: u32 = 64;
+#[cfg(not(target_os = "android"))]
 pub const LSHADOW_FACE: u32 = 128; // pixels per face: 16×16 faces on a 2048 atlas (Studio shrinks faces as its atlas fills)
 pub const LSHADOW_MAX_LIGHTS: usize = 42; // shadowed lights at once: (2048/128)² faces / 6 (Studio has 128 slots)
 // The sun's shadow cascades (sun_shadow.rs; docs/MECHANICS.md "Sun shadow cascades").
 pub const SUN_CASCADE_SPLITS: [f32; 5] = [1e-5, 20.0, 45.0, 140.0, 600.0]; // view depths the four cascades span
+#[cfg(target_os = "android")]
+pub const SUN_CASCADE_TILES: [u32; 4] = [192, 384, 512, 1024];
+#[cfg(not(target_os = "android"))]
 pub const SUN_CASCADE_TILES: [u32; 4] = [384, 768, 1024, 2048]; // texels across each cascade's tile (a running Studio's atlas matrices)
 pub const SUN_CASCADE_SNAP: f32 = 8.0; // cascades 1..3 sit on a light-space grid of 2 × radius / this
 pub const SUN_CASCADE_PANCAKE: f32 = 64.0; // studs toward the sun a cascade's depth reaches beyond its sphere (a running Studio's matrices are 2 × radius + 64 deep)
 pub const SUN_CASCADE_CASTER_DEPTH: f32 = 2000.0; // studs toward the sun casters are gathered from
 pub const SUN_CASCADE_UP_FLIP: f32 = 0.7; // light space's up turns from +Y to +Z when the light's |y| reaches this
 pub const SHADOW_SOFTNESS_BLUR: [f32; 2] = [1.71, 0.05]; // the blur's reach in studs = ShadowSoftness × [0] + [1] (as Studio); also what a cascade's sphere gives up for the shader's test
+#[cfg(target_os = "android")]
+pub const SUN_SHADOW_ATLAS: [u32; 2] = [1600, 1024];
+#[cfg(not(target_os = "android"))]
 pub const SUN_SHADOW_ATLAS: [u32; 2] = [3200, 2048]; // rustudio's atlas for the four tiles (Studio shares a 4096 × 7680 one with the local lights)
+#[cfg(target_os = "android")]
+pub const SUN_CASCADE_ORIGINS: [[u32; 2]; 4] = [[1408, 512], [1024, 512], [1024, 0], [0, 0]];
+#[cfg(not(target_os = "android"))]
 pub const SUN_CASCADE_ORIGINS: [[u32; 2]; 4] = [[2816, 1024], [2048, 1024], [2048, 0], [0, 0]]; // each tile's corner in that atlas
 pub const SUN_DIST: f32 = 580.0; // Globals.sunDist: the sun's map hands off to the voxel sun from here, over 1 / HYBRID_LERP_SLOPE studs
 pub const LIGHT_INNER: f32 = 0.71; // light record m1 = Range × 1000 + this: full brightness to this × Range (all lights read)
@@ -1135,6 +1153,8 @@ pub const GRASS_NEAR_SAMPLE_POINTS: [[f32; 2]; 32] = [
 /// A panel window (src/panels.rs) eframe couldn't show this many frames in
 /// a row is docked back into the main window (app.rs panel_windows).
 pub const PANEL_WINDOW_MAX_FAILS: u32 = 30;
+pub const AUDIO_SYNC_DECODE_BYTES: usize = 64 << 10; // compressed audio decoded on the game thread per frame; larger or later AudioPlayers decode on workers (upstream 91c5e9a)
+pub const GUI_UNDRAWN_READS_PER_PASS: usize = 100; // listened, undrawn GUI objects whose box a layout-change pass works out per frame (upstream 93b42d2)
 
 // --------------------------------------------------- physical properties
 

@@ -309,6 +309,7 @@ impl HighlightPass {
         if list.is_empty() {
             return;
         }
+        if size[0] == 0 || size[1] == 0 { return; }
         if self.target.as_ref().is_none_or(|t| t.0 != size) {
             let tex = |label: &str, n: u32, usage: wgpu::TextureUsages| {
                 device

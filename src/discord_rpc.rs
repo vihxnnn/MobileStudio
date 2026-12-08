@@ -2238,24 +2238,48 @@ impl DiscordRpc {
             return;
         }
 
-        let details = match place_name.map(str::trim).filter(|s| !s.is_empty()) {
-            Some(name) => {
-                let action = if playing { "Playtesting" } else { "Editing" };
-                let s: String = format!("{action} {name}").chars().take(120).collect();
-                s
-            }
-            None => "Browsing Start Page".to_string(),
-        };
-        let state = if playing { "Testing a Roblox experience" } else if place_name.is_some() { "" } else { "Ready to create" }.to_string();
-
         #[cfg(target_os = "android")]
         {
             let now = Instant::now();
-            let gap_resumed = now.saturating_duration_since(self.last_tick) >= RESUME_GAP_THRESHOLD;
-            self.last_tick = now;
+            let elapsed = now.saturating_duration_since(self.last_tick);
+            let gap_resumed = elapsed >= RESUME_GAP_THRESHOLD;
             if gap_resumed {
                 self.resume_requested = true;
             }
+            let trimmed_name = place_name.map(str::trim).filter(|s| !s.is_empty());
+            // Throttle idle snapshot polling to 4 Hz when place_name & resume state are unchanged.
+            static LAST_NAME_HASH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            let name_hash = {
+                use std::hash::{Hash, Hasher};
+                let mut h = std::collections::hash_map::DefaultHasher::new();
+                trimmed_name.hash(&mut h);
+                playing.hash(&mut h);
+                h.finish().max(1)
+            };
+            let prev_hash = LAST_NAME_HASH.load(std::sync::atomic::Ordering::Relaxed);
+            if self.worker.is_some()
+                && !self.resume_requested
+                && name_hash == prev_hash
+                && elapsed < std::time::Duration::from_millis(250)
+            {
+                return;
+            }
+            self.last_tick = now;
+            LAST_NAME_HASH.store(name_hash, std::sync::atomic::Ordering::Relaxed);
+
+            let details = match trimmed_name {
+                Some(name) => {
+                    let action = if playing { "Playtesting" } else { "Editing" };
+                    let mut s = format!("{action} {name}");
+                    if s.len() > 120 {
+                        let cut = s.floor_char_boundary(120);
+                        s.truncate(cut);
+                    }
+                    s
+                }
+                None => "Browsing Start Page".to_string(),
+            };
+            let state = if playing { "Testing a Roblox experience" } else if place_name.map(str::trim).is_some_and(|s| !s.is_empty()) { "" } else { "Ready to create" }.to_string();
 
             self.ensure_worker();
             if let Some(handle) = self.worker.as_ref() {
@@ -2291,6 +2315,19 @@ impl DiscordRpc {
 
         #[cfg(not(target_os = "android"))]
         {
+            let details = match place_name.map(str::trim).filter(|s| !s.is_empty()) {
+                Some(name) => {
+                    let action = if playing { "Playtesting" } else { "Editing" };
+                    let mut s = format!("{action} {name}");
+                    if s.len() > 120 {
+                        let cut = s.floor_char_boundary(120);
+                        s.truncate(cut);
+                    }
+                    s
+                }
+                None => "Browsing Start Page".to_string(),
+            };
+            let state = if playing { "Testing a Roblox experience" } else if place_name.map(str::trim).is_some_and(|s| !s.is_empty()) { "" } else { "Ready to create" }.to_string();
             let now = Instant::now();
             if now.saturating_duration_since(self.last_tick) >= RESUME_GAP_THRESHOLD {
                 self.notify_app_resumed();

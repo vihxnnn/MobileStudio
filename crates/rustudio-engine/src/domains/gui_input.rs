@@ -1688,7 +1688,7 @@ struct EditStepCache {
     tree_rev: u64,
     style_rev: u64,
     view_size: [u32; 2],
-    mouse_xy: [u32; 2],
+    mouse_xy: [u32; 8],
     hover_sig: i64,
 }
 
@@ -1728,7 +1728,16 @@ pub fn step(lua: &Lua, dt: f64) -> mlua::Result<()> {
                     d.tree_revision,
                     d.style_revision,
                     [w.input.view_size[0].to_bits(), w.input.view_size[1].to_bits()],
-                    [w.input.mouse_xy[0].to_bits(), w.input.mouse_xy[1].to_bits()],
+                    [
+                        w.input.mouse_xy[0].to_bits(),
+                        w.input.mouse_xy[1].to_bits(),
+                        w.input.mouse_ray.0[0].to_bits(),
+                        w.input.mouse_ray.0[1].to_bits(),
+                        w.input.mouse_ray.0[2].to_bits(),
+                        w.input.mouse_ray.1[0].to_bits(),
+                        w.input.mouse_ray.1[1].to_bits(),
+                        w.input.mouse_ray.1[2].to_bits(),
+                    ],
                 ))
             } else {
                 None

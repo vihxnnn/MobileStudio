@@ -185,7 +185,6 @@ pub fn write_recovery_dom(
     meta: &RecoveryMeta,
 ) -> std::io::Result<()> {
     rustudio_core::doc::sanitize_dom_for_serialization(&mut dom, &roots);
-    let _guard = WRITE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let root = dir();
     std::fs::create_dir_all(&root)?;
     let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
@@ -212,6 +211,9 @@ pub fn write_recovery_dom(
         return Err(e);
     }
     drop(file);
+    // Hold WRITE_LOCK only across the fast atomic rename + meta publish so
+    // clear_recovery() on android_main never blocks behind multi-second serialization.
+    let _guard = WRITE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     if let Err(e) = std::fs::rename(&tmp_rbxl, &dst_rbxl) {
         let _ = std::fs::remove_file(&tmp_rbxl);
         return Err(e);
@@ -388,10 +390,9 @@ impl AutoSaveState {
             return;
         }
         if self.in_flight.load(Ordering::Acquire) {
-            let deadline = Instant::now() + Duration::from_millis(300);
-            while self.in_flight.load(Ordering::Acquire) && Instant::now() < deadline {
-                std::thread::sleep(Duration::from_millis(10));
-            }
+            // An autosave is already writing in the background; never block android_main
+            // or trigger a second full-DOM clone on top of it.
+            return;
         }
         if (doc.id, doc.revision) == self.last_saved_tuple() {
             return;
@@ -399,9 +400,26 @@ impl AutoSaveState {
         let (dom, roots) = doc.save_snapshot_raw();
         let key = RecoveryKey::for_doc(doc);
         let meta = RecoveryMeta::for_doc(doc);
-        if write_recovery_dom(&key, dom, roots, &meta).is_ok() {
-            *self.last_saved.lock().unwrap_or_else(|e| e.into_inner()) = (doc.id, doc.revision);
+        #[cfg(target_os = "android")]
+        {
+            self.in_flight.store(true, Ordering::Release);
+            let in_flight = std::sync::Arc::clone(&self.in_flight);
+            let last_saved = std::sync::Arc::clone(&self.last_saved);
+            let tuple = (doc.id, doc.revision);
             self.last_attempt = Instant::now();
+            let _ = std::thread::Builder::new().name("autosave".into()).spawn(move || {
+                if write_recovery_dom(&key, dom, roots, &meta).is_ok() {
+                    *last_saved.lock().unwrap_or_else(|e| e.into_inner()) = tuple;
+                }
+                in_flight.store(false, Ordering::Release);
+            });
+        }
+        #[cfg(not(target_os = "android"))]
+        {
+            if write_recovery_dom(&key, dom, roots, &meta).is_ok() {
+                *self.last_saved.lock().unwrap_or_else(|e| e.into_inner()) = (doc.id, doc.revision);
+                self.last_attempt = Instant::now();
+            }
         }
     }
 

@@ -473,7 +473,8 @@ impl Game {
         let move_sunk = menu || self.gui.pointer_over_sink();
         if let Some(s) = self.play.as_mut() {
             if !menu {
-                s.mouse_delta += glam::Vec2::new(d.x, d.y);
+                let scale = rustudio_core::rustudio_settings::play_mouse_sensitivity();
+                s.mouse_delta += glam::Vec2::new(d.x * scale, d.y * scale);
             }
             if moved || (!menu && d != Vec2::ZERO) {
                 s.mouse_moved = true;
@@ -2461,10 +2462,13 @@ impl Game {
         self.pump_pending_terrain_chunks(ctx);
         self.sync_terrain_params();
         self.sync_terrain_grass();
-        // Decoration sways in Edit mode too, even when input is idle.
+        // Decoration sways in Edit mode too, even when input is idle (capped to 60 Hz in Edit).
         if !self.terrain_grass_built.is_empty() && (rustudio_core::rustudio_settings::performance_choice("idle") == 0 || self.is_playing()) {
-            let ms = if self.is_playing() { 16 } else { 33 };
-            ctx.request_repaint_after(std::time::Duration::from_millis(ms));
+            if self.is_playing() {
+                ctx.request_repaint();
+            } else {
+                ctx.request_repaint_after(std::time::Duration::from_millis(16));
+            }
         }
     }
 
@@ -2547,47 +2551,65 @@ impl Game {
             if px > POWERVR_MAX_PX {
                 scale = (POWERVR_MAX_PX / px).sqrt().clamp(0.35, 1.0);
             }
-        } else if cfg!(target_os = "android") && scale >= 0.999 {
+        } else if cfg!(target_os = "android") && self.is_playing() && scale >= 0.999 {
             let px = (size[0] as f32) * (size[1] as f32);
             const MOBILE_PLAY_MAX_PX: f32 = 1_250_000.0;
             if px > MOBILE_PLAY_MAX_PX {
                 scale = (MOBILE_PLAY_MAX_PX / px).sqrt().clamp(0.55, 1.0);
             }
         }
-        size = size.map(|n| (n as f32 * scale).round().max(1.0) as u32);
+        let desired_size = size.map(|n| (n as f32 * scale).round().max(1.0) as u32);
         let sep_dragged = ctx.data(|d| d.get_temp::<bool>(egui::Id::new("egui_dock_separator_dragged")).unwrap_or(false));
-        if sep_dragged && self.last_render_target[0] > 0 && self.last_render_target[1] > 0 {
-            size = self.last_render_target;
-        }
+        size = if sep_dragged && self.last_render_target[0] > 0 && self.last_render_target[1] > 0 {
+            self.last_render_target
+        } else {
+            desired_size
+        };
         self.last_render_scale = scale;
         self.last_render_target = size;
-        let (globals, postfx, lights, shadows, sun_cascades) = {
-            let _l = rustudio_core::bench::scope("lighting");
-            self.frame_lighting(rrect)
-        };
-        // Studio's scene environment probe (env_probe.rs): the PBR
-        // technologies' 128 px indoor reflection cube.
-        // Skip on PowerVR to avoid per-frame CPU raycasts + cubemap convolution passes.
-        let probe = (!is_powervr && quality.is_none_or(|p| p.detail() >= 2.0) && globals.env_spec[2] > 0.5 && std::env::var_os("RUSTUDIO_NO_ENV_PROBE").is_none()).then(|| {
-            let _p = rustudio_core::bench::scope("env_probe");
-            let revision = self.renderer.as_ref().map_or(0, |r| r.static_gen());
-            let now = rustudio_core::sim_clock::since(started).as_secs_f64();
-            let dt = ctx.input(|i| i.unstable_dt);
-            let (doc, scene) = (&self.doc, &self.scene);
-            let ray = |o: Vec3, d: Vec3, len: f32| rustudio_engine::env_probe::world_ray(doc, scene, o, d, len);
-            self.env_probe.update(self.cam.pos, self.cam.forward(), dt, now, revision, &ray)
-        });
-        let vp_render = rustudio_core::bench::scope("vp_render");
-        let no_world_gui_or_fx = self.gui.world_batches.is_empty()
-            && self.effects.drawn().is_none_or(|f| f.draws.is_empty());
+        // Reuse the frozen 3D render target during active dock/window drags in Edit mode
+        // (zero 3D PBR re-render, zero Vulkan reallocation) and paint it at 1:1 aspect-preserving
+        // scale below so resizing is instantaneous AND never stretches.
         let cached_drag_tex = if sep_dragged && !self.is_playing() {
             self.renderer.as_ref().and_then(|r| r.texture_id)
         } else {
             None
         };
+        self.used_cached_drag_tex = cached_drag_tex.is_some();
+        if !self.used_cached_drag_tex {
+            self.last_viewport_size = [rect.width(), rect.height()];
+        }
+        let vp_render = rustudio_core::bench::scope("vp_render");
         let tex = if let Some(cached) = cached_drag_tex {
             Some(cached)
         } else {
+            let (globals, postfx, lights, shadows, sun_cascades) = {
+                let _l = rustudio_core::bench::scope("lighting");
+                self.frame_lighting(rrect)
+            };
+            // Studio's scene environment probe (env_probe.rs): the PBR
+            // technologies' 128 px indoor reflection cube.
+            // Skip on PowerVR to avoid per-frame CPU raycasts + cubemap convolution passes.
+            let no_env_probe = {
+                static NO_ENV_PROBE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+                *NO_ENV_PROBE.get_or_init(|| std::env::var_os("RUSTUDIO_NO_ENV_PROBE").is_some())
+            };
+            let skip_probe_orbit = cfg!(target_os = "android") && self.look_grab.is_some();
+            let probe = (!is_powervr && !skip_probe_orbit && quality.is_none_or(|p| p.detail() >= 2.0) && globals.env_spec[2] > 0.5 && !no_env_probe).then(|| {
+                let _p = rustudio_core::bench::scope("env_probe");
+                let revision = self.renderer.as_ref().map_or(0, |r| r.static_gen());
+                let now = rustudio_core::sim_clock::since(started).as_secs_f64();
+                let dt = ctx.input(|i| i.unstable_dt);
+                let (doc, scene) = (&self.doc, &self.scene);
+                let ray = |o: Vec3, d: Vec3, len: f32| rustudio_engine::env_probe::world_ray(doc, scene, o, d, len);
+                self.env_probe.update(self.cam.pos, self.cam.forward(), dt, now, revision, &ray)
+            });
+            let has_extra_world_batches = ctx.data(|d| {
+                d.get_temp::<bool>(egui::Id::new("rustudio_has_extra_world_batches")).unwrap_or(false)
+            });
+            let no_world_gui_or_fx = !has_extra_world_batches
+                && self.gui.world_batches.is_empty()
+                && self.effects.drawn().is_none_or(|f| f.draws.is_empty());
             match (self.renderer.as_mut(), self.render_state.as_ref()) {
             (Some(r), Some(rs)) => {
                 r.defer_postfx = !no_world_gui_or_fx;
@@ -2627,12 +2649,38 @@ impl Game {
         rustudio_engine::gui::share().scene = tex.map(|id| (id, rect));
         match tex {
             Some(id) => {
-                painter.image(
-                    id,
-                    rect,
-                    Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
-                    Color32::WHITE,
-                );
+                if self.used_cached_drag_tex
+                    && self.last_viewport_size[0] > 1.0
+                    && self.last_viewport_size[1] > 1.0
+                    && ((rect.width() - self.last_viewport_size[0]).abs() > 1.0
+                        || (rect.height() - self.last_viewport_size[1]).abs() > 1.0)
+                {
+                    let cw = self.last_viewport_size[0];
+                    let ch = self.last_viewport_size[1];
+                    let cached_rect = Rect::from_center_size(rect.center(), egui::vec2(cw, ch));
+                    let vis = cached_rect.intersect(rect);
+                    painter.rect_filled(rect, 0.0, theme::BG);
+                    if vis.is_positive() {
+                        let uv = Rect::from_min_max(
+                            Pos2::new(
+                                ((vis.min.x - cached_rect.min.x) / cw).clamp(0.0, 1.0),
+                                ((vis.min.y - cached_rect.min.y) / ch).clamp(0.0, 1.0),
+                            ),
+                            Pos2::new(
+                                ((vis.max.x - cached_rect.min.x) / cw).clamp(0.0, 1.0),
+                                ((vis.max.y - cached_rect.min.y) / ch).clamp(0.0, 1.0),
+                            ),
+                        );
+                        painter.image(id, vis, uv, Color32::WHITE);
+                    }
+                } else {
+                    painter.image(
+                        id,
+                        rect,
+                        Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+                        Color32::WHITE,
+                    );
+                }
                 self.viewport_drawn = true;
             }
             None => {
@@ -2869,6 +2917,9 @@ impl Game {
         dt: f32,
         extra_world_batches: &[rustudio_render::world_gui::GuiBatch],
     ) {
+        if !self.is_playing() && self.used_cached_drag_tex {
+            return;
+        }
         // ParticleEmitters, Beams and Trails: triangles in the same pass, after
         // the GUIs (round 25).
         // (RUSTUDIO_NO_FX leaves them out, to measure their cost.)
@@ -2898,11 +2949,7 @@ impl Game {
                 },
             );
             if live {
-                if self.is_playing() {
-                    ctx.request_repaint();
-                } else {
-                    ctx.request_repaint_after(std::time::Duration::from_millis(33));
-                }
+                ctx.request_repaint();
             }
         }
         // SurfaceGuis / BillboardGuis behind the world stay behind it (round 23).
@@ -4780,6 +4827,26 @@ fn draw_device_emulator_chrome(
         1 => paint_iphone_15_frame(painter, screen, chassis, cur_landscape),
         2 => paint_pixel_7_frame(painter, screen, chassis, cur_landscape),
         _ => paint_ipad_pro_frame(painter, screen, chassis),
+    }
+
+    // Subtle non-interactive TopBar guide (58 logical pt) matching Playtest CoreUISafeInsets.
+    let disp_scale = rustudio_engine::gui::Gui::active_display_scale(rect, false);
+    let topbar_h = (58.0 * disp_scale).min(screen.height() * 0.25);
+    if topbar_h >= 6.0 {
+        let bar_r = Rect::from_min_size(screen.min, egui::vec2(screen.width(), topbar_h));
+        painter.rect_filled(bar_r, 0.0, Color32::from_rgba_unmultiplied(18, 22, 30, 42));
+        let pill_h = (topbar_h * 0.62).clamp(6.0, 36.0);
+        let pill_y = screen.min.y + (topbar_h - pill_h) * 0.5;
+        let pad_x = (12.0 * disp_scale).max(4.0);
+        let pill1 = Rect::from_min_size(Pos2::new(screen.min.x + pad_x, pill_y), egui::vec2(pill_h, pill_h));
+        let pill2 = Rect::from_min_size(Pos2::new(pill1.max.x + pad_x * 0.6, pill_y), egui::vec2(pill_h, pill_h));
+        let pill_col = Color32::from_rgba_unmultiplied(235, 240, 250, 46);
+        painter.rect_filled(pill1, pill_h * 0.5, pill_col);
+        painter.rect_filled(pill2, pill_h * 0.5, pill_col);
+        painter.line_segment(
+            [Pos2::new(screen.min.x, bar_r.max.y), Pos2::new(screen.max.x, bar_r.max.y)],
+            egui::Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 28)),
+        );
     }
 
     let mut bar_took = false;

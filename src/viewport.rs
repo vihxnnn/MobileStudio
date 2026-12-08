@@ -1550,7 +1550,8 @@ impl Editor {
                     .or_else(|| i.pointer.interact_pos())
                     .or_else(|| i.pointer.hover_pos())
             });
-            let over_core_gui = self.ui.show_gui
+            let over_core_gui = self.game.look_grab.is_none()
+                && self.ui.show_gui
                 && core_hit_pos.is_some_and(|p| self.plugin_ui.core_pointer_over_interactive_or_opaque(p));
             let allow_look = self.game.look_grab.is_some() || !over_core_gui;
             if allow_look {
@@ -1561,14 +1562,14 @@ impl Editor {
                     } else {
                         1.0
                     };
-                    self.game.cam.rotate(d.x * sens, d.y * sens);
+                    self.game.cam.rotate(d.x * sens, d.y * sens, &crate::studio_settings::camera_prefs());
                 }
             }
             if resp.dragged_by(PointerButton::Middle) {
                 self.game.cam.pan(delta.x, delta.y, &crate::studio_settings::camera_prefs());
             }
             if alt && resp.dragged_by(PointerButton::Primary) && self.drag.is_none() && !over_core_gui {
-                self.game.cam.orbit(delta.x, delta.y);
+                self.game.cam.orbit(delta.x, delta.y, &crate::studio_settings::camera_prefs());
             }
         }
         // Editor virtual joystick (left side) & right-side touch camera rotation (Edit mode only).
@@ -1605,7 +1606,8 @@ impl Editor {
                     // even if the thumb drifted onto a side/bottom panel or floating window.
                     // Never skip joystick touches for ScreenGui elements or resize handles beneath it.
                     let owns_joy = self.editor_joystick.active_touch() == Some(tid);
-                    if !owns_joy && (self.game.touch.is_ui_touch(tid) || self.is_on_viewport_overlay(&ctx, pos)) {
+                    let on_core_gui = self.ui.show_gui && self.plugin_ui.core_object_at(pos).is_some();
+                    if !owns_joy && (self.game.touch.is_ui_touch(tid) || self.is_on_viewport_overlay(&ctx, pos) || on_core_gui) {
                         continue;
                     }
                     let _ = self.editor_joystick.handle_touch(tid, phase, pos, rect, driving, &joystick_cfg);
@@ -1957,15 +1959,18 @@ impl Editor {
                     || rustudio_engine::gui::share().adorn_hot
                     || { let _ch = rustudio_engine::gui::share_channel(1); rustudio_engine::gui::share().adorn_hot }
                     || (!driving
+                        && !camera_moving
                         && self.ui.show_gui
                         && pointer.is_some_and(|p| self.gui_overlay_handle_at(rect, p).is_some()))
                     || (!driving
+                        && !camera_moving
                         && self.ui.show_gui
                         && pointer.is_some_and(|p| self.plugin_ui.core_pointer_over_interactive_or_opaque(p)))
                     || (!driving
+                        && !camera_moving
                         && !self.plugins.is_idle()
                         && (!self.virtual_mouse.has_active_touch()
-                            || ctx.input(|i| i.pointer.any_down() || i.pointer.any_pressed()))
+                            || ctx.input(|i| i.pointer.primary_down() || i.pointer.primary_pressed()))
                         && pointer.is_some_and(|p| self.plugin_touch_hits_adornment_cached(rect, p))),
                 joystick: joystick_zone,
                 joystick_touch: self.editor_joystick.active_touch(),
@@ -2003,9 +2008,10 @@ impl Editor {
         let press_started_on_joystick = ctx
             .input(|i| i.pointer.press_origin())
             .is_some_and(|orig| joystick_zone.is_some_and(|jr| jr.contains(orig)));
+        let sep_dragged = ctx.data(|d| d.get_temp::<bool>(egui::Id::new("egui_dock_separator_dragged")).unwrap_or(false));
         let pointer_on_mobile_win = pointer.is_some_and(|p| self.mobile_window_rects.iter().any(|r| r.contains(p)));
         let pointer_on_overlay = pointer.is_some_and(|p| self.is_on_viewport_overlay(&ctx, p));
-        self.hover = if !camera_moving
+        self.hover = if !sep_dragged && !camera_moving
             && hover_handle.is_none()
             && self.drag.is_none()
             && self.marquee.is_none()
@@ -2028,7 +2034,9 @@ impl Editor {
         };
         drop(vp_pick);
 
-        self.game.sync_view_draws(&ctx);
+        if !sep_dragged || self.game.is_playing() {
+            self.game.sync_view_draws(&ctx);
+        }
         let vp_prepare = rustudio_core::bench::scope("vp_prepare");
         // Hover: the hovered part (or model's parts) drawn again, highlighted.
         let mut overlay = Vec::new();
@@ -2059,6 +2067,8 @@ impl Editor {
         if self.game.renderer.as_ref().is_none_or(|r| r.caps().backend == egui_wgpu::wgpu::Backend::Vulkan) {
             crate::arm_3d_renderer_probe();
         }
+        let has_extra_batches = !self.plugin_ui.core_world_batches().is_empty();
+        ctx.data_mut(|d| d.insert_temp(egui::Id::new("rustudio_has_extra_world_batches"), has_extra_batches));
         self.game.draw_world(&ctx, &painter, rect, lines, &overlay, self.harness.run.started);
         if self.game.viewport_drawn {
             crate::note_3d_renderer_frame_ok();
@@ -2086,7 +2096,7 @@ impl Editor {
         // CoreGui button, a handle or an active plugin's mouse took is not
         // the selection tool's.
         let plugin_took = if !playing {
-            let allow_input = !modal_open && !press_started_on_overlay;
+            let allow_input = !modal_open && !press_started_on_overlay && !camera_moving;
             let took = self.plugin_viewport(&ctx, &painter, rect, &resp, show_gui, allow_input);
             if allow_input {
                 self.plugin_keys(&ctx);
@@ -2105,7 +2115,9 @@ impl Editor {
                     extra.insert(vf, req);
                 }
             }
-            self.game.render_viewport_frames(&extra);
+            if !sep_dragged || self.game.is_playing() || !vf_snaps.is_empty() {
+                self.game.render_viewport_frames(&extra);
+            }
             if let (Some(r), Some(rs)) = (self.game.renderer.as_ref(), self.game.render_state.as_ref()) {
                 self.toolbox.preview.set_texture(|vf| r.vf_texture(vf));
                 self.plugin_ui.set_vf_textures(|vf| r.vf_texture(vf));
@@ -2314,7 +2326,8 @@ impl Editor {
             }
         }
 
-        if !plugin_owns_viewport && !modal_open && !press_started_on_overlay && !pointer_on_overlay && !ui_scrolling && self.game.look_ended_frame != self.game.frame_no {
+        let over_core_menu = show_gui && pointer.is_some_and(|p| self.plugin_ui.core_pointer_over_interactive_or_opaque(p));
+        if !plugin_owns_viewport && !plugin_took && !over_core_menu && !modal_open && !press_started_on_overlay && !pointer_on_overlay && !ui_scrolling && self.game.look_ended_frame != self.game.frame_no {
             self.viewport_context_menu(ui, &resp);
         }
 
@@ -3341,7 +3354,7 @@ fn gizmo_updates(drag: &GizmoDrag, dir: Vec3, d: f32, symmetric: bool, uniform: 
 const SELECTOR_FACES: [(&str, &str, Vec3, Vec3, Vec3); 6] = [
     ("Right", "view.right", Vec3::X, Vec3::NEG_Z, Vec3::Y),
     ("Left", "view.left", Vec3::NEG_X, Vec3::Z, Vec3::Y),
-    ("Top", "view.top", Vec3::Y, Vec3::NEG_X, Vec3::NEG_Z),
+    ("Top", "view.top", Vec3::Y, Vec3::NEG_X, Vec3::Z),
     ("Bottom", "view.bottom", Vec3::NEG_Y, Vec3::NEG_X, Vec3::NEG_Z),
     ("Back", "view.back", Vec3::Z, Vec3::X, Vec3::Y),
     ("Front", "view.front", Vec3::NEG_Z, Vec3::NEG_X, Vec3::Y),
@@ -4489,9 +4502,9 @@ impl Editor {
                         Some(Variant::Vector2(v)) => Vec2::new(v.x, v.y),
                         _ => Vec2::ZERO,
                     };
-                    let gui_viewport = rustudio_engine::gui::Gui::active_screen_rect(viewport, false);
-                    let parent_rect = self.game.gui.parent_rect_of(&self.game.doc, r, gui_viewport);
-                    let ui_scale = self.game.gui.ancestor_ui_scale(&self.game.doc, r);
+                    let disp_scale = rustudio_engine::gui::Gui::active_display_scale(viewport, false);
+                    let parent_rect = self.game.gui.parent_rect_of(&self.game.doc, r, viewport);
+                    let ui_scale = self.game.gui.ancestor_ui_scale(&self.game.doc, r) * disp_scale;
                     let mut extras = Vec::new();
                     if handle == GuiHandle::Move {
                         for &(sel_r, _) in &sel_guis {
@@ -4523,8 +4536,8 @@ impl Editor {
                             extras.push(GuiMultiDragItem {
                                 r: sel_r,
                                 orig_pos: ep,
-                                parent_rect: self.game.gui.parent_rect_of(&self.game.doc, sel_r, gui_viewport),
-                                ui_scale: self.game.gui.ancestor_ui_scale(&self.game.doc, sel_r),
+                                parent_rect: self.game.gui.parent_rect_of(&self.game.doc, sel_r, viewport),
+                                ui_scale: self.game.gui.ancestor_ui_scale(&self.game.doc, sel_r) * disp_scale,
                             });
                         }
                     }

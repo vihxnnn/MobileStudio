@@ -63,8 +63,9 @@ pub fn call(lua: &Lua, class: &str, name: &str, _this: Ref, args: &MultiValue) -
             let applied = world(lua)?.dm().take_applied();
             fire_applied(lua, &applied)?;
             if sel_before != sel_after {
+                let seq = world(lua).map(|w| w.conn_seq()).unwrap_or(0);
                 if let Some(mut v) = vm::vm(lua) {
-                    v.selection_fires += 1;
+                    v.selection_fires.push(seq);
                 }
             }
             ret0()

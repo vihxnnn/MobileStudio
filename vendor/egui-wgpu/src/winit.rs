@@ -194,10 +194,16 @@ impl Painter {
             present_mode,
             alpha_mode: surface_state.alpha_mode,
             view_formats: vec![render_state.target_format],
-            ..surface_state
+            ..match surface_state
                 .surface
                 .get_default_config(&render_state.adapter, width, height)
-                .expect("The surface isn't supported by this adapter")
+            {
+                Some(cfg) => cfg,
+                None => {
+                    log::warn!("egui-wgpu: surface not supported or invalidated ({width}x{height}); skipping configure");
+                    return;
+                }
+            }
         };
 
         if let Some(desired_maximum_frame_latency) = desired_maximum_frame_latency {
@@ -236,6 +242,9 @@ impl Painter {
             }
         };
         let current_size = window.inner_size();
+        if current_size.width == 0 || current_size.height == 0 {
+            return Ok(());
+        }
         let width = if current_size.width > 0 {
             current_size.width
         } else {

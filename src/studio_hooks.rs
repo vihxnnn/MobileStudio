@@ -186,6 +186,11 @@ impl Editor {
 
     pub fn stop_play(&mut self) {
         self.with_game_host(|game, host| game.stop_play(host));
+        self.drag = None;
+        self.part_drag = None;
+        self.marquee = None;
+        self.editor_joystick.reset();
+        self.touch_look.reset();
         self.plugins.stop_edit_audio_vm_state();
         self.finish_stopped_plugin_playtest();
         self.restore_place_context();

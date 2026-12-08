@@ -1639,8 +1639,11 @@ impl<M: AutoText> Sizer<'_, M> {
                     let avail = (room - pl - pr).max(0.0);
                     if avail.is_finite() { inner.width().min(avail) } else { inner.width() }
                 } else {
-                    (room - pl - pr).max(inner.width())
+                    let w = (room - pl - pr).max(inner.width());
+                    if w <= 1.0 { f32::INFINITY } else { w }
                 }
+            } else if inner.width() <= 1.0 && room <= 1.0 {
+                f32::INFINITY
             } else {
                 inner.width()
             };
@@ -1858,13 +1861,14 @@ impl<M: AutoText> Sizer<'_, M> {
         // Base Size (with SizeConstraint) -> UISizeConstraint -> UIAspectRatioConstraint
         // -> AutomaticSize -> own UIScale.
         if let Some(c) = child_of_class(d, r, "UISizeConstraint") {
+            let bound = |v: f32, sc: f32| if v.is_infinite() { v } else { v * sc };
             let min = vec2(d, c, "MinSize", [0.0, 0.0]);
             let max = vec2(d, c, "MaxSize", [f32::INFINITY, f32::INFINITY]);
             if min[0] <= max[0] {
-                size.x = size.x.clamp(min[0] * scale, max[0] * scale);
+                size.x = size.x.clamp(bound(min[0], scale), bound(max[0], scale));
             }
             if min[1] <= max[1] {
-                size.y = size.y.clamp(min[1] * scale, max[1] * scale);
+                size.y = size.y.clamp(bound(min[1], scale), bound(max[1], scale));
             }
         }
         if let Some(c) = child_of_class(d, r, "UIAspectRatioConstraint") {
@@ -2285,7 +2289,7 @@ impl Walk<'_, '_> {
                 self.gui.layout.insert(r, gb);
                 self.boxes.push((r, gb));
                 let scrolling = class == "ScrollingFrame";
-                let clips_desc = boolp(d, r, "ClipsDescendants", scrolling) || class == "CanvasGroup";
+                let clips_desc = boolp(d, r, "ClipsDescendants", false) || scrolling || class == "CanvasGroup";
                 if clips_desc {
                     return;
                 }
@@ -2615,7 +2619,7 @@ impl Walk<'_, '_> {
         if chat_style {
             content = content.shrink(17.0 * me.scale);
         }
-        if boolp(d, r, "ClipsDescendants", scrolling) || class == "CanvasGroup" {
+        if boolp(d, r, "ClipsDescendants", false) || scrolling || class == "CanvasGroup" {
             let clip_rect = if me.aff.is_id() {
                 rect
             } else {
@@ -2646,7 +2650,14 @@ impl Walk<'_, '_> {
             // its children + UIPadding.
             let acs = enum_u32(d.prop(r, "AutomaticCanvasSize")).unwrap_or(0);
             let held = if acs != 0 {
-                self.content_size_in(r, rect.size(), me.scale, acs, 0, rect.width())
+                let key = (r, rect.width().to_bits(), rect.height().to_bits(), me.scale.to_bits(), acs);
+                if let Some(&cached) = self.gui.acs_cache.get(&key) {
+                    cached
+                } else {
+                    let v = self.content_size_in(r, rect.size(), me.scale, acs, 0, rect.width());
+                    self.gui.acs_cache.insert(key, v);
+                    v
+                }
             } else {
                 egui::Vec2::ZERO
             };
@@ -2791,7 +2802,23 @@ impl Walk<'_, '_> {
                 ((c.a() as f32 * a).round() as u32).min(255) as u8,
             )
         };
+        let inner_non_rounded = if grad.is_none() {
+            rads.map(|rs| {
+                let max_r = rs.iter().copied().fold(0.0_f32, f32::max);
+                Rect::from_min_max(
+                    Pos2::new(rect.min.x + max_r, rect.min.y + max_r),
+                    Pos2::new(rect.max.x - max_r, rect.max.y - max_r),
+                )
+            })
+        } else {
+            None
+        };
         for item in &mut self.items[start..] {
+            if let Some(inner) = inner_non_rounded {
+                if inner.is_positive() && inner.contains_rect(item.shape.visual_bounding_rect()) {
+                    continue;
+                }
+            }
             item.tess = Arc::new(std::sync::OnceLock::new());
             if let Some(ref gr) = grad {
                 match &mut item.shape {
@@ -3323,7 +3350,7 @@ impl Walk<'_, '_> {
         fill_grad: Option<GradLut>,
         box_rect: Rect,
     ) -> (Option<[f32; 2]>, bool) {
-        if me.alpha <= 1e-4 {
+        if me.alpha <= 1e-4 || me.scale <= 1e-4 {
             return (None, true);
         }
         let d = self.input.doc;
@@ -3917,6 +3944,12 @@ impl Walk<'_, '_> {
             } else {
                 None
             };
+            // When text fill is completely transparent (TextTransparency >= 1.0, non-rich),
+            // do not draw solid multi-tap copies of the hidden text over the viewport.
+            let text_hidden = tt >= 1.0 - 1e-4 && !rich;
+            if text_hidden {
+                // Skip solid stroke taps for fully hidden text labels.
+            } else {
             // Compensate for glyph atlas AA bloom so thin text strokes (e.g. Thickness=1 on 14pt Android text)
             // stay crisp instead of fusing letters into a solid blob.
             let ppp = self.ctx.pixels_per_point().max(1.0);
@@ -3951,6 +3984,7 @@ impl Walk<'_, '_> {
                     };
                     self.push(Shape::Text(ts), &text_down);
                 }
+            }
             }
         }
         // UIShadow with Mode = Text (enum 1): sorted by ZIndex, with Offset + BlurRadius.

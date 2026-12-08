@@ -501,6 +501,12 @@ pub fn clear_shape_cache() {
     }
     if let Ok(mut reg) = registry().lock() {
         reg.shapes.clear();
+        if cfg!(target_os = "android") {
+            reg.by_blob.clear();
+            reg.by_blob.shrink_to_fit();
+            reg.pieces.clear();
+            reg.pieces.shrink_to_fit();
+        }
     }
 }
 

@@ -3,7 +3,56 @@ use crate::replicator::PropValue;
 use md5::{Digest, Md5};
 
 pub fn client_configuration() -> PropValue {
-    PropValue::String("{\"version\":\"1\"}".into())
+    PropValue::String("{\"version\":\"0.746.0.7461264\"}".into())
+}
+
+/// `LiveScriptingService.BeginEdit(id, guid)`
+pub fn begin_edit(session_id: i64, script_guid: &str) -> Vec<PropValue> {
+    vec![PropValue::Int(session_id), PropValue::String(script_guid.into())]
+}
+
+/// `LiveScriptingService.EndEdit(id)`
+pub fn end_edit(session_id: i64) -> Vec<PropValue> {
+    vec![PropValue::Int(session_id)]
+}
+
+/// `LiveScriptingService.SendOperation(id, opJson)`
+pub fn send_operation(session_id: i64, op_json: String) -> Vec<PropValue> {
+    vec![PropValue::Int(session_id), PropValue::String(op_json)]
+}
+
+/// `VersionControlService.ScriptStartEdit(scriptGuid)`
+pub fn version_control_start_edit(script_guid: &str) -> Vec<PropValue> {
+    vec![PropValue::String(script_guid.into())]
+}
+
+/// `VersionControlService.ScriptStopEdit(scriptGuid)`
+pub fn version_control_stop_edit(script_guid: &str) -> Vec<PropValue> {
+    vec![PropValue::String(script_guid.into())]
+}
+
+/// `VersionControlService.RequestAllEditorsSignal()`
+pub fn version_control_request_editors() -> Vec<PropValue> {
+    Vec::new()
+}
+
+/// `RemoteCursorService.RequestAllRemoteCursorPositionForScript(scriptGuid)`
+pub fn remote_cursor_request_all(script_guid: &str) -> Vec<PropValue> {
+    vec![PropValue::String(script_guid.into())]
+}
+
+/// `RemoteCursorService.UpdateClientRemoteCursorPosition(scriptGuid, remoteCursorPosition)`
+pub fn remote_cursor_update(script_guid: &str, payload_json: String) -> Vec<PropValue> {
+    vec![
+        PropValue::String(script_guid.into()),
+        PropValue::String(payload_json),
+    ]
+}
+
+/// `CollaboratorsService.CollaboratorStatusUpdateRequestedSignal(collaboratorId, newStatus)`
+/// (`0=None, 1=Editing3D, 2=Scripting, 3=PrivateScripting`).
+pub fn collaborator_status_request(collaborator_id: i64, status_enum: u32) -> Vec<PropValue> {
+    vec![PropValue::Int64(collaborator_id), PropValue::Enum(status_enum)]
 }
 
 /// Atom positions are zero: replacing the whole draft avoids splitting Unicode.
@@ -45,5 +94,11 @@ mod tests {
             PropValue::String("d41d8cd98f00b204e9800998ecf8427e".into())
         );
         assert_ne!(args[3], replace(7, "guid", "changed", "return 'é'\n")[3]);
+    }
+
+    #[test]
+    fn collaborator_status_request_matches_two_arg_signal_signature() {
+        let args = collaborator_status_request(111067068, 1);
+        assert_eq!(args, vec![PropValue::Int64(111067068), PropValue::Enum(1)]);
     }
 }

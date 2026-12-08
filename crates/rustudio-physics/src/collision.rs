@@ -55,11 +55,12 @@ const CACHE_VERSION: &str = "hacd-c0.01-v4";
 fn store() -> &'static Store {
     static S: OnceLock<Store> = OnceLock::new();
     S.get_or_init(|| {
+        let max_workers = if cfg!(target_os = "android") { 2 } else { 8 };
         let workers = std::thread::available_parallelism()
             .map(|n| n.get())
             .unwrap_or(4)
             .saturating_sub(2)
-            .clamp(1, 8);
+            .clamp(1, max_workers);
         for _ in 0..workers {
             std::thread::Builder::new()
                 .name("collision".into())
@@ -1112,5 +1113,15 @@ f {} {} {}
             !cache_file(id, FIDELITY_HULL).exists(),
             "ephemeral rbxtemp:// meshes must not pollute persistent disk cache"
         );
+    }
+}
+
+/// Evicts completed V-HACD convex-hull decompositions from the process-wide cache
+/// to reclaim RAM on place switch or Android memory pressure.
+pub fn clear_cache() {
+    let s = store();
+    if let Ok(mut states) = s.states.lock() {
+        states.retain(|_, v| matches!(v, State::Pending));
+        states.shrink_to_fit();
     }
 }

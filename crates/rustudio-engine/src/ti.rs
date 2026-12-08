@@ -168,16 +168,19 @@ pub fn install(ctx: &egui::Context) {
             defs.families.entry(family).or_default().insert(0, key.into());
         }
     }
-    let mono = defs.families[&FontFamily::Monospace].clone();
-    defs.families.entry(FontFamily::Name("mono-bold".into())).or_default().extend(mono);
-    // Symbols and scripts the faces lack (emoji, Arabic, CJK, ...):
-    // the same shared fallback fonts as game fonts get.
+    // Symbols and scripts the faces lack (emoji, Arabic, CJK, Thai, ...):
+    // the same shared fallback fonts as game fonts get. Monospace needs them
+    // too so the Script Editor renders Thai and other non-Latin scripts.
     for (i, bytes) in crate::gui::fallback_fonts().iter().enumerate() {
         let key = format!("rbx:fallback{i}");
         defs.font_data
             .insert(key.clone(), std::sync::Arc::new(crate::gui::fallback_font_data(bytes)));
-        defs.families.entry(FontFamily::Proportional).or_default().push(key);
+        for family in [FontFamily::Proportional, FontFamily::Monospace] {
+            defs.families.entry(family).or_default().push(key.clone());
+        }
     }
+    let mono = defs.families[&FontFamily::Monospace].clone();
+    defs.families.entry(FontFamily::Name("mono-bold".into())).or_default().extend(mono);
     // Bold falls back to the regular face (and then egui's) when missing.
     let prop = defs.families[&FontFamily::Proportional].clone();
     defs.families

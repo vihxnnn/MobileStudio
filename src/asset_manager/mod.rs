@@ -576,7 +576,8 @@ impl Pool {
     pub fn spawn(&mut self, task: impl FnOnce(&dyn Http) -> Option<Msg> + Send + 'static) {
         if !self.started {
             self.started = true;
-            for n in 0..3 {
+            let workers = if cfg!(target_os = "android") { 1 } else { 3 };
+            for n in 0..workers {
                 let q = self.queue.clone();
                 let http = self.http.clone();
                 let tx = self.tx.clone();

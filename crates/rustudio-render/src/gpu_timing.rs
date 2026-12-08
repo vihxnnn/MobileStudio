@@ -22,6 +22,11 @@ const FREE: u8 = 0;
 const MAPPING: u8 = 1;
 const MAPPED: u8 = 2;
 const MAP_FAILED: u8 = 3;
+/// Recorded and submitted, its queries not resolved yet (OpenGL: see `RESOLVE_AFTER`).
+const RECORDED: u8 = 4;
+/// OpenGL: frames a slot waits before its queries are resolved so `glGetQueryObject`
+/// does not stall the CPU waiting for the current frame's GPU work to finish.
+const RESOLVE_AFTER: u64 = 3;
 
 fn benchmark_enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
@@ -67,6 +72,8 @@ struct Slot {
     /// The profiler's clock when the frame's work was submitted (where its
     /// GPU spans are placed on the timeline).
     cpu_ns: u64,
+    /// The `State::frame` it was recorded in (`RECORDED`).
+    recorded_at: u64,
 }
 
 struct State {
@@ -78,6 +85,10 @@ struct State {
     results: Vec<(&'static str, f64)>,
     totals: Vec<f64>,
     last_scene_ms: Option<f32>,
+    /// `end_frame`s so far.
+    frame: u64,
+    /// Resolve a slot's queries `RESOLVE_AFTER` frames late (OpenGL).
+    late_resolve: bool,
 }
 
 static STATE: Mutex<Option<State>> = Mutex::new(None);
@@ -92,7 +103,9 @@ fn init(device: &wgpu::Device, queue: &wgpu::Queue) -> Option<State> {
     // The bench (core) asks for the timings through this callback.
     rustudio_core::bench::set_gpu_timing(take);
     let bytes = MAX_QUERIES as u64 * 8;
-    let slots = (0..RING)
+    let late_resolve = device.adapter_info().backend == wgpu::Backend::Gl;
+    let ring = if late_resolve { RING + RESOLVE_AFTER as usize } else { RING };
+    let slots = (0..ring)
         .map(|_| Slot {
             set: device.create_query_set(&wgpu::QuerySetDescriptor {
                 label: Some("gpu timing"),
@@ -116,6 +129,7 @@ fn init(device: &wgpu::Device, queue: &wgpu::Queue) -> Option<State> {
             used: 0,
             state: Arc::new(AtomicU8::new(FREE)),
             cpu_ns: 0,
+            recorded_at: 0,
         })
         .collect();
     Some(State {
@@ -127,6 +141,8 @@ fn init(device: &wgpu::Device, queue: &wgpu::Queue) -> Option<State> {
         results: Vec::new(),
         totals: Vec::new(),
         last_scene_ms: None,
+        frame: 0,
+        late_resolve,
     })
 }
 
@@ -183,23 +199,39 @@ pub fn end_frame(device: &wgpu::Device, queue: &wgpu::Queue) {
     let _scope = rustudio_core::bench::scope("gpu_timing_end_frame");
     let mut g = STATE.lock().unwrap_or_else(|e| e.into_inner());
     let Some(st) = g.as_mut() else { return };
+    let frame = st.frame;
+    st.frame += 1;
     if let Some(cur) = st.cur {
         let slot = &mut st.slots[cur];
         if slot.used > 0 && !slot.spans.is_empty() {
-            let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("gpu timing") });
+            slot.cpu_ns = rustudio_core::profiler::now_ns();
+            slot.recorded_at = frame;
+            slot.state.store(RECORDED, Ordering::Release);
+        } else {
+            slot.used = 0;
+            slot.spans.clear();
+            slot.scene_span = None;
+        }
+    }
+    let wait = if st.late_resolve { RESOLVE_AFTER } else { 0 };
+    let due: Vec<usize> = (0..st.slots.len())
+        .filter(|&i| st.slots[i].state.load(Ordering::Acquire) == RECORDED && frame - st.slots[i].recorded_at >= wait)
+        .collect();
+    if !due.is_empty() {
+        let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("gpu timing") });
+        for &i in &due {
+            let slot = &st.slots[i];
             enc.resolve_query_set(&slot.set, 0..slot.used, &slot.resolve, 0);
             enc.copy_buffer_to_buffer(&slot.resolve, 0, &slot.read, 0, slot.used as u64 * 8);
-            queue.submit([enc.finish()]);
-            slot.cpu_ns = rustudio_core::profiler::now_ns();
+        }
+        queue.submit([enc.finish()]);
+        for i in due {
+            let slot = &st.slots[i];
             slot.state.store(MAPPING, Ordering::Release);
             let state = slot.state.clone();
             slot.read.slice(..slot.used as u64 * 8).map_async(wgpu::MapMode::Read, move |r| {
                 state.store(if r.is_ok() { MAPPED } else { MAP_FAILED }, Ordering::Release);
             });
-        } else {
-            slot.used = 0;
-            slot.spans.clear();
-            slot.scene_span = None;
         }
     }
     st.last = None;

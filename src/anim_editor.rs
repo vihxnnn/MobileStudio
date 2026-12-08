@@ -2625,6 +2625,17 @@ fn compute_tree_col_width(total_w: f32, custom: Option<f32>, is_mobile: bool) ->
 
 /// Applies a horizontal scroll/drag pixel delta to the normalized `[0.0, 1.0]` timeline pan offset.
 /// Positive `scroll_delta_x` (swiping/scrolling right, revealing earlier time) decreases `pan`.
+fn anim_scroll_source() -> egui::scroll_area::ScrollSource {
+    egui::scroll_area::ScrollSource {
+        drag: if cfg!(target_os = "android") {
+            egui::scroll_area::DragScroll::Never
+        } else {
+            egui::scroll_area::DragScroll::OnTouch
+        },
+        ..Default::default()
+    }
+}
+
 fn apply_timeline_pan_delta(pan: f32, scroll_delta_x: f32, max_pan_px: f32) -> f32 {
     if max_pan_px <= 0.5 || !scroll_delta_x.is_finite() {
         return pan.clamp(0.0, 1.0);
@@ -5609,6 +5620,11 @@ impl Editor {
             .resizable(true)
             .collapsible(true)
             .show(ctx, |ui| {
+                egui::ScrollArea::vertical()
+                    .id_salt("ruanim_float_moon_scroll")
+                    .scroll_source(anim_scroll_source())
+                    .min_scrolled_height(0.0)
+                    .show(ui, |ui| {
                 let rigs = self.anim_cached_rigs();
                 let rig_r = self.ui.anim.rig_ref;
                 let clips = self.anim_cached_clips(rig_r);
@@ -5805,6 +5821,7 @@ impl Editor {
                     // Custom touch-friendly scrub bar with keyframe diamonds
                     let avail = ui.available_width().max(180.0);
                     let (track_rect, resp) = ui.allocate_exact_size(Vec2::new(avail, 36.0), egui::Sense::click_and_drag());
+                    self.game.touch.zones.direct_drag.push(track_rect.expand(4.0));
                     let painter = ui.painter_at(track_rect);
                     painter.rect_filled(track_rect, 6.0, pal.panel);
                     painter.rect_stroke(track_rect, 6.0, egui::Stroke::new(1.0, pal.border), egui::StrokeKind::Inside);
@@ -5847,6 +5864,7 @@ impl Editor {
                         }
                     }
                 }
+                });
             });
 
         self.ui.anim.floating_moon_open = open;
@@ -5919,7 +5937,7 @@ impl Editor {
                 egui::ScrollArea::horizontal()
                     .id_salt("ruanim_toolbar_row1")
                     .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded)
-                    .scroll_source(egui::scroll_area::ScrollSource::ALL)
+                    .scroll_source(anim_scroll_source())
                     .show(ui, |ui| {
                         ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing = Vec2::new(3.0, 0.0);
@@ -6393,7 +6411,7 @@ impl Editor {
                 egui::ScrollArea::horizontal()
                     .id_salt("ruanim_toolbar_row2")
                     .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded)
-                    .scroll_source(egui::scroll_area::ScrollSource::ALL)
+                    .scroll_source(anim_scroll_source())
                     .show(ui, |ui| {
                         ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing = Vec2::new(2.5, 0.0);
@@ -6780,12 +6798,12 @@ impl Editor {
                                 self.ui.anim.cam_vfx_drawer_open = !self.ui.anim.cam_vfx_drawer_open;
                             }
                         });
-                        if self.ui.anim.cam_vfx_drawer_open {
-                            ui.add_space(4.0);
-                            self.cam_and_vfx_drawer_ui(ui);
-                        }
                     });
             });
+        if self.ui.anim.cam_vfx_drawer_open {
+            ui.add_space(4.0);
+            self.cam_and_vfx_drawer_ui(ui);
+        }
 
         if picked_style.is_some() || picked_dir.is_some() {
             self.push_anim_undo(clip_r);
@@ -6814,8 +6832,9 @@ impl Editor {
                 .show(ui, |ui| {
                     egui::ScrollArea::vertical()
                         .id_salt("ruanim_mobile_pose_scroll")
-                        .scroll_source(egui::scroll_area::ScrollSource::ALL)
-                        .max_height((avail_h - 12.0).max(64.0))
+                        .scroll_source(anim_scroll_source())
+                        .min_scrolled_height(0.0)
+                        .max_height((avail_h - 12.0).max(32.0))
                         .show(ui, |ui| {
                             self.pose_inspector_ui(ui, rig_r, clip_r, &joints, &kfs);
                         });
@@ -6860,8 +6879,9 @@ impl Editor {
                             .show(ui, |ui| {
                                 egui::ScrollArea::vertical()
                                     .id_salt("ruanim_side_pose_scroll")
-                                    .scroll_source(egui::scroll_area::ScrollSource::ALL)
-                                    .max_height((avail_h - 12.0).max(64.0))
+                                    .scroll_source(anim_scroll_source())
+                                    .min_scrolled_height(0.0)
+                                    .max_height((avail_h - 12.0).max(32.0))
                                     .show(ui, |ui| {
                                         self.pose_inspector_ui(ui, rig_r, clip_r, &joints, &kfs);
                                     });
@@ -6939,26 +6959,35 @@ impl Editor {
                     Vec2::new(lane_view_w, (frame_avail_h - ruler_h).max(40.0)),
                 );
                 if max_pan_px > 0.5 && self.ui.anim.dragging_kf.is_none() {
-                    let ptr_pos = ui.input(|i| i.pointer.hover_pos().or_else(|| i.pointer.interact_pos()));
-                    if ptr_pos.is_some_and(|p| lane_col_rect.contains(p)) {
-                        let sd = ui.input(|i| i.smooth_scroll_delta);
-                        if sd.x.abs() > 0.05 {
+                    if ui.rect_contains_pointer(lane_col_rect) {
+                        let (sd, shift) = ui.input(|i| (i.smooth_scroll_delta, i.modifiers.shift));
+                        if shift && sd.y.abs() > 0.05 {
+                            self.ui.anim.timeline_pan =
+                                apply_timeline_pan_delta(self.ui.anim.timeline_pan, sd.y, max_pan_px);
+                            ui.input_mut(|i| {
+                                i.smooth_scroll_delta.y = 0.0;
+                            });
+                            ui.ctx().request_repaint();
+                        } else if sd.x.abs() > 0.05 && sd.x.abs() >= sd.y.abs() * 0.85 {
                             self.ui.anim.timeline_pan =
                                 apply_timeline_pan_delta(self.ui.anim.timeline_pan, sd.x, max_pan_px);
                             ui.input_mut(|i| {
                                 i.smooth_scroll_delta.x = 0.0;
+                                if sd.x.abs() > sd.y.abs() * 1.5 {
+                                    i.smooth_scroll_delta.y = 0.0;
+                                }
                             });
                             ui.ctx().request_repaint();
                         }
                     }
-                    // Also support desktop mouse horizontal drag-to-pan on empty track background
-                    // (on Android, non-direct_drag swipes emit smooth_scroll_delta and do not set primary_down).
-                    let press_in_lanes = ui
-                        .input(|i| i.pointer.primary_down().then(|| i.pointer.press_origin()).flatten())
-                        .is_some_and(|p| lane_col_rect.contains(p));
-                    if press_in_lanes {
-                        let pd = ui.input(|i| i.pointer.delta());
-                        if pd.x.abs() > 0.1 {
+                    // Desktop mouse horizontal drag-to-pan (middle button or primary on empty background).
+                    if !cfg!(target_os = "android") && ui.rect_contains_pointer(lane_col_rect) {
+                        let (mid_down, prim_press_in_lanes, pd) = ui.input(|i| {
+                            let prim = i.pointer.primary_down()
+                                && i.pointer.press_origin().is_some_and(|p| lane_col_rect.contains(p));
+                            (i.pointer.middle_down(), prim, i.pointer.delta())
+                        });
+                        if (mid_down || (prim_press_in_lanes && !ui.ctx().egui_is_using_pointer())) && pd.x.abs() > 0.1 {
                             self.ui.anim.timeline_pan =
                                 apply_timeline_pan_delta(self.ui.anim.timeline_pan, pd.x, max_pan_px);
                             ui.ctx().request_repaint();
@@ -7469,7 +7498,8 @@ impl Editor {
                 } else {
                 egui::ScrollArea::vertical()
                     .id_salt("ruanim_dope_tracks_scroll")
-                    .scroll_source(egui::scroll_area::ScrollSource::ALL)
+                    .scroll_source(anim_scroll_source())
+                    .min_scrolled_height(0.0)
                     .max_height(scroll_h)
                     .auto_shrink([false, false])
                     .show_rows(ui, row_h, tree_rows.len(), |ui, row_range| {
@@ -8131,7 +8161,7 @@ impl Editor {
         egui::ScrollArea::horizontal()
             .id_salt("ruanim_graph_hdr_scroll")
             .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded)
-            .scroll_source(egui::scroll_area::ScrollSource::ALL)
+            .scroll_source(anim_scroll_source())
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing = Vec2::new(3.0, 0.0);
@@ -8207,16 +8237,34 @@ impl Editor {
         let max_pan_px = (full_plot_w - plot.width().max(1.0)).max(0.0);
         self.ui.anim.timeline_pan = self.ui.anim.timeline_pan.clamp(0.0, 1.0);
         if max_pan_px > 0.5 && self.ui.anim.graph_drag.is_none() {
-            let ptr_pos = ui.input(|i| i.pointer.hover_pos().or_else(|| i.pointer.interact_pos()));
-            if ptr_pos.is_some_and(|p| plot.contains(p)) {
-                let sd = ui.input(|i| i.smooth_scroll_delta);
-                if sd.x.abs() > 0.05 {
+            if ui.rect_contains_pointer(plot) {
+                let (sd, shift) = ui.input(|i| (i.smooth_scroll_delta, i.modifiers.shift));
+                if shift && sd.y.abs() > 0.05 {
+                    self.ui.anim.timeline_pan =
+                        apply_timeline_pan_delta(self.ui.anim.timeline_pan, sd.y, max_pan_px);
+                    ui.input_mut(|i| {
+                        i.smooth_scroll_delta.y = 0.0;
+                    });
+                    ui.ctx().request_repaint();
+                } else if sd.x.abs() > 0.05 && sd.x.abs() >= sd.y.abs() * 0.85 {
                     self.ui.anim.timeline_pan =
                         apply_timeline_pan_delta(self.ui.anim.timeline_pan, sd.x, max_pan_px);
                     ui.input_mut(|i| {
                         i.smooth_scroll_delta.x = 0.0;
                     });
                     ui.ctx().request_repaint();
+                }
+                if !cfg!(target_os = "android") {
+                    let (mid_down, prim_in_plot, pd) = ui.input(|i| {
+                        let prim = i.pointer.primary_down()
+                            && i.pointer.press_origin().is_some_and(|p| plot.contains(p));
+                        (i.pointer.middle_down(), prim, i.pointer.delta())
+                    });
+                    if (mid_down || (prim_in_plot && !ui.ctx().egui_is_using_pointer())) && pd.x.abs() > 0.1 {
+                        self.ui.anim.timeline_pan =
+                            apply_timeline_pan_delta(self.ui.anim.timeline_pan, pd.x, max_pan_px);
+                        ui.ctx().request_repaint();
+                    }
                 }
             }
         }
@@ -8768,7 +8816,7 @@ impl Editor {
 
         ui.add_space(6.0);
         ui.label(RichText::new("Rig Joints (Motor6D / Bone)").strong());
-        egui::ScrollArea::vertical().scroll_source(egui::scroll_area::ScrollSource::ALL).max_height(180.0).show(ui, |ui| {
+        egui::ScrollArea::vertical().scroll_source(anim_scroll_source()).max_height(180.0).show(ui, |ui| {
             for j in joints.iter() {
                 ui.horizontal(|ui| {
                     ui.label(RichText::new(&j.motor_name).strong());
@@ -9018,7 +9066,7 @@ impl Editor {
             return;
         }
 
-        egui::ScrollArea::vertical().scroll_source(egui::scroll_area::ScrollSource::ALL).show(ui, |ui| {
+        egui::ScrollArea::vertical().scroll_source(anim_scroll_source()).show(ui, |ui| {
             for (wr, name, class, parent_name) in wraps {
                 egui::Frame::group(ui.style()).show(ui, |ui| {
                     ui.horizontal(|ui| {
@@ -9250,7 +9298,7 @@ impl Editor {
         );
         ui.add_space(4.0);
 
-        egui::ScrollArea::vertical().scroll_source(egui::scroll_area::ScrollSource::ALL).show(ui, |ui| {
+        egui::ScrollArea::vertical().scroll_source(anim_scroll_source()).show(ui, |ui| {
             for res in &self.ui.anim.ugc_results {
                 let (badge, col) = match res.level {
                     CheckLevel::Pass => ("PASS", anim_pal().success),
@@ -12180,8 +12228,8 @@ mod tests {
         let prod = source.split("#[cfg(test)]").next().unwrap_or(source);
         // Every dope-sheet / pose / toolbar ScrollArea must enable ScrollSource::ALL for touch drag-to-scroll
         assert!(
-            prod.contains("ScrollSource::ALL"),
-            "anim_editor.rs must enable ScrollSource::ALL on ScrollAreas for touch drag-to-scroll"
+            prod.contains("anim_scroll_source()"),
+            "anim_editor.rs must enable anim_scroll_source() on ScrollAreas for touch & mouse scrolling"
         );
         // Empty per-joint lanes must NOT be pushed wholesale into direct_drag (which blocks Android touch scrolling)
         assert!(

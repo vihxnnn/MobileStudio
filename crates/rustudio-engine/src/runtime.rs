@@ -973,19 +973,26 @@ impl World {
         self.abs_laid.remove(&r);
     }
 
+    pub fn conn_seq(&self) -> u64 {
+        self.conn_seq
+    }
+
     pub fn fire(&mut self, r: Ref, name: &str, args: Vec<Value>) {
+        self.fire_at_seq(r, name, args, self.conn_seq);
+    }
+
+    pub fn fire_at_seq(&mut self, r: Ref, name: &str, args: Vec<Value>, seq: u64) {
         rustudio_core::telemetry::fired(name);
         if name == "Changed" || name.starts_with("Tag") {
             domains::services::on_fire(self, r, name, &args);
         }
-        // Nobody connected to anything on this instance: nothing to queue.
         if !self.listening.contains(&r) {
             return;
         }
         if self.signal_mode.defers(name, &args) {
-            self.events.push((r, name.to_string(), args, self.conn_seq, self.defer_depth));
+            self.events.push((r, name.to_string(), args, seq, self.defer_depth));
         } else {
-            self.now.push((r, name.to_string(), args, self.conn_seq));
+            self.now.push((r, name.to_string(), args, seq));
         }
     }
 
@@ -1148,6 +1155,9 @@ impl UserData for $ty {
         });
     }
 
+    // No __eq (matches Roblox: an Instance's metatable has __index, __newindex,
+    // __namecall, __tostring and no __eq). Each instance is interned to one Lua
+    // value, so `==` and `table.find` compare identities directly in the VM.
     fn add_methods<M: UserDataMethods<Self>>(m: &mut M) {
         m.add_meta_method(MetaMethod::ToString, |lua, this, ()| {
             Ok(world(lua)?
@@ -1156,9 +1166,6 @@ impl UserData for $ty {
                 .get_by_ref(this.0)
                 .map(|i| i.name.clone())
                 .unwrap_or_default())
-        });
-        m.add_meta_method(MetaMethod::Eq, |_, this, o: Value| {
-            Ok(opt_inst(&o) == Some(this.0))
         });
     }
 }
@@ -4446,7 +4453,7 @@ fn newindex_routed(
     }
     if class == "Humanoid" && canon == "Health" {
         let max = match world(lua)?.d().prop(r, "MaxHealth") {
-            Some(Variant::Float32(m)) => m,
+            Some(Variant::Float32(m)) => m.max(0.0),
             _ => 100.0,
         };
         let old = match world(lua)?.d().prop_key(r, info.canon) {
@@ -6596,6 +6603,7 @@ pub fn luau_flags() {
         for f in [
             "LuauCompileReuseLocalRegs",
             "LuauCompileReuseLowersLimit",
+            "LuauTableFindImprovement",
             "LuauExperimentalIfLocalSyntax",
             "DebugLuauWhileLocalSyntax",
             "LuauExportValueSyntax",
@@ -6629,11 +6637,11 @@ fn android_luau_memory_limit(edit_mode: bool) -> usize {
     });
     const MIB: usize = 1024 * 1024;
     if total_mib >= 6144 {
-        if edit_mode { 512 * MIB } else { 1024 * MIB }
+        if edit_mode { 384 * MIB } else { 256 * MIB }
     } else if total_mib >= 4096 {
-        if edit_mode { 384 * MIB } else { 512 * MIB }
+        if edit_mode { 256 * MIB } else { 192 * MIB }
     } else {
-        if edit_mode { 256 * MIB } else { 384 * MIB }
+        if edit_mode { 160 * MIB } else { 128 * MIB }
     }
 }
 
@@ -6730,8 +6738,8 @@ impl Runtime {
                     #[cfg(target_os = "android")]
                     {
                         let is_edit = world(lua).ok().is_some_and(|w| w.mode == RunMode::Edit);
-                        if is_edit && (limit <= 0.0 || limit > 2.5) {
-                            limit = 2.5;
+                        if is_edit && (limit <= 0.0 || limit > 10.0) {
+                            limit = 10.0;
                         }
                     }
                     if limit > 0.0 && s.elapsed() > Duration::from_secs_f64(limit.min(1e9)) {
@@ -7668,7 +7676,16 @@ impl Runtime {
             let limit = android_luau_memory_limit(world.mode == RunMode::Edit);
             let _ = self.lua.set_memory_limit(limit);
             if self.lua.used_memory() >= (limit / 100) * 85 {
-                let _ = self.lua.gc_collect();
+                static LAST_GC_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+                let now_ms = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_millis() as u64)
+                    .unwrap_or(0);
+                let prev = LAST_GC_MS.load(std::sync::atomic::Ordering::Relaxed);
+                if now_ms.saturating_sub(prev) >= 3000 {
+                    LAST_GC_MS.store(now_ms, std::sync::atomic::Ordering::Relaxed);
+                    let _ = self.lua.gc_collect();
+                }
             }
         }
         self.lua.set_app_data(world);
@@ -7882,6 +7899,12 @@ impl Runtime {
     pub fn fire_bare(&self, r: Ref, name: &str, args: Vec<Value>) {
         if let Some(mut w) = self.lua.app_data_mut::<World>() {
             w.fire(r, name, args);
+        }
+    }
+
+    pub fn fire_bare_at_seq(&self, r: Ref, name: &str, args: Vec<Value>, seq: u64) {
+        if let Some(mut w) = self.lua.app_data_mut::<World>() {
+            w.fire_at_seq(r, name, args, seq);
         }
     }
 
@@ -8267,11 +8290,20 @@ impl Runtime {
         )
     }
 
+    /// Runs deferred threads and queued signal fires until both are empty (without frame-budget cutoff).
+    pub fn dispatch_unbounded(&self) {
+        self.dispatch_impl(false);
+    }
+
     /// Runs deferred threads and queued signal fires until both are empty.
     pub fn dispatch(&self) {
+        let android_budgeted = cfg!(target_os = "android") && !rustudio_core::sim_clock::on();
+        self.dispatch_impl(android_budgeted);
+    }
+
+    fn dispatch_impl(&self, android_budgeted: bool) {
         let lua = &self.lua;
         let dispatch_started = Instant::now();
-        let android_budgeted = cfg!(target_os = "android") && !rustudio_core::sim_clock::on();
         for round in 0..mech::MAX_DISPATCH_ROUNDS {
             if android_budgeted && round > 0 && dispatch_started.elapsed() >= Duration::from_millis(16) {
                 return;

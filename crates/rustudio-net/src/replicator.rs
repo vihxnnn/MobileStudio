@@ -415,7 +415,9 @@ impl Schema {
                 events,
             });
         }
-        for _ in 0..c.varint()? {
+        let prefixes = c.varint()?;
+        s.content_prefixes.push(String::new());
+        for _ in 0..prefixes {
             s.content_prefixes.push(c.varstr()?);
         }
         for _ in 0..c.varint()? {
@@ -1693,7 +1695,6 @@ fn terrain_packet(body: &[u8], streaming: bool) -> R<RepOp> {
             return bad("unsupported terrain chunk size");
         }
         let shift = u32::from(size_log2 + lod);
-        let chunk_voxels = 1usize << shift;
         let mut origin = [0; 3];
         for (pos, prev) in origin.iter_mut().zip(&mut previous) {
             let delta = match header & 0x30 {
@@ -1739,12 +1740,7 @@ fn terrain_packet(body: &[u8], streaming: bool) -> R<RepOp> {
         let mut boxes = Vec::new();
         for _ in 0..count {
             let axes: [u8; 3] = c.take(3)?.try_into().unwrap();
-            let offset = axes.map(|b| b & 15);
-            let extent = axes.map(|b| (b >> 4) + 1);
-            if (0..3).any(|axis| usize::from(offset[axis]) + usize::from(extent[axis]) > chunk_voxels) {
-                return bad("terrain update box exceeds chunk");
-            }
-            boxes.push((offset, extent));
+            boxes.push((axes.map(|b| b & 15), axes.map(|b| (b >> 4) + 1)));
         }
         chunks.push(TerrainChunk { mode, origin, size_log2, lod, runs, boxes });
     }

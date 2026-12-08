@@ -43,6 +43,24 @@ struct TokenState {
     token: [u8; 16],
 }
 
+/// Build the client->relay header for this token and RCC endpoint into a fixed 31-byte array.
+#[cfg(not(target_arch = "wasm32"))]
+fn client_header_array(kind: u8, token: &[u8; 16], rcc: (Ipv4Addr, u16)) -> [u8; 31] {
+    let mut h = [0u8; 31];
+    h[0] = 1;
+    h[1] = 0;
+    h[2..4].copy_from_slice(&31u16.to_be_bytes());
+    h[4] = TLV_TOKEN;
+    h[5] = 17;
+    h[6] = kind;
+    h[7..23].copy_from_slice(token);
+    h[23] = TLV_IPV4;
+    h[24] = 6;
+    h[25..29].copy_from_slice(&rcc.0.octets());
+    h[29..31].copy_from_slice(&rcc.1.to_be_bytes());
+    h
+}
+
 /// Build the client->relay header for this token and RCC endpoint.
 pub fn client_header(kind: u8, token: &[u8; 16], rcc: (Ipv4Addr, u16)) -> Vec<u8> {
     let mut h = Vec::with_capacity(31);
@@ -127,9 +145,10 @@ impl AsyncUdpSocket for RuppSocket {
 
     fn try_send(&self, t: &Transmit) -> io::Result<()> {
         let st = self.state.lock().unwrap().clone();
-        let hdr = client_header(st.kind, &st.token, self.rcc);
+        let hdr = client_header_array(st.kind, &st.token, self.rcc);
         let seg = t.segment_size.unwrap_or(t.contents.len()).max(1);
         let mut stack_buf = [0u8; 2048];
+        let mut sent = 0u64;
         for chunk in t.contents.chunks(seg) {
             let total = hdr.len() + chunk.len();
             if total <= stack_buf.len() {
@@ -142,7 +161,10 @@ impl AsyncUdpSocket for RuppSocket {
                 buf.extend_from_slice(chunk);
                 self.io.try_send_to(&buf, self.relay)?;
             }
-            self.stats.lock().unwrap().1 += 1;
+            sent += 1;
+        }
+        if sent > 0 {
+            self.stats.lock().unwrap().1 += sent;
         }
         Ok(())
     }

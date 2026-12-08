@@ -710,7 +710,12 @@ impl Touch {
                 }
                 match p.mode {
                     Mode::Pending => {
-                        let slop = if p.in_view {
+                        let in_core_scroll_start = p.in_view
+                            && fresh_zones
+                            && self.zones.core_scroll.iter().any(|r| r.contains(p.start));
+                        let slop = if in_core_scroll_start {
+                            UI_TAP_SLOP
+                        } else if p.in_view {
                             SLOP
                         } else if egui::Popup::is_any_open(ctx) {
                             POPUP_TAP_SLOP
@@ -897,7 +902,7 @@ impl Touch {
                         out.push(Event::PointerMoved(p.pos));
                     }
                     p.mode = Mode::Press;
-                } else if !p.in_view && held >= LONG_PRESS {
+                } else if !p.in_view && held >= LONG_PRESS && frame_no > p.start_frame.saturating_add(1) {
                     // On the chrome a still finger is a right click where
                     // it landed (context menus); the press for a drag waits
                     // for the first move (`on_touch`), so nothing has
@@ -1019,10 +1024,19 @@ impl Touch {
             .iter()
             .copied()
             .filter(|id| {
+                let owner = self.owners.get(id).copied();
+                let is_orphaned_play = matches!(
+                    owner,
+                    Some(TouchOwner::Game | TouchOwner::PlayStick | TouchOwner::PlayJump)
+                ) && (!self.zones.playing
+                    || (owner == Some(TouchOwner::Game) && !self.game_fingers.contains(id)));
                 let is_ui_or_viewport = matches!(
-                    self.owners.get(id),
+                    owner,
                     None | Some(TouchOwner::Ui | TouchOwner::Viewport)
                 );
+                if is_orphaned_play {
+                    return true;
+                }
                 if !is_ui_or_viewport {
                     return false;
                 }
@@ -1094,11 +1108,52 @@ impl Touch {
         self.game_events.push(t);
     }
 
-    /// Ends every finger the game has, as a cancel.
+    /// Ends every finger the game has, as a cancel, and releases its active/owner tracking.
     fn cancel_game_fingers(&mut self) {
         for id in std::mem::take(&mut self.game_fingers) {
             let pos = self.game_events.iter().rev().find(|e| e.id == id).map(|e| e.pos).unwrap_or(Pos2::ZERO);
             self.push_game(GameTouch { id, phase: TouchPhase::Cancel, pos });
+            self.active.remove(&id);
+            self.owners.remove(&id);
+            self.last_seen.remove(&id);
+        }
+    }
+
+    /// Resets play-mode touch state cleanly when stopping Playtest so no
+    /// `TouchOwner::Game` / `PlayStick` / `PlayJump` or viewport drag lock survives.
+    pub fn reset_for_play_stop(&mut self) {
+        self.zones.playing = false;
+        self.zones.game = false;
+        self.game_fingers.clear();
+        self.game_events.clear();
+        self.stick = None;
+        self.jump = None;
+        self.fling = None;
+        self.viewport_multi_lock = false;
+        let play_ids: Vec<TouchId> = self
+            .owners
+            .iter()
+            .filter_map(|(id, owner)| {
+                matches!(
+                    owner,
+                    TouchOwner::Game | TouchOwner::PlayStick | TouchOwner::PlayJump
+                )
+                .then_some(*id)
+            })
+            .collect();
+        for id in play_ids {
+            self.owners.remove(&id);
+            self.active.remove(&id);
+            self.last_seen.remove(&id);
+        }
+        if let Some(p) = self.pointer.as_ref() {
+            if p.in_view || matches!(p.mode, Mode::Look | Mode::Multi) {
+                let id = p.id;
+                self.pointer = None;
+                self.active.remove(&id);
+                self.owners.remove(&id);
+                self.last_seen.remove(&id);
+            }
         }
     }
 

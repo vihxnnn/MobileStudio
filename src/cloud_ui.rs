@@ -281,6 +281,13 @@ enum Msg {
         subject_id: u64,
         result: Result<(), String>,
     },
+    CollaboratorRoleUpdated {
+        universe_id: u64,
+        subject_type: String,
+        subject_id: u64,
+        new_action: String,
+        result: Result<(), String>,
+    },
     TeamCreateFallbackEnableResult {
         universe_id: u64,
         place_id: u64,
@@ -2319,6 +2326,23 @@ impl Editor {
                             if let Some(o) = self.game.doc.cloud.as_mut().filter(|o| o.universe_id == universe_id) {
                                 o.team_create = Some(enabled);
                             }
+                            for tab in &mut self.open_places {
+                                if tab.cloud_origin.as_ref().is_some_and(|o| o.universe_id == universe_id) {
+                                    tab.is_team_create = enabled;
+                                    if let Some(o) = tab.cloud_origin.as_mut() {
+                                        o.team_create = Some(enabled);
+                                    }
+                                    if !enabled && tab.title.ends_with(" (Live)") {
+                                        tab.title.truncate(tab.title.len() - " (Live)".len());
+                                    }
+                                }
+                            }
+                            if !enabled && self.live_team_create_ids().is_some_and(|(u, _)| u == universe_id) {
+                                self.drop_live_session();
+                                if self.game.doc.title.ends_with(" (Live)") {
+                                    self.game.doc.title.truncate(self.game.doc.title.len() - " (Live)".len());
+                                }
+                            }
                             let label = if enabled { "enabled" } else { "disabled" };
                             self.cloud.collab_manage.feedback = Some((
                                 true,
@@ -2465,6 +2489,25 @@ impl Editor {
                             });
                             self.cloud.collab_manage.feedback = Some((true, "Collaborator removed.".into()));
                             self.info(format!("Removed collaborator {subject_type} {subject_id} from experience {universe_id}"));
+                        }
+                        Err(e) => {
+                            self.cloud.collab_manage.feedback = Some((false, e.clone()));
+                            self.error(e);
+                        }
+                    }
+                    ctx.request_repaint();
+                }
+                Msg::CollaboratorRoleUpdated { universe_id, subject_type, subject_id, new_action, result } => {
+                    self.cloud.collab_manage.busy = false;
+                    match result {
+                        Ok(()) => {
+                            if let Some(c) = self.cloud.collab_manage.collaborators.iter_mut().find(|c| {
+                                c.subject_type == subject_type && c.subject_id == subject_id
+                            }) {
+                                c.action = new_action.clone();
+                            }
+                            self.cloud.collab_manage.feedback = Some((true, format!("Updated role to {new_action}.")));
+                            self.info(format!("Updated collaborator {subject_type} {subject_id} to {new_action} for experience {universe_id}"));
                         }
                         Err(e) => {
                             self.cloud.collab_manage.feedback = Some((false, e.clone()));
@@ -3369,7 +3412,13 @@ impl Editor {
             }
         }
         let started = std::time::Instant::now();
-        let budget = std::time::Duration::from_millis(if cfg!(target_os = "android") { 8 } else if live.backlogged { 60 } else { 12 });
+        let budget = std::time::Duration::from_millis(if cfg!(target_os = "android") {
+            if live.backlogged { 12 } else { 8 }
+        } else if live.backlogged {
+            60
+        } else {
+            12
+        });
         live.backlogged = true;
         while started.elapsed() < budget {
             let event = match live.session.events.try_recv() {
@@ -3462,6 +3511,7 @@ impl Editor {
                                             }
                                             other => {
                                                 log::warn!("Team Create (place={}): script draft commit rejected (request={request}, script={script:#x}, status={other})", live.place);
+                                                live.drafts.rejected(script);
                                                 self.error(format!("The server rejected the script commit (status {other}); your draft was retained"));
                                             }
                                         }
@@ -3898,17 +3948,15 @@ impl Editor {
                         packets.filter(|(target, _)| *target == id).flat_map(|(_, chunks)| chunks),
                     );
                     let first_live_packet = live.terrain_lods.is_empty();
-                    let applied = write_live_terrain(inst, &mut live.terrain_lods, chunks);
+                    let (applied, decoded_grid) = write_live_terrain(inst, &mut live.terrain_lods, chunks);
                     if applied != 0 {
                         if first_live_packet {
                             log::info!("Team Create terrain source is the live chunk stream (place={})", live.place);
                         }
                         log::debug!("Team Create applied {applied} terrain chunks (place={})", live.place);
                         live.saved_terrain = None;
-                        if let Some(rbx_types::Variant::BinaryString(b)) = inst.properties.get(&rbx_dom_weak::ustr("SmoothGrid")) {
-                            if let Ok(v) = rustudio_core::terrain::Voxels::decode(b.as_ref()) {
-                                live.last_terrain = Some(v);
-                            }
+                        if let Some(v) = decoded_grid {
+                            live.last_terrain = Some(v);
                         }
                         if let Some(r) = reference.filter(|_| live.document_id.is_some()) {
                             live_marks.push(rustudio_core::doc::Mark::Prop(r, "SmoothGrid".into()));
@@ -4473,6 +4521,7 @@ impl Editor {
         let mut want_refresh: Option<u64> = None;
         let mut want_invite: Option<(u64, String, String)> = None;
         let mut want_remove: Option<(u64, String, u64, String)> = None;
+        let mut want_role_change: Option<(u64, String, u64, String, String)> = None;
         let mut want_publish = false;
         let mut want_load_friends: Option<u64> = None;
         let mut want_search: Option<String> = None;
@@ -4998,11 +5047,32 @@ impl Editor {
                                                             } else {
                                                                 pal.success
                                                             };
-                                                            ui.label(
-                                                                egui::RichText::new(format!("[{}]", c.action))
-                                                                    .small()
-                                                                    .color(badge_col),
-                                                            );
+                                                            let next_action = if c.action.eq_ignore_ascii_case("Edit") {
+                                                                "Play"
+                                                            } else {
+                                                                "Edit"
+                                                            };
+                                                            if ui
+                                                                .add_enabled(
+                                                                    !busy,
+                                                                    egui::Button::new(
+                                                                        egui::RichText::new(format!("[{}]", c.action))
+                                                                            .small()
+                                                                            .color(badge_col),
+                                                                    )
+                                                                    .frame(false),
+                                                                )
+                                                                .on_hover_text(format!("Click to switch role to {next_action}"))
+                                                                .clicked()
+                                                            {
+                                                                want_role_change = Some((
+                                                                    u,
+                                                                    c.subject_type.clone(),
+                                                                    c.subject_id,
+                                                                    c.action.clone(),
+                                                                    next_action.to_string(),
+                                                                ));
+                                                            }
                                                         },
                                                     );
                                                 },
@@ -5168,6 +5238,32 @@ impl Editor {
                         universe_id: u,
                         subject_type: stype,
                         subject_id: sid,
+                        result: Err("Sign in to Roblox first.".into()),
+                    });
+                }
+            });
+        }
+        if let Some((u, stype, sid, old_action, new_action)) = want_role_change {
+            self.cloud.collab_manage.busy = true;
+            self.cloud.collab_manage.feedback = None;
+            let api = self.cloud.factory(self.game.account.shared_client());
+            self.cloud.spawn(api, move |a, tx| {
+                if let Some(a) = a {
+                    let _ = tx.send(Msg::CollaboratorRoleUpdated {
+                        universe_id: u,
+                        subject_type: stype.clone(),
+                        subject_id: sid,
+                        new_action: new_action.clone(),
+                        result: a
+                            .update_collaborator_role(u, &stype, sid, &old_action, &new_action)
+                            .map_err(|e| e.to_string()),
+                    });
+                } else {
+                    let _ = tx.send(Msg::CollaboratorRoleUpdated {
+                        universe_id: u,
+                        subject_type: stype,
+                        subject_id: sid,
+                        new_action,
                         result: Err("Sign in to Roblox first.".into()),
                     });
                 }
@@ -8446,7 +8542,7 @@ fn write_live_terrain(
     inst: &mut rbx_dom_weak::Instance,
     lods: &mut HashMap<[i32; 3], u8>,
     chunks: impl IntoIterator<Item = rustudio_net::replicator::TerrainChunk>,
-) -> usize {
+) -> (usize, Option<rustudio_core::terrain::Voxels>) {
     use rustudio_core::terrain::Voxels;
     let property = rbx_dom_weak::ustr("SmoothGrid");
     let mut grid = match inst.properties.get(&property) {
@@ -8457,8 +8553,10 @@ fn write_live_terrain(
     let applied = apply_live_terrain(&mut grid, lods, chunks);
     if applied != 0 {
         inst.properties.insert(property, rbx_types::Variant::BinaryString(grid.encode().into()));
+        (applied, Some(grid))
+    } else {
+        (0, None)
     }
-    applied
 }
 
 /// Apply received terrain chunks. Live edits (mode 2), non-streaming packets
@@ -8503,11 +8601,8 @@ fn apply_live_terrain(
                 let y = (cell / (edge * edge)) * scale;
                 let z = (cell / edge % edge) * scale;
                 for local in rustudio_core::terrain_region::each([x, y, z], [scale; 3]) {
-                    if chunk.boxes.is_empty() || chunk.boxes.iter().any(|(offset, extent)| {
-                        (0..3).all(|axis| {
-                            let start = i32::from(offset[axis]);
-                            (start..start + i32::from(extent[axis])).contains(&local[axis])
-                        })
+                    if chunk.boxes.is_empty() || chunk.boxes.iter().any(|(min, max)| {
+                        (0..3).all(|axis| (i32::from(min[axis])..i32::from(max[axis])).contains(&local[axis]))
                     }) {
                         let position = std::array::from_fn(|axis| chunk.origin[axis] + local[axis]);
                         cells.push((position, (run.material, run.occupancy, water)));
@@ -9004,7 +9099,7 @@ mod saved_terrain_tests {
             };
             assert!(ops.is_empty());
             let inst = dom.get_by_ref_mut(terrain).unwrap();
-            assert_eq!(super::write_live_terrain(inst, &mut lods, chunks), 1);
+            assert_eq!(super::write_live_terrain(inst, &mut lods, chunks).0, 1);
             let grid = Voxels::from_dom(&dom).expect("Terrain has a SmoothGrid").unwrap();
             assert_eq!(grid.get_raw([11, 9, 11]).0, expected);
             if expected != 0 {

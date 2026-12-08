@@ -242,22 +242,62 @@ fn load_icon(id: &str) -> Result<egui::ColorImage, String> {
     match decode(&bytes) {
         Ok(img) => Ok(img),
         Err(e) => {
-            // A Decal / model: follow its texture id once.
-            let text = String::from_utf8_lossy(&bytes);
-            let inner = ["rbxassetid://", "?id="].iter().find_map(|p| {
-                let i = text.find(p)? + p.len();
-                let n: String = text[i..].chars().take_while(|c| c.is_ascii_digit()).collect();
-                (!n.is_empty()).then_some(n)
-            });
-            match inner {
-                Some(n) if text.starts_with("<roblox") => {
-                    let b = rustudio_core::assets::content_blocking(&format!("rbxassetid://{n}"))?;
+            // A binary or XML Decal / Texture / ImageLabel wrapper: follow its inner texture id once.
+            match extract_decal_image_ref(&bytes) {
+                Some(inner) => {
+                    let uri = match inner.version {
+                        Some(v) => format!("rbxassetid://{}?version={v}", inner.id),
+                        None => format!("rbxassetid://{}", inner.id),
+                    };
+                    let b = rustudio_core::assets::content_blocking(&uri)?;
                     decode(&b)
                 }
-                _ => Err(e),
+                None => Err(e),
             }
         }
     }
+}
+
+/// Extracts an inner image asset ref from a Roblox XML or binary Decal /
+/// Texture / ImageLabel / ShirtGraphic wrapper asset.
+fn extract_decal_image_ref(bytes: &[u8]) -> Option<rustudio_core::assets::AssetRef> {
+    let trimmed = bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(bytes);
+    let start = trimmed.iter().position(|b| !b.is_ascii_whitespace()).unwrap_or(trimmed.len());
+    if !trimmed[start..].starts_with(b"<roblox") {
+        return None;
+    }
+    if let Ok(dom) = rustudio_core::doc::Document::decode(bytes) {
+        use rbx_dom_weak::types::Variant;
+        for inst in dom.descendants() {
+            let props: &[&str] = match inst.class.as_str() {
+                "Decal" => &["Texture", "TextureContent", "ColorMap", "ColorMapContent"],
+                "Texture" => &["Texture", "TextureContent"],
+                "ImageLabel" | "ImageButton" => &["Image", "ImageContent"],
+                "ShirtGraphic" => &["Graphic"],
+                _ => continue,
+            };
+            for &prop in props {
+                let uri = match inst.properties.get(&prop.into()) {
+                    Some(Variant::Content(c)) => c.as_uri(),
+                    Some(Variant::ContentId(c)) => Some(c.as_str()),
+                    Some(Variant::String(s)) => Some(s.as_str()),
+                    _ => None,
+                };
+                if let Some(u) = uri {
+                    if let Some(aref) = rustudio_core::assets::asset_ref(u) {
+                        return Some(aref);
+                    }
+                }
+            }
+        }
+    }
+    let text = String::from_utf8_lossy(bytes);
+    ["rbxassetid://", "?id="].iter().find_map(|p| {
+        let i = text.find(p)? + p.len();
+        let n: String = text[i..].chars().take_while(|c| c.is_ascii_digit()).collect();
+        let id = n.parse::<u64>().ok()?;
+        Some(rustudio_core::assets::AssetRef { id, version: None })
+    })
 }
 
 fn decode(bytes: &[u8]) -> Result<egui::ColorImage, String> {
@@ -1229,6 +1269,7 @@ impl Editor {
         let mut answer: Option<(u64, Option<Ref>)> = None;
         self.plugin_bar.popup_rects.clear();
         let top = open.last().map(|(m, _)| m.token);
+        let top_newly_opened = top.is_some_and(|t| !self.plugin_bar.popup_pos.contains_key(&t));
         let mut any_hovered = false;
         for (m, items) in &open {
             let pos = *self.plugin_bar.popup_pos.entry(m.token).or_insert(mouse);
@@ -1253,10 +1294,11 @@ impl Editor {
                 // A press outside every popup and its open submenus (egui
                 // menus live on the Foreground layer).
                 let press = ctx.input(|i| if i.pointer.any_pressed() { i.pointer.interact_pos() } else { None });
-                let away = press.is_some_and(|p| {
-                    !any_hovered
-                        && !ctx.layer_id_at(p).is_some_and(|l| matches!(l.order, egui::Order::Foreground | egui::Order::Tooltip))
-                });
+                let away = !top_newly_opened
+                    && press.is_some_and(|p| {
+                        !any_hovered
+                            && !ctx.layer_id_at(p).is_some_and(|l| matches!(l.order, egui::Order::Foreground | egui::Order::Tooltip))
+                    });
                 if esc || away {
                     answer = Some((t, None));
                 }

@@ -374,6 +374,7 @@ pub(crate) struct HumDyn {
     /// A seat this character began to touch and the frames left until the
     /// server's SeatWeld is back on the client (`SEAT_TOUCH_FRAMES`).
     pub seat_wait: Option<(Ref, u8)>,
+    pub seat_by_weld: bool,
     /// The seat this character left last (it alone is refused during the
     /// re-sit cooldown).
     pub seat_left: Option<Ref>,
@@ -411,7 +412,7 @@ impl Default for HumDyn {
     /// A new character is in the air (it spawns above its SpawnLocation).
     fn default() -> Self {
         let hum = Humanoid { state: State::Freefall, bal_p: rustudio_physics::humanoid::BAL_P_FREEFALL, ..Default::default() };
-        HumDyn { hum, had_floor: false, floor_part: None, transforms: HashMap::new(), swim_vy: None, seat_wait: None, seat_left: None, roots_seen: None, script_root: None, deferred_server_root: None, last_walk_to_part: None, walk_to_local: None, scratch_collide: HashMap::new(), scratch_local: HashMap::new(), scratch_rest: HashMap::new(), empty_transforms: HashMap::new() }
+        HumDyn { hum, had_floor: false, floor_part: None, transforms: HashMap::new(), swim_vy: None, seat_wait: None, seat_by_weld: false, seat_left: None, roots_seen: None, script_root: None, deferred_server_root: None, last_walk_to_part: None, walk_to_local: None, scratch_collide: HashMap::new(), scratch_local: HashMap::new(), scratch_rest: HashMap::new(), empty_transforms: HashMap::new() }
     }
 }
 

@@ -9,6 +9,8 @@
 //! plugins show as Studio's Allow / Deny dialogs. Also Publish as Plugin's
 //! confirm dialog.
 
+use std::path::{Path, PathBuf};
+
 use egui::{Align, Color32, Layout, RichText, Sense, Vec2};
 
 use super::manager::PluginManager;
@@ -17,9 +19,48 @@ use super::{PluginKind, PluginSource};
 use rustudio_core::assets::SharedClient;
 use crate::studio_ui::theme;
 
+/// Kind of a Built-in Suite entry shown in Manage Plugins.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SuiteItemKind {
+    NativeRust,
+    BundledLuau,
+}
+
+/// One Built-in Suite plugin entry rendered in Manage Plugins.
+#[derive(Clone, Debug)]
+pub struct SuiteItem {
+    pub id: String,
+    pub name: String,
+    pub description: String,
+    pub kind: SuiteItemKind,
+    pub enabled: bool,
+    /// True when Studio Settings routes this tool to Roblox's `.rbxm` plugin.
+    pub overridden_by_roblox: bool,
+    pub path: Option<PathBuf>,
+    pub errors: Vec<String>,
+}
+
+/// User actions triggered in the Built-in Suite section of Manage Plugins.
+#[derive(Clone, Debug)]
+pub enum SuiteAction {
+    ToggleNative(String, bool),
+    ToggleBundled(PathBuf, bool),
+    ReloadBundled(PathBuf),
+    OpenSuiteFolder(PathBuf),
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ManageTab {
+    #[default]
+    Plugins,
+    BuiltIn,
+}
+
 #[derive(Default)]
 pub struct ManageUi {
     pub open: bool,
+    pub tab: ManageTab,
+    pub suite_filter: String,
     pub find: bool,
     pub query: String,
     pub install_id: String,
@@ -104,13 +145,20 @@ pub fn any_modal_open(m: &PluginManager) -> bool {
 
 /// Draws Manage Plugins (when open), the permission prompts and the
 /// publish dialog.
-pub fn show(ctx: &egui::Context, m: &mut PluginManager, client: Option<SharedClient>) {
+pub fn show(
+    ctx: &egui::Context,
+    m: &mut PluginManager,
+    client: Option<SharedClient>,
+    suite_dir: Option<&Path>,
+    suite: &[SuiteItem],
+) -> Vec<SuiteAction> {
+    let mut actions = Vec::new();
     prompts(ctx);
     publish_dialog(ctx, m, client.clone());
     remove_confirm(ctx, m);
     import_plugin_dialog(ctx, m);
     if !m.ui.open {
-        return;
+        return actions;
     }
     let mut open = true;
     let list = m.store.list();
@@ -163,6 +211,43 @@ pub fn show(ctx: &egui::Context, m: &mut PluginManager, client: Option<SharedCli
                     });
                 ui.add_space(6.0);
             }
+            // Tab switcher: My Plugins vs Built-in Suite (17 bundled Luau/Vide + native Rust tools)
+            ui.horizontal(|ui| {
+                tab_button(
+                    ui,
+                    &mut m.ui.tab,
+                    ManageTab::Plugins,
+                    format!("My Plugins ({})", list.len()),
+                );
+                if !suite.is_empty() {
+                    tab_button(
+                        ui,
+                        &mut m.ui.tab,
+                        ManageTab::BuiltIn,
+                        format!("Built-in Suite ({})", suite.len()),
+                    );
+                }
+            });
+            ui.add_space(4.0);
+            if m.ui.tab == ManageTab::BuiltIn {
+                ui.horizontal(|ui| {
+                    ui.add(
+                        egui::TextEdit::singleline(&mut m.ui.suite_filter)
+                            .hint_text("Filter built-in plugins...")
+                            .desired_width((ui.available_width() - 120.0).max(120.0)),
+                    );
+                    if let Some(dir) = suite_dir {
+                        if ui.button("Open Folder").clicked() {
+                            actions.push(SuiteAction::OpenSuiteFolder(dir.to_path_buf()));
+                        }
+                    }
+                });
+                ui.add_space(6.0);
+                egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+                    suite_section(ui, suite_dir, suite, &m.ui.suite_filter, &mut actions);
+                });
+                return;
+            }
             header(ui, m, client.clone(), &list);
             ui.add_space(6.0);
             egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
@@ -196,6 +281,156 @@ pub fn show(ctx: &egui::Context, m: &mut PluginManager, client: Option<SharedCli
     m.ui.open = open;
     details_window(ctx, m);
     import_window(ctx, m);
+    actions
+}
+
+fn tab_button(ui: &mut egui::Ui, active: &mut ManageTab, target: ManageTab, label: String) {
+    let pal = theme::current();
+    let selected = *active == target;
+    let fill = if selected { pal.selection } else { Color32::TRANSPARENT };
+    let text_color = if selected { pal.text_on_accent } else { pal.text_dim };
+    let btn = egui::Button::new(RichText::new(label).size(13.0).strong().color(text_color))
+        .fill(fill)
+        .corner_radius(4.0)
+        .min_size(Vec2::new(0.0, 26.0));
+    if ui.add(btn).clicked() {
+        *active = target;
+    }
+}
+
+fn switch_compact(ui: &mut egui::Ui, on: bool, enabled: bool) -> egui::Response {
+    let pal = theme::current();
+    let (r, resp) = ui.allocate_exact_size(Vec2::new(34.0, 18.0), if enabled { Sense::click() } else { Sense::hover() });
+    let p = ui.painter();
+    let bg = if on { pal.success } else { pal.border_strong };
+    p.rect_filled(r, 9.0, if enabled { bg } else { bg.gamma_multiply(0.5) });
+    let x = if on { r.right() - 9.0 } else { r.left() + 9.0 };
+    p.circle_filled(egui::pos2(x, r.center().y), 7.0, pal.text_on_accent);
+    resp
+}
+
+fn suite_section(
+    ui: &mut egui::Ui,
+    suite_dir: Option<&Path>,
+    suite: &[SuiteItem],
+    filter: &str,
+    actions: &mut Vec<SuiteAction>,
+) {
+    let pal = theme::current();
+    let q = filter.trim().to_ascii_lowercase();
+    let matches = |item: &SuiteItem| {
+        q.is_empty()
+            || item.name.to_ascii_lowercase().contains(&q)
+            || item.description.to_ascii_lowercase().contains(&q)
+    };
+    let luau: Vec<&SuiteItem> = suite
+        .iter()
+        .filter(|i| i.kind == SuiteItemKind::BundledLuau && matches(i))
+        .collect();
+    let rust: Vec<&SuiteItem> = suite
+        .iter()
+        .filter(|i| i.kind == SuiteItemKind::NativeRust && matches(i))
+        .collect();
+
+    if let Some(dir) = suite_dir {
+        ui.label(
+            RichText::new(format!("Suite folder: {}", dir.display()))
+                .small()
+                .color(pal.text_dim),
+        );
+        ui.add_space(4.0);
+    }
+
+    if luau.is_empty() && rust.is_empty() {
+        ui.add_space(16.0);
+        ui.vertical_centered(|ui| {
+            ui.label(RichText::new("No matching built-in plugins.").color(pal.text_dim));
+        });
+        return;
+    }
+
+    for (heading, items) in [
+        (format!("Luau / Vide ({})", luau.len()), luau),
+        (format!("Native Rust ({})", rust.len()), rust),
+    ] {
+        if items.is_empty() {
+            continue;
+        }
+        ui.add_space(4.0);
+        ui.label(RichText::new(heading).small().strong().color(pal.text_dim));
+        ui.add_space(2.0);
+        for (idx, item) in items.iter().enumerate() {
+            suite_row(ui, item, idx % 2 == 1, actions);
+        }
+        ui.add_space(6.0);
+    }
+}
+
+fn suite_row(ui: &mut egui::Ui, item: &SuiteItem, alt: bool, actions: &mut Vec<SuiteAction>) {
+    let pal = theme::current();
+    let frame = egui::Frame::NONE
+        .fill(if alt { pal.panel_alt } else { Color32::TRANSPARENT })
+        .corner_radius(3.0)
+        .inner_margin(egui::Margin::symmetric(8, 4));
+    frame.show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        ui.horizontal(|ui| {
+            let right_w = if item.kind == SuiteItemKind::BundledLuau { 104.0 } else { 44.0 };
+            let text_w = (ui.available_width() - right_w).max(160.0);
+            ui.allocate_ui_with_layout(Vec2::new(text_w, 18.0), Layout::left_to_right(Align::Center), |ui| {
+                ui.set_max_width(text_w);
+                let name_color = if item.enabled && !item.overridden_by_roblox {
+                    pal.text
+                } else {
+                    pal.text_dim
+                };
+                let name_resp = ui.label(RichText::new(&item.name).size(13.0).strong().color(name_color));
+                if !item.description.is_empty() {
+                    name_resp.on_hover_text(&item.description);
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(&item.description).small().color(pal.text_dim),
+                        )
+                        .truncate(),
+                    )
+                    .on_hover_text(&item.description);
+                }
+            });
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let interactive = !item.overridden_by_roblox;
+                let resp = switch_compact(ui, item.enabled && interactive, interactive);
+                if interactive && resp.clicked() {
+                    let next = !item.enabled;
+                    match item.kind {
+                        SuiteItemKind::NativeRust => actions.push(SuiteAction::ToggleNative(item.id.clone(), next)),
+                        SuiteItemKind::BundledLuau => {
+                            if let Some(p) = &item.path {
+                                actions.push(SuiteAction::ToggleBundled(p.clone(), next));
+                            }
+                        }
+                    }
+                }
+                if item.kind == SuiteItemKind::BundledLuau && item.enabled {
+                    if let Some(p) = &item.path {
+                        ui.add_space(4.0);
+                        if ui.add(egui::Button::new(RichText::new("Reload").small()).min_size(Vec2::new(0.0, 18.0))).clicked() {
+                            actions.push(SuiteAction::ReloadBundled(p.clone()));
+                        }
+                    }
+                }
+            });
+        });
+        if item.overridden_by_roblox {
+            ui.label(
+                RichText::new("Using Roblox's built-in plugin (change in Studio Settings > rustudio)")
+                    .small()
+                    .color(pal.warning),
+            );
+        }
+        for e in &item.errors {
+            ui.label(RichText::new(e).small().color(pal.danger));
+        }
+    });
 }
 
 fn header(ui: &mut egui::Ui, m: &mut PluginManager, client: Option<SharedClient>, list: &[PluginSource]) {

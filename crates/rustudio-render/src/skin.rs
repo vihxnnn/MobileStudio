@@ -558,20 +558,19 @@ pub fn base(id: &str, bytes: &[u8]) -> Option<Arc<Base>> {
         let colors = m.gpu_colors();
         let positions: Vec<Vec3> = m.positions.iter().map(|p| (*p - center) / extent).collect();
         let normals: Vec<Vec3> = m.normals.iter().map(|n| *n * extent).collect();
-        let raw = Arc::new(RawMesh {
-            positions: positions.clone(),
-            normals: normals.clone(),
-            uvs: m.uvs.clone(),
-            colors: colors.clone(),
-            extent,
-            center,
-        });
-        parsed_raw = Some(raw);
-
-        let skin = m.skin.clone()?;
-        if skin.corner_bones.len() != positions.len() || skin.bones.is_empty() {
+        let skin_opt = m.skin.clone().filter(|s| s.corner_bones.len() == positions.len() && !s.bones.is_empty());
+        if skin_opt.is_none() {
+            parsed_raw = Some(Arc::new(RawMesh {
+                positions: positions.clone(),
+                normals: normals.clone(),
+                uvs: m.uvs.clone(),
+                colors: colors.clone(),
+                extent,
+                center,
+            }));
             return None;
         }
+        let skin = skin_opt?;
         let (firsts, corner_unique) = uniques(&skin.corner_vertex, positions.len());
         let whole = skin.corner_weights.iter().all(|w| (w.iter().sum::<f32>() - 1.0).abs() < 1e-3);
         Some(Arc::new(Base {
@@ -589,6 +588,9 @@ pub fn base(id: &str, bytes: &[u8]) -> Option<Arc<Base>> {
         }))
     });
     if let Ok(mut g) = RAW_MESHES.lock() {
+        if g.len() >= 64 {
+            g.clear();
+        }
         g.insert(id.to_string(), parsed_raw.clone());
     }
     if let Ok(mut g) = BASES.lock() {

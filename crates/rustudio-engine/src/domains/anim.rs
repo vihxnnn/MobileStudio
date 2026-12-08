@@ -581,6 +581,9 @@ fn step_motors(lua: &Lua, dt: f32) -> mlua::Result<()> {
                 continue;
             }
             let stepv = vel * 60.0 * dt;
+            if !stepv.is_finite() || stepv < 0.0 {
+                continue;
+            }
             let new = cur + (want - cur).clamp(-stepv, stepv);
             let part = |k: &str| match d.prop(m, k) {
                 Some(Variant::Ref(p)) if p.is_some() && d.exists(p) => Some(p),

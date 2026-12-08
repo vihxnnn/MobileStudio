@@ -243,7 +243,7 @@ impl Editor {
     /// tabs (including `Plugins`) can never overlap `File Sync` or left controls.
     pub fn studio_top_row(&mut self, ui: &mut egui::Ui) {
         let pal = theme::current();
-        let mode = self.game.play.as_ref().map(|p| p.mode);
+        let mode = self.game.play.as_ref().map(|p| p.mode).or_else(|| self.game.starting_play_mode());
         let (row_rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width().max(1.0), 30.0), Sense::hover());
         let full = row_rect;
         let compact_right = full.width() < 980.0;
@@ -389,7 +389,7 @@ impl Editor {
                 }
                 if mode == Some(rustudio_engine::runtime::RunMode::Play) {
                     use rustudio_player::PlayViewTarget;
-                    let active_target = self.game.play_view_target().unwrap_or(PlayViewTarget::Client(0));
+                    let active_target = self.game.pending_play_view_target().or_else(|| self.game.play_view_target()).unwrap_or(PlayViewTarget::Client(0));
                     let client_count = self.game.play_client_count().max(1);
                     let server_auth = self.game.play_server_authority();
                     let compact_sw = compact_right || cfg!(target_os = "android");
@@ -405,7 +405,9 @@ impl Editor {
                         let fg = if selected { pal.text_on_accent } else { pal.text };
                         let galley = ui.painter().layout_no_wrap(label.to_owned(), font, fg);
                         let pad_x = if compact_sw { 5.0 } else { 7.0 };
-                        let size = Vec2::new(galley.size().x + pad_x * 2.0, 22.0);
+                        let min_w = if cfg!(target_os = "android") { 34.0_f32 } else { 0.0 };
+                        let pill_h = if cfg!(target_os = "android") { 28.0_f32 } else { 22.0 };
+                        let size = Vec2::new((galley.size().x + pad_x * 2.0).max(min_w), pill_h);
                         let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
                         let bg = if selected {
                             pal.accent
