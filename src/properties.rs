@@ -2680,13 +2680,15 @@ impl Editor {
 
     /// Opens Studio's Select Color dialog for `prop` on the selection.
     pub fn open_color_dialog(&mut self, prop: &str, rgb: [u8; 3]) {
+        let targets = self.game.doc.selection.clone();
+        self.open_color_dialog_for(prop, rgb, &targets);
+    }
+
+    pub(crate) fn open_color_dialog_for(&mut self, prop: &str, rgb: [u8; 3], targets: &[Ref]) {
         self.props.color_dialog_attr = None;
         let prop_u = ustr(prop);
         let mut was_unset = HashSet::new();
-        let originals = self
-            .game
-            .doc
-            .selection
+        let originals = targets
             .iter()
             .filter_map(|&r| {
                 let class = self.game.doc.class_of(r)?;
@@ -2698,7 +2700,7 @@ impl Editor {
             })
             .collect();
         self.props.color_dialog_was_unset = was_unset;
-        self.props.color_dialog = Some(crate::color_editors::ColorDialog::new(prop, originals, rgb, self.game.frame_no));
+        self.props.color_dialog = Some(crate::color_editors::ColorDialog::new(prop, originals, rgb, self.game.frame_no, self.game.doc.id));
     }
 
     pub fn open_attr_color_dialog(&mut self, attr_key: &str, rgb: [u8; 3]) {
@@ -2722,7 +2724,7 @@ impl Editor {
             })
             .collect();
         self.props.color_dialog_was_unset = was_unset;
-        self.props.color_dialog = Some(crate::color_editors::ColorDialog::new("Attributes", originals, rgb, self.game.frame_no));
+        self.props.color_dialog = Some(crate::color_editors::ColorDialog::new("Attributes", originals, rgb, self.game.frame_no, self.game.doc.id));
     }
 
     pub fn open_color_seq_dialog(&mut self, prop: &str, attr_key: Option<String>, initial: ColorSequence) {
@@ -2803,8 +2805,107 @@ impl Editor {
     }
 
     /// The BrickColor popup and the Select Color dialog, when open.
+    pub(crate) fn render_color_dialog(&mut self, ctx: &egui::Context) {
+        use crate::color_editors::{color_dialog_ui, DialogOut};
+        if let Some(mut d) = self.props.color_dialog.take() {
+            if d.document_id != self.game.doc.id {
+                self.props.color_dialog_attr = None;
+                self.props.color_dialog_was_unset.clear();
+                return;
+            }
+            if !cfg!(target_os = "android") {
+                self.ui_rects.insert("color.dialog", Rect::from_min_size(crate::color_editors::dialog_origin(ctx), crate::color_editors::DIALOG_SIZE));
+            }
+            let mut custom = self.props.custom_colors;
+            let out = color_dialog_ui(ctx, &mut d, &mut custom, self.game.frame_no);
+            self.props.custom_colors = custom;
+            let attr_key = self.props.color_dialog_attr.clone();
+            let make_val = |old: &Variant, c: [u8; 3]| -> Variant {
+                if let Some(ref key) = attr_key {
+                    let mut attrs = match old {
+                        Variant::Attributes(a) => a.clone(),
+                        _ => Attributes::new(),
+                    };
+                    let prev = attrs.get(key.as_str()).cloned().unwrap_or(Variant::Color3(Color3::new(1.0, 1.0, 1.0)));
+                    attrs.insert(key.clone(), color_variant(&prev, c));
+                    Variant::Attributes(attrs)
+                } else {
+                    color_variant(old, c)
+                }
+            };
+            match out {
+                DialogOut::None => self.props.color_dialog = Some(d),
+                DialogOut::Changed(c) => {
+                    // Live sessions should not replicate every intermediate picker value.
+                    // Android selections likewise preview in the dialog only.
+                    // The OK branch commits the final color as one undoable edit.
+                    let defer_preview = self.live_session_open()
+                        || cfg!(target_os = "android");
+                    if !defer_preview {
+                        for (r, old) in &d.originals {
+                            self.game.doc.set_prop_live(*r, ustr(&d.prop), make_val(old, c));
+                        }
+                        d.preview_applied = true;
+                    }
+                    self.props.color_dialog = Some(d);
+                }
+                DialogOut::Ok => {
+                    let label = match &attr_key {
+                        Some(k) => format!("Set Attribute {k}"),
+                        None => format!("Set {}", d.prop),
+                    };
+                    let prop_u = ustr(&d.prop);
+                    let mut changes: Vec<(Ref, rbx_dom_weak::Ustr, Option<Variant>, Variant)> = Vec::new();
+                    let mut skipped = 0usize;
+                    for (r, old) in &d.originals {
+                        let prev = if self.props.color_dialog_was_unset.contains(r) { None } else { Some(old.clone()) };
+                        if !d.preview_applied && !self.game.doc.dom.get_by_ref(*r)
+                            .is_some_and(|inst| inst.properties.get(&prop_u) == prev.as_ref()) {
+                            skipped += 1;
+                            continue;
+                        }
+                        changes.push((*r, prop_u, prev, make_val(old, d.rgb)));
+                        if attr_key.is_none()
+                            && d.prop == "Color"
+                            && self.game.doc.class_of(*r).is_some_and(|c| doc::is_a(&c, "BasePart"))
+                        {
+                            if let Some(old_bc) = self.game.doc.dom.get_by_ref(*r).and_then(|i| i.properties.get(&ustr("BrickColor")).cloned()) {
+                                changes.push((*r, ustr("BrickColor"), Some(old_bc), Variant::BrickColor(nearest_brick(d.rgb))));
+                            }
+                        }
+                    }
+                    if skipped > 0 { self.warn(format!("Skipped {skipped} color targets changed or deleted while the picker was open.")); }
+                    if d.preview_applied {
+                        for (r, n, _, v) in &changes { self.game.doc.set_prop_live(*r, *n, v.clone()); }
+                        self.game.doc.record_props(&label, changes);
+                    } else {
+                        let edits = changes.into_iter().map(|(r, n, _, v)| (r, n, v)).collect();
+                        self.game.doc.set_props(&label, edits, None);
+                    }
+                    self.props.color_dialog_attr = None;
+                    self.props.color_dialog_was_unset.clear();
+                }
+                DialogOut::Cancel => {
+                    let prop_u = ustr(&d.prop);
+                    for (r, old) in d.originals.iter().filter(|_| d.preview_applied) {
+                        if self.props.color_dialog_was_unset.contains(r) {
+                            if let Some(inst) = self.game.doc.dom.get_by_ref_mut(*r) {
+                                inst.properties.remove(&prop_u);
+                                self.game.doc.mark_prop(*r, prop_u);
+                            }
+                        } else {
+                            self.game.doc.set_prop_live(*r, prop_u, old.clone());
+                        }
+                    }
+                    self.props.color_dialog_attr = None;
+                    self.props.color_dialog_was_unset.clear();
+                }
+            }
+        }
+    }
+
     fn color_editors_ui(&mut self, ctx: &egui::Context, edits: &mut Vec<Edit>) {
-        use crate::color_editors::{brick_popup_ui, color_dialog_ui, BrickPick, DialogOut};
+        use crate::color_editors::{brick_popup_ui, BrickPick};
         if let Some(mut pop) = self.props.brick_popup.take() {
             let first = self.game.doc.selection.first().copied();
             let attr_key = self.props.brick_popup_attr.clone();
@@ -2846,93 +2947,20 @@ impl Editor {
                     } else {
                         let prop = if first.and_then(|r| self.game.doc.class_of(r)).is_some_and(|c| doc::is_a(&c, "BasePart")) { "Color" } else { pop.prop.as_str() };
                         let prop = prop.to_string();
+                        let rgb = if prop == "Color" {
+                            match first.and_then(|r| self.game.doc.prop(r, "Color")) {
+                                Some(Variant::Color3uint8(c)) => [c.r, c.g, c.b],
+                                Some(Variant::Color3(c)) => [(c.r * 255.0).round() as u8, (c.g * 255.0).round() as u8, (c.b * 255.0).round() as u8],
+                                _ => rgb,
+                            }
+                        } else { rgb };
                         self.open_color_dialog(&prop, rgb);
                     }
                 }
             }
         }
-        if let Some(mut d) = self.props.color_dialog.take() {
-            self.ui_rects.insert("color.dialog", Rect::from_min_size(crate::color_editors::dialog_origin(ctx), crate::color_editors::DIALOG_SIZE));
-            let mut custom = self.props.custom_colors;
-            let out = color_dialog_ui(ctx, &mut d, &mut custom, self.game.frame_no);
-            self.props.custom_colors = custom;
-            let attr_key = self.props.color_dialog_attr.clone();
-            let make_val = |old: &Variant, c: [u8; 3]| -> Variant {
-                if let Some(ref key) = attr_key {
-                    let mut attrs = match old {
-                        Variant::Attributes(a) => a.clone(),
-                        _ => Attributes::new(),
-                    };
-                    let prev = attrs.get(key.as_str()).cloned().unwrap_or(Variant::Color3(Color3::new(1.0, 1.0, 1.0)));
-                    attrs.insert(key.clone(), color_variant(&prev, c));
-                    Variant::Attributes(attrs)
-                } else {
-                    color_variant(old, c)
-                }
-            };
-            match out {
-                DialogOut::None => self.props.color_dialog = Some(d),
-                DialogOut::Changed(c) => {
-                    // Live sessions should not replicate every intermediate picker value.
-                    // Large Android selections likewise preview in the dialog only.
-                    // The OK branch commits the final color as one undoable edit.
-                    let defer_preview = self.live_session_open()
-                        || (cfg!(target_os = "android") && d.originals.len() > 128);
-                    if !defer_preview {
-                        for (r, old) in &d.originals {
-                            self.game.doc.set_prop_live(*r, ustr(&d.prop), make_val(old, c));
-                        }
-                        d.preview_applied = true;
-                    }
-                    self.props.color_dialog = Some(d);
-                }
-                DialogOut::Ok => {
-                    let label = match &attr_key {
-                        Some(k) => format!("Set Attribute {k}"),
-                        None => format!("Set {}", d.prop),
-                    };
-                    let prop_u = ustr(&d.prop);
-                    let mut changes: Vec<(Ref, rbx_dom_weak::Ustr, Option<Variant>, Variant)> = Vec::new();
-                    for (r, old) in &d.originals {
-                        let prev = if self.props.color_dialog_was_unset.contains(r) { None } else { Some(old.clone()) };
-                        if !d.preview_applied && !self.game.doc.dom.get_by_ref(*r)
-                            .is_some_and(|inst| inst.properties.get(&prop_u) == prev.as_ref()) {
-                            self.warn("Color target changed or was deleted while the picker was open; skipped.");
-                            continue;
-                        }
-                        changes.push((*r, prop_u, prev, make_val(old, d.rgb)));
-                        if attr_key.is_none()
-                            && d.prop == "Color"
-                            && self.game.doc.class_of(*r).is_some_and(|c| doc::is_a(&c, "BasePart"))
-                        {
-                            if let Some(old_bc) = self.game.doc.dom.get_by_ref(*r).and_then(|i| i.properties.get(&ustr("BrickColor")).cloned()) {
-                                changes.push((*r, ustr("BrickColor"), Some(old_bc), Variant::BrickColor(nearest_brick(d.rgb))));
-                            }
-                        }
-                    }
-                    for (r, n, _, v) in &changes {
-                        self.game.doc.set_prop_live(*r, *n, v.clone());
-                    }
-                    self.game.doc.record_props(&label, changes);
-                    self.props.color_dialog_attr = None;
-                    self.props.color_dialog_was_unset.clear();
-                }
-                DialogOut::Cancel => {
-                    let prop_u = ustr(&d.prop);
-                    for (r, old) in d.originals.iter().filter(|_| d.preview_applied) {
-                        if self.props.color_dialog_was_unset.contains(r) {
-                            if let Some(inst) = self.game.doc.dom.get_by_ref_mut(*r) {
-                                inst.properties.remove(&prop_u);
-                                self.game.doc.mark_prop(*r, prop_u);
-                            }
-                        } else {
-                            self.game.doc.set_prop_live(*r, prop_u, old.clone());
-                        }
-                    }
-                    self.props.color_dialog_attr = None;
-                    self.props.color_dialog_was_unset.clear();
-                }
-            }
+        if !cfg!(target_os = "android") {
+            self.render_color_dialog(ctx);
         }
         if let Some(mut d) = self.props.color_seq_dialog.take() {
             use crate::sequence_editors::{color_sequence_dialog_ui, ColorSeqOut};
