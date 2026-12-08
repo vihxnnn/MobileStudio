@@ -132,6 +132,7 @@ public class RustudioActivity extends NativeActivity {
     static native void nativeOnSafDocumentCreated(String uri);
     static native void nativeOnSafDocumentOpened(String uri);
     static native void nativeOnNetworkChanged();
+    static native void nativeOnAppClosed();
 
     private void applyDarkFullscreenWindow() {
         Window w = getWindow();
@@ -1351,6 +1352,7 @@ public class RustudioActivity extends NativeActivity {
         }
         unregisterDiscordNetworkCallback();
         if (isFinishing()) {
+            nativeOnAppClosed();
             setDiscordPresenceServiceActive(false);
         }
         super.onDestroy();
@@ -1656,6 +1658,8 @@ public class RustudioActivity extends NativeActivity {
                 if (imm == null) {
                     return;
                 }
+                // Duplicate native requests must not restart the input connection.
+                if (imeOpen == open && (!open || imeView.hasFocus())) return;
                 imeOpen = open;
                 if (open) {
                     releaseHardwareMouseCapture(false);

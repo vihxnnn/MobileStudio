@@ -25,6 +25,7 @@ android:
       # 24/7 Discord Rich Presence background keepalive Foreground Service.
       - name: android.permission.FOREGROUND_SERVICE
       - name: android.permission.FOREGROUND_SERVICE_DATA_SYNC
+      - name: android.permission.WAKE_LOCK
       # HapticService:SetMotor / HapticEffect:Play through Vibrator.
       - name: android.permission.VIBRATE
       # ActivityManager.moveTaskToFront: a place opened from a file manager

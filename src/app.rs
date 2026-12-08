@@ -4319,6 +4319,9 @@ impl Editor {
             if self.game.doc.dom.get_by_ref(r).is_none() {
                 continue;
             }
+            if cfg!(target_os = "android") && self.game.play.is_none() {
+                self.set_script_maximized(Some(r));
+            }
             let tab = Tab::Script(r);
             if let Some(w) = panels.popped.iter_mut().find(|w| w.dock.find_tab(&tab).is_some()) {
                 if let Some(at) = w.dock.find_tab(&tab) {

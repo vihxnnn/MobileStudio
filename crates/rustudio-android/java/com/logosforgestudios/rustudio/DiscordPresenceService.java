@@ -13,6 +13,7 @@ import android.net.Network;
 import android.net.NetworkCapabilities;
 import android.os.Build;
 import android.os.IBinder;
+import android.os.PowerManager;
 import android.os.SystemClock;
 import android.util.Log;
 
@@ -40,6 +41,7 @@ public class DiscordPresenceService extends Service {
     private static volatile boolean foregroundActive = false;
     public static boolean isForegroundActive() { return foregroundActive; }
 
+    private PowerManager.WakeLock presenceWakeLock;
     private ConnectivityManager connectivityManager = null;
     private ConnectivityManager.NetworkCallback networkCallback = null;
     private volatile boolean hadInitialNetwork = false;
@@ -66,6 +68,14 @@ public class DiscordPresenceService extends Service {
             return START_NOT_STICKY;
         }
         return START_NOT_STICKY;
+    }
+
+    @Override
+    public void onTaskRemoved(Intent rootIntent) {
+        try { RustudioActivity.nativeOnAppClosed(); } catch (Throwable ignored) {}
+        stopForegroundSafe();
+        stopSelf();
+        super.onTaskRemoved(rootIntent);
     }
 
     @Override
@@ -161,6 +171,18 @@ public class DiscordPresenceService extends Service {
                 startForeground(NOTIFICATION_ID, notification);
             }
             foregroundActive = true;
+            // Keep the SDK callback worker scheduled when the screen is off.
+            // Released whenever presence is disabled or the service stops.
+            try {
+                if (presenceWakeLock == null) {
+                    PowerManager pm = (PowerManager) getSystemService(POWER_SERVICE);
+                    if (pm != null) {
+                        presenceWakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "MobileStudio:DiscordPresence");
+                        presenceWakeLock.setReferenceCounted(false);
+                    }
+                }
+                if (presenceWakeLock != null && !presenceWakeLock.isHeld()) presenceWakeLock.acquire();
+            } catch (Throwable t) { Log.w(TAG, "Discord wake lock unavailable", t); }
             return true;
         } catch (Throwable t) {
             foregroundActive = false;
@@ -171,6 +193,10 @@ public class DiscordPresenceService extends Service {
 
     private void stopForegroundSafe() {
         foregroundActive = false;
+        try {
+            if (presenceWakeLock != null && presenceWakeLock.isHeld()) presenceWakeLock.release();
+        } catch (Throwable ignored) {}
+        presenceWakeLock = null;
         try {
             stopForeground(STOP_FOREGROUND_REMOVE);
         } catch (Throwable ignored) {

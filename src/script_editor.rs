@@ -1379,12 +1379,29 @@ impl Editor {
     /// a fullscreen `CentralPanel` in `src/app.rs`). Returns `true` if a
     /// maximized script was rendered.
     pub fn maximized_script_ui(&mut self, ui: &mut egui::Ui) -> bool {
-        let Some(r) = self.maximized_script() else {
+        let Some(mut r) = self.maximized_script() else {
             if self.game.play.is_none() {
                 self.scripts.maximized = None;
             }
             return false;
         };
+        if cfg!(target_os = "android") {
+            let docs = crate::plugin_host::script_docs::docs();
+            if docs.len() > 1 {
+                egui::ScrollArea::horizontal().id_salt("mobile_fullscreen_script_tabs").show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        for doc in docs {
+                            if self.game.doc.dom.get_by_ref(doc.script).is_none() { continue; }
+                            if ui.selectable_label(r == doc.script, self.script_title(doc.script)).clicked() {
+                                r = doc.script;
+                            }
+                        }
+                    });
+                });
+                self.scripts.maximized = Some(r);
+                crate::plugin_host::script_docs::set_active(Some(r));
+            }
+        }
         self.script_tab_ui(ui, r);
         true
     }
@@ -1675,9 +1692,10 @@ impl Editor {
             .fill(pal.bar)
             .inner_margin(egui::Margin::symmetric(8, 4))
             .show(ui, |ui| {
-        ui.horizontal(|ui| {
+        ui.vertical(|ui| {
+            ui.horizontal(|ui| {
             icons::class_icon(ui, &class, 16.0);
-            ui.label(RichText::new(&full_name).strong().color(pal.text));
+            ui.add(egui::Label::new(RichText::new(&full_name).strong().color(pal.text)).truncate()).on_hover_text(&full_name);
             ui.label(
                 RichText::new(format!("{} lines", buf.text.lines().count().max(1)))
                     .small()
@@ -1685,7 +1703,7 @@ impl Editor {
             );
             match &buf.error {
                 Some((_, msg)) => {
-                    ui.label(RichText::new(format!("⚠ {msg}")).color(pal.danger));
+                    ui.label(RichText::new("⚠ Syntax error").color(pal.danger)).on_hover_text(msg);
                 }
                 None => {
                     let color = pal.success;
@@ -1699,14 +1717,16 @@ impl Editor {
                 ui.label(RichText::new(toast_msg).small().strong().color(col));
             }
 
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            });
+            egui::ScrollArea::horizontal().id_salt(("script_top_controls", r)).show(ui, |ui| {
+            ui.horizontal(|ui| {
                 // Keep buttons clear of rounded phone corners / nav bar edge.
                 if cfg!(target_os = "android") {
-                    ui.add_space(16.0);
+                    ui.add_space(2.0);
                 }
                 ui.spacing_mut().item_spacing.x = 8.0;
                 ui.spacing_mut().button_padding = egui::vec2(12.0, 6.0);
-                let btn_h = if cfg!(target_os = "android") { 34.0 } else { 26.0 };
+                let btn_h = if cfg!(target_os = "android") { 28.0 } else { 26.0 };
                 let max_btn = if is_maximized {
                     egui::Button::new(RichText::new("⤡ Exit").size(13.0).strong().color(pal.text_on_accent))
                         .fill(pal.accent)
@@ -1812,6 +1832,7 @@ impl Editor {
                     }
                 }
 
+            });
             });
         });
         });
