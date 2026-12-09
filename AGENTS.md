@@ -1,6 +1,6 @@
 # AGENTS.md
 
-Notes for coding agents (and people) working on rustudio. The README covers
+Notes for coding agents (and people) working on mobilestudio. The README covers
 what the project is; this is how to find your way around and check your work.
 
 ## Build and test
