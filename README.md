@@ -23,7 +23,7 @@ A Fork of [Rustudio](https://github.com/Goydevv/Rustudio-Android) by Goydevv
 
 ## Features
 
-- **Android Mobile UI (`com.logosforgestudios.mobilestudio`):** Native Vulkan/GLES3 mobile build with touch-friendly floating collapsible panels for Explorer, Properties, Output, and Toolbox.
+- **Android Mobile UI (`com.vihxnnn.mobilestudio`):** Native Vulkan/GLES3 mobile build with touch-friendly floating collapsible panels for Explorer, Properties, Output, and Toolbox.
 - **Touch Controls:** Edit-mode virtual joystick, touch-look camera controls, and pinch-to-zoom gestures with clean multi-touch isolation so UI panels never leak into 3D navigation.
 - **Graphics & Performance:** Full user-controlled graphics settings with native Vulkan 1.1+ and OpenGL ES 3.0+ backends, tile-memory optimized render passes, SSAO, shadows, and a live performance overlay (see [docs/ANDROID.md](docs/ANDROID.md)).
 - **Editor:** Explorer, Properties, Output, script tabs, move/scale/rotate tools with drag duplication and selection rotation, pop-out panels, terrain brushes, threaded generation, and undo/redo.
@@ -60,14 +60,14 @@ rustup target add aarch64-linux-android
 cargo install xbuild
 
 # Build release APK
-CARGO_PROFILE_RELEASE_LTO=thin x build -p rustudio-android --platform android --arch arm64 --format apk --release
+CARGO_PROFILE_RELEASE_LTO=thin x build -p mobilestudio --platform android --arch arm64 --format apk --release
 ```
 
 xbuild builds `arm64` and `x64` only. The 32-bit libraries (`armeabi-v7a`, `x86`) are built with the NDK directly and added to that APK:
 
 ```bash
 export ANDROID_NDK_HOME=/path/to/android-ndk
-APK=target/x/release/android/rustudio-android.apk tools/android/build-32bit.sh armeabi-v7a x86
+APK=target/x/release/android/mobilestudio.apk tools/android/build-32bit.sh armeabi-v7a x86
 ```
 
 The script writes `librustudio_android.so` for each ABI under `target/android-32bit/<abi>/` and, with `APK` set, a `*-multiabi-unsigned.apk` that still has to be zip-aligned and signed ([docs/ANDROID.md](docs/ANDROID.md)).
