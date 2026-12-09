@@ -13,7 +13,7 @@ Roblox places, press Play and run them with real Luau, physics, characters,
 touch controls, and GUIs, directly on your Android device.
 
 
-A Fork of Rustudio by Goydevv
+A Fork of [Rustudio](https://github/Goydevv/Rustudio-Android) by Goydevv
 
 ![Editing a place in MobileStudio on Android](docs/images/android-editor.jpg)
 
