@@ -1,5 +1,5 @@
 #!/bin/sh
-# Install rustudio for the current user on Linux: uses a bundled binary or builds,
+# Install MobileStudio for the current user on Linux: uses a bundled binary or builds,
 # then adds it to your PATH, your app launcher and your icon theme.
 #
 #   ./install.sh               install bundle (or build source) into ~/.local
@@ -47,7 +47,7 @@ case "$prefix" in
 '*) echo "unsupported character in installation prefix" >&2; exit 1 ;;
 esac
 bindir="$prefix/bin"
-libdir="$prefix/lib/rustudio"
+libdir="$prefix/lib/mobilestudio"
 appdir="$prefix/share/applications"
 icondir="$prefix/share/icons/hicolor"
 sizes="16 24 32 48 64 128 256 512"
@@ -63,13 +63,13 @@ refresh() {
 }
 
 if [ "$uninstall" = 1 ]; then
-    rm -f "$bindir/rustudio" "$appdir/rustudio.desktop"
-    rm -f "$libdir/rustudio" "$libdir/api-dump.json"
+    rm -f "$bindir/mobilestudio" "$appdir/mobilestudio.desktop"
+    rm -f "$libdir/mobilestudio" "$libdir/api-dump.json"
     rmdir "$libdir" 2>/dev/null || true
-    for s in $sizes; do rm -f "$icondir/${s}x${s}/apps/rustudio.png"; done
-    rm -f "$icondir/scalable/apps/rustudio.svg"
+    for s in $sizes; do rm -f "$icondir/${s}x${s}/apps/mobilestudio.png"; done
+    rm -f "$icondir/scalable/apps/mobilestudio.svg"
     refresh
-    echo "rustudio uninstalled from $prefix"
+    echo "MobileStudio uninstalled from $prefix"
     exit 0
 fi
 
@@ -98,38 +98,38 @@ fi
 # The binary and the API dump it reads at runtime live together, so the
 # install keeps working after this folder is moved or deleted.
 mkdir -p "$bindir" "$libdir" "$appdir"
-install -m 755 "$bin" "$libdir/rustudio.new"
-mv -f "$libdir/rustudio.new" "$libdir/rustudio"
+install -m 755 "$bin" "$libdir/mobilestudio.new"
+mv -f "$libdir/mobilestudio.new" "$libdir/mobilestudio"
 install -m 644 "$repo/api-dump.json" "$libdir/api-dump.json"
 
-cat > "$bindir/rustudio" <<EOF
+cat > "$bindir/mobilestudio" <<EOF
 #!/bin/sh
-# Installed by rustudio's install.sh; ./install.sh --uninstall removes it.
+# Installed by MobileStudio's install.sh; ./install.sh --uninstall removes it.
 : "\${RUSTUDIO_API_DUMP:=$libdir/api-dump.json}"
 export RUSTUDIO_API_DUMP
-exec "$libdir/rustudio" "\$@"
+exec "$libdir/mobilestudio" "\$@"
 EOF
-chmod 755 "$bindir/rustudio"
+chmod 755 "$bindir/mobilestudio"
 
 for s in $sizes; do
-    install -D -m 644 "$repo/assets/icons/rustudio-$s.png" "$icondir/${s}x${s}/apps/rustudio.png"
+    install -D -m 644 "$repo/assets/icons/rustudio-$s.png" "$icondir/${s}x${s}/apps/mobilestudio.png"
 done
-install -D -m 644 "$repo/assets/icons/rustudio.svg" "$icondir/scalable/apps/rustudio.svg"
+install -D -m 644 "$repo/assets/icons/rustudio.svg" "$icondir/scalable/apps/mobilestudio.svg"
 
 # Point the launcher at the full path, so it works even when $bindir
 # isn't on the desktop session's PATH.
 while IFS= read -r line; do
     case "$line" in
-        Exec=rustudio*) printf 'Exec="%s/rustudio"%s\n' "$bindir" "${line#Exec=rustudio}" ;;
+        Exec=rustudio*) printf 'Exec="%s/mobilestudio"%s\n' "$bindir" "${line#Exec=rustudio}" ;;
         *) printf '%s\n' "$line" ;;
     esac
-done < "$repo/assets/linux/rustudio.desktop" > "$appdir/rustudio.desktop"
-chmod 644 "$appdir/rustudio.desktop"
+done < "$repo/assets/linux/rustudio.desktop" > "$appdir/mobilestudio.desktop"
+chmod 644 "$appdir/mobilestudio.desktop"
 
 refresh
 
-echo "rustudio installed to $prefix"
+echo "MobileStudio installed to $prefix"
 case ":$PATH:" in
-    *":$bindir:"*) echo "run it from your app launcher, or type: rustudio" ;;
-    *) echo "run it from your app launcher, or add $bindir to your PATH to type: rustudio" ;;
+    *":$bindir:"*) echo "run it from your app launcher, or type: mobilestudio" ;;
+    *) echo "run it from your app launcher, or add $bindir to your PATH to type: mobilestudio" ;;
 esac

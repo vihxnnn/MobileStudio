@@ -1,10 +1,10 @@
 [Desktop Entry]
 Type=Application
-Name=rustudio
+Name=MobileStudio
 GenericName=Roblox Studio
 Comment=Edit and play Roblox places natively
 Exec=rustudio %f
-Icon=rustudio
+Icon=mobilestudio
 Terminal=false
 Categories=Development;IDE;
 Keywords=roblox;studio;luau;rbxl;rbxm;
