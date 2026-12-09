@@ -18,7 +18,7 @@
 //! `AndroidApp` doesn't give out (`activity_as_ptr` is the Java `Activity`
 //! reference, a JNI handle: reading it as the struct was the first APK's
 //! crash at start). The library's entry point has it: manifest.yaml names
-//! `rustudio_on_create` (crates/rustudio-android) as the activity's
+//! `rustudio_on_create` (crates/mobilestudio-android) as the activity's
 //! `android.app.func_name`, and that calls the glue's
 //! `ANativeActivity_onCreate` and then [`hook`].
 

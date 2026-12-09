@@ -20,7 +20,7 @@ fallback and callback-registration probes. Do not manipulate other slots.
 
 ## Login-session routes
 
-All requests in crates/rustudio-account/src/web_social.rs use Session, never
+All requests in crates/mobilestudio-account/src/web_social.rs use Session, never
 Open Cloud. Explicit read-route enum; no arbitrary authenticated URL input.
 POST batch reads use the existing session CSRF handling.
 

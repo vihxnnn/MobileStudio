@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Generates crates/rustudio-core/src/api_stubs.rs from api-dump.json: every member a game script
+"""Generates crates/mobilestudio-core/src/api_stubs.rs from api-dump.json: every member a game script
 may reach (Security None; properties by their read security) with a typed
 default, so a member rustudio doesn't implement yet still exists — reads give
 the default, writes are kept, calls return the typed empty value, events are
@@ -10,7 +10,7 @@ Left out: members tagged NotScriptable, and the classes only plugins or
 Studio itself reach (names containing Plugin or Studio, and the editor
 services below).
 
-    python3 tools/gen_stubs.py            # rewrites crates/rustudio-core/src/api_stubs.rs
+    python3 tools/gen_stubs.py            # rewrites crates/mobilestudio-core/src/api_stubs.rs
 """
 import json
 import os

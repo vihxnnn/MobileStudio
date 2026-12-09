@@ -1,7 +1,7 @@
 [workspace]
 # The root package is a member by itself (Cargo adds it); listing it as "."
 # as well makes xbuild refuse the workspace ("Did not expect a [workspace]").
-members = ["crates/rustudio-profiler-ui", "crates/rustudio-core", "crates/rustudio-physics", "crates/rustudio-render", "crates/rustudio-engine", "crates/rustudio-player", "crates/rustudio-account", "crates/rustudio-net", "crates/rustudio-android"]
+members = ["crates/mobilestudio-profiler-ui", "crates/mobilestudio-core", "crates/mobilestudio-physics", "crates/mobilestudio-render", "crates/mobilestudio-engine", "crates/mobilestudio-player", "crates/mobilestudio-account", "crates/mobilestudio-net", "crates/mobilestudio-android"]
 resolver = "2"
 
 [workspace.package]
@@ -18,7 +18,7 @@ license.workspace = true
 default-run = "rustudio"
 
 # The app is a library (src/lib.rs) with two front ends: the desktop binary
-# (src/main.rs) and the Android cdylib (crates/rustudio-android), which is
+# (src/main.rs) and the Android cdylib (crates/mobilestudio-android), which is
 # what xbuild packages into the APK. No doctests: the `///` comments quote
 # Luau and shell, not Rust.
 [lib]
@@ -32,14 +32,14 @@ path = "src/main.rs"
 
 [dependencies]
 log = "0.4"
-rustudio-account = { path = "crates/rustudio-account" }
-rustudio-core = { path = "crates/rustudio-core" }
-rustudio-physics = { path = "crates/rustudio-physics" }
-rustudio-render = { path = "crates/rustudio-render" }
-rustudio-engine = { path = "crates/rustudio-engine" }
-rustudio-player = { path = "crates/rustudio-player" }
-rustudio-profiler-ui = { path = "crates/rustudio-profiler-ui" }
-rustudio-net = { path = "crates/rustudio-net" }
+rustudio-account = { path = "crates/mobilestudio-account" }
+rustudio-core = { path = "crates/mobilestudio-core" }
+rustudio-physics = { path = "crates/mobilestudio-physics" }
+rustudio-render = { path = "crates/mobilestudio-render" }
+rustudio-engine = { path = "crates/mobilestudio-engine" }
+rustudio-player = { path = "crates/mobilestudio-player" }
+rustudio-profiler-ui = { path = "crates/mobilestudio-profiler-ui" }
+rustudio-net = { path = "crates/mobilestudio-net" }
 libc = "0.2"
 eframe = { version = "0.36", default-features = false, features = ["wgpu", "wayland", "x11", "default_fonts", "links"] }
 winit = { version = "0.30", default-features = false }
@@ -71,7 +71,7 @@ rustc-hash = "2"
 ureq = "3"
 # HttpService:CreateWebStreamClient (WebSocket type). Mozilla's roots too:
 # Android's CA store is one rustls-native-certs can't read (as
-# crates/rustudio-account), which would leave wss:// with no roots.
+# crates/mobilestudio-account), which would leave wss:// with no roots.
 tungstenite = { version = "0.30", features = ["rustls-tls-native-roots", "rustls-tls-webpki-roots"] }
 zstd = "0.13"
 sha2 = "0.10"

@@ -4,7 +4,7 @@
 //! Play / Pause / Stop on the left, the ribbon tabs in the middle, the
 //! account at the right) and the ribbon tabs (Home, Model, Avatar, UI,
 //! Script, Plugins). What rustudio can't do yet is shown disabled, never
-//! left out or faked. Names and icons are rustudio's own (Tabler, crates/rustudio-engine/src/ti.rs).
+//! left out or faked. Names and icons are rustudio's own (Tabler, crates/mobilestudio-engine/src/ti.rs).
 //!
 //! This file: the state and the menus' contents; studio_actions.rs: what
 //! each item does; studio_ribbon.rs: the top row and the ribbon.

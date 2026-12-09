@@ -1,5 +1,5 @@
 //! Data files shipped inside the APK (`assets/`, listed under `assets:` in
-//! crates/rustudio-android/manifest.yaml). The desktop build finds
+//! crates/mobilestudio-android/manifest.yaml). The desktop build finds
 //! `api-dump.json` next to its executable (`paths::resource`); here it is
 //! copied out of the APK into the app's files folder once per APK version,
 //! and `paths::resource` looks there.

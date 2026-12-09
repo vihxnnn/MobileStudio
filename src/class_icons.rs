@@ -1,5 +1,5 @@
 //! One icon per class for the Explorer, Insert Object and Properties: a
-//! Tabler glyph (crates/rustudio-engine/src/ti.rs) chosen for what the class is, coloured by its
+//! Tabler glyph (crates/mobilestudio-engine/src/ti.rs) chosen for what the class is, coloured by its
 //! family (parts grey-blue, scripts by kind, GUI pink, values violet, lights
 //! amber, sound blue, physics teal...). Classes without their own entry take
 //! their family's glyph through the class hierarchy (`doc::is_a`).

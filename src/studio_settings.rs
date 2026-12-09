@@ -8,7 +8,7 @@
 //! labels, order and defaults are generated into studio_settings_schema.rs.
 //!
 //! One store for the process: the dialog edits it, settings().Studio and
-//! friends read and write it from Luau (crates/rustudio-engine/src/domains/services.rs), and the
+//! friends read and write it from Luau (crates/mobilestudio-engine/src/domains/services.rs), and the
 //! editor reads the wired ones where it used fixed numbers before (camera
 //! speeds, selection / hover outline, script editor and Output fonts and
 //! colours, script timeout, soft snap margin, physics sleep, main volume…).
@@ -298,13 +298,13 @@ pub fn init(persist: bool) {
 
 /// The hooks the code below studio reads this store through, installed once:
 /// the engine's settings() store and ScriptTimeoutLength
-/// (crates/rustudio-engine/src/domains/settings_host.rs) and the flag reader physics and Play use
+/// (crates/mobilestudio-engine/src/domains/settings_host.rs) and the flag reader physics and Play use
 /// (`rustudio_settings::studio_flag`). Every start-up path that builds a
 /// runtime calls this (through `init`; `#[cfg(test)]` code that builds one
 /// without the app's start-up calls it too).
 pub fn install_hooks() {
     // The engine's view of the store (settings() items and the runtime's
-    // ScriptTimeoutLength, crates/rustudio-engine/src/domains/settings_host.rs): this is that hook.
+    // ScriptTimeoutLength, crates/mobilestudio-engine/src/domains/settings_host.rs): this is that hook.
     rustudio_engine::runtime::domains::settings_host::install(&HOST);
     // Physics and Play read Studio Settings from below the engine crate
     // through rustudio_settings (core): this is that reader.
@@ -2582,7 +2582,7 @@ pub fn lua_set(class: &str, key: &str, value: &mlua::Value) -> mlua::Result<Opti
     Ok(Some(changed))
 }
 
-/// The store as the engine sees it (crates/rustudio-engine/src/domains/settings_host.rs): the hook
+/// The store as the engine sees it (crates/mobilestudio-engine/src/domains/settings_host.rs): the hook
 /// `init` installs, for the settings() items the `services` domain answers
 /// and the runtime's ScriptTimeoutLength. One for the process.
 struct Host;

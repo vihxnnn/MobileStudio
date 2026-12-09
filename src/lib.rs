@@ -16,7 +16,7 @@
 //! the boundary this crate sits on top of.
 //!
 //! `src/main.rs` is the GUI entry point and calls [`run`]; the Android
-//! `cdylib` (crates/rustudio-android, the library `NativeActivity` loads)
+//! `cdylib` (crates/mobilestudio-android, the library `NativeActivity` loads)
 //! calls [`android::run`] from its `android_main` instead. What only one
 //! kind of system has is behind `#[cfg(target_os = "android")]` /
 //! `#[cfg(not(target_os = "android"))]`.
@@ -836,7 +836,7 @@ pub fn run() -> eframe::Result<()> {
         }
     }
     // `--solver-ticks SCENE.json [--out FILE]`: one compiled physics scene
-    // stepped tick by tick, every body's state printed (crates/rustudio-physics/src/solver_ticks.rs).
+    // stepped tick by tick, every body's state printed (crates/mobilestudio-physics/src/solver_ticks.rs).
     if let Some(i) = argv.iter().position(|a| a == "--solver-ticks") {
         let scene = argv.get(i + 1).cloned().unwrap_or_default();
         let out = argv.iter().position(|a| a == "--out").and_then(|j| argv.get(j + 1)).map(|s| s.as_str());
@@ -1386,7 +1386,7 @@ pub fn run() -> eframe::Result<()> {
         demo = true;
     }
 
-    // --fixed-dt: simulated clocks from here (crates/rustudio-core/src/sim_clock.rs).
+    // --fixed-dt: simulated clocks from here (crates/mobilestudio-core/src/sim_clock.rs).
     if let Some(dt) = fixed_dt {
         rustudio_core::sim_clock::enable(dt);
     }
@@ -1457,7 +1457,7 @@ pub fn run() -> eframe::Result<()> {
     // Studio Settings: the user's for plain runs (src/studio_settings.rs).
     studio_settings::init(layout_store::enabled(&harness));
     // rustudio's own options: likewise only for runs a person drives, never
-    // under RUSTUDIO_DETERMINISTIC (crates/rustudio-core/src/rustudio_settings.rs).
+    // under RUSTUDIO_DETERMINISTIC (crates/mobilestudio-core/src/rustudio_settings.rs).
     rustudio_core::rustudio_settings::init(layout_store::enabled(&harness));
     // (a --profile-capture run keeps the settings it chose)
     if harness.run.profile.is_none() {

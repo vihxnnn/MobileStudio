@@ -1,5 +1,5 @@
 //! Plugin:ImportFbxAnimation(rig, isR15): the picked FBX file's animation
-//! (crates/rustudio-core/src/fbx_anim.rs) as a KeyframeSequence, as Studio 0.747 makes it
+//! (crates/mobilestudio-core/src/fbx_anim.rs) as a KeyframeSequence, as Studio 0.747 makes it
 //! (measured: captures/fbxanim-studio.txt, studio_fbxanim.py). The dialog,
 //! its "No file selected" cancel and the yield are api_studio_service.rs's.
 //!

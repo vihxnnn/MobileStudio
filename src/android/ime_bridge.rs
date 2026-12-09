@@ -204,7 +204,7 @@ fn push_op(op: ImeOp) {
     }
 }
 
-/// Raw JNI bridge called from `crates/rustudio-android/src/lib.rs`.
+/// Raw JNI bridge called from `crates/mobilestudio-android/src/lib.rs`.
 ///
 /// # Safety
 /// Must be called by the JVM with valid `JNIEnv*` and `jstring`.

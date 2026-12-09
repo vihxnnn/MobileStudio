@@ -1,7 +1,7 @@
 # Engine gaps (measured)
 
 What real games touch that rustudio doesn't implement, counted by the gap
-telemetry (`RUSTUDIO_GAPS=FILE`, crates/rustudio-core/src/telemetry.rs) while playing the
+telemetry (`RUSTUDIO_GAPS=FILE`, crates/mobilestudio-core/src/telemetry.rs) while playing the
 fidelity corpus: **Place A** (lobby, START GAME, 60 s of a Map 1 match with
 walking and firing), the **demo** scene and the **control** place (Play,
 walking, jumping, clicking). Every member is checked against Studio's own API
@@ -22,7 +22,7 @@ Gap kinds:
 Were silent stubs (AddVertex returned 0, Size (0, 0), ReadPixelsBuffer nil,
 `Content.fromObject` missing): Place A's WeaponModels / CamoFx / CamoLayers fell
 back inside their pcalls and every camo'd gun drew plain grey. Now
-(crates/rustudio-engine/src/editable.rs, a runtime submodule):
+(crates/mobilestudio-engine/src/editable.rs, a runtime submodule):
 
 - **Content** is a datatype (typeof "Content"; `SourceType`, `Uri`,
   `Object`): `Content.none`, `fromUri`, `fromAssetId`, `fromObject(EditableImage | EditableMesh)`.
@@ -61,7 +61,7 @@ InputBinding.UIButton and UIModifier were read and written but nothing
 acted on them (`write-ignored`): a game whose GuiButtons drive InputActions
 through a binding's UIButton got no Pressed / Released, so its buttons did
 nothing when clicked. Now Play sends each GuiButton's MouseButton1Down / Up
-to the input action system (crates/rustudio-engine/src/domains/gui_input.luau):
+to the input action system (crates/mobilestudio-engine/src/domains/gui_input.luau):
 a Bool action is held from the button's MouseButton1Down to its
 MouseButton1Up, as the Roblox docs describe ("a GuiButton press/release
 through the binding's UIButton property"). Estimates (the docs don't say):
@@ -143,10 +143,10 @@ engine's sources (build.rs) now covers both.
 
 ## Round 14: every script-reachable member exists
 
-**Stubs.** `tools/gen_stubs.py` writes `crates/rustudio-core/src/api_stubs.rs` from the dump:
+**Stubs.** `tools/gen_stubs.py` writes `crates/mobilestudio-core/src/api_stubs.rs` from the dump:
 4646 members a game script may reach (Security None; properties by read
 security), each with a typed default (`false`, `0`, `""`, `{}`, the enum's
-item 0, `Vector3.new()`…, a signal). `crates/rustudio-engine/src/stubs.rs` answers from it only
+item 0, `Vector3.new()`…, a signal). `crates/mobilestudio-engine/src/stubs.rs` answers from it only
 after the runtime's own lookups fail: reads give the default (or what a
 script wrote; read-only ones refuse with Studio's message), writes are kept
 per instance and fire Changed, calls return the typed empty value, events
@@ -211,7 +211,7 @@ Diagnosed with probes on both sides (round 13):
    (0 `ZHit` remotes). With no kills the player was downed at ~88 s, the
    session ended and its folder (with Round / RoundState) was deleted:
    that is the nil the probes read. **Fixed**: one shared table per Play
-   session (crates/rustudio-core/src/collision_groups.rs) used by both runtimes' queries and by
+   session (crates/mobilestudio-core/src/collision_groups.rs) used by both runtimes' queries and by
    the physics (rapier interaction groups; the character collides as its
    root part's group).
 2. **SetAttribute fired on an unchanged value** (2236 AttributeChanged for
@@ -240,7 +240,7 @@ Not API gaps but engine bugs the Place A match exposed (enemies never spawned):
 - **WorldRoot:GetPartsInPart compared bounding boxes**; Roblox tests the real
   shapes (Place A's headroom probes rely on it: a turned brush's or a terrain
   chunk's box covers far more than the part). Now exact: box vs box by
-  separating axes, box vs mesh triangles (crates/rustudio-physics/src/query_shapes.rs).
+  separating axes, box vs mesh triangles (crates/mobilestudio-physics/src/query_shapes.rs).
 - **A layout inside a Folder laid out nothing**: `gui_walk.rs` flattened a
   Folder's GuiObjects into its parent's children and looked for a
   UIListLayout / UIGridLayout / UIPageLayout among the parent's own
@@ -276,10 +276,10 @@ Not API gaps but engine bugs the Place A match exposed (enemies never spawned):
   property like any other: no event, so the camera and controls stayed on
   the old model (which the game then destroyed) and the rig stood in
   Workspace as an NPC, dead to input. Now the property's setter
-  (crates/rustudio-engine/src/runtime.rs `newindex_routed`, Play's server)
+  (crates/mobilestudio-engine/src/runtime.rs `newindex_routed`, Play's server)
   fires the old character's `CharacterRemoving` and `Changed` and hands
   the pair to the session, which makes the rig the character from where
-  it stands, facing where it faces (crates/rustudio-player/src/play.rs
+  it stands, facing where it faces (crates/mobilestudio-player/src/play.rs
   `adopt_character`): out of the NPCs, Studio's limb collisions on its
   standard parts, the controller on it, the server's `CharacterAdded`,
   the old model out of Workspace and destroyed after it (a respawn's
@@ -405,5 +405,5 @@ camera 75 → 100 with the 2° tolerance unchanged.
    mouse path stays). The soft keyboard over a game's TextBox:
    `OnScreenKeyboardVisible / Position / Size` in the game's
    coordinates and `TextBox.ReturnPressedFromOnScreenKeyboard`
-   (src/viewport.rs `keyboard_pan`, crates/rustudio-engine/src/runtime_ext.rs `device_prop`;
+   (src/viewport.rs `keyboard_pan`, crates/mobilestudio-engine/src/runtime_ext.rs `device_prop`;
    zero and never on a desktop, as in Studio).

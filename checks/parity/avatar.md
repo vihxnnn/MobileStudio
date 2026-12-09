@@ -7,7 +7,7 @@ hooks) with `avatar_props.rs`, `avatar_desc.rs`, `avatar_rig.rs`,
 (ApplyDescription, GetAppliedInstance, Wrap* methods) and
 `avatar_rules.luau` (Studio's GetValidationRules table).
 
-Ground truth: a offline Studio 0.744 (own instance, closed after), the strings and CoreScripts of `Studio` (`ExtraContent/scripts/CoreScripts/Modules/AvatarEditorPrompts`), and live read-only calls through the login session (the ignored test `probe_avatar_endpoint` in `crates/rustudio-account/src/avatar.rs`).
+Ground truth: a offline Studio 0.744 (own instance, closed after), the strings and CoreScripts of `Studio` (`ExtraContent/scripts/CoreScripts/Modules/AvatarEditorPrompts`), and live read-only calls through the login session (the ignored test `probe_avatar_endpoint` in `crates/mobilestudio-account/src/avatar.rs`).
 
 ## Coverage (`--api-coverage`, game-script members of this domain's classes)
 

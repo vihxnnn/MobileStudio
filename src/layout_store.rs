@@ -191,7 +191,7 @@ impl Harness {
 }
 
 impl Harness {
-    /// The in-game settings (crates/rustudio-core/src/game_settings.rs) are the user's: kept for
+    /// The in-game settings (crates/mobilestudio-core/src/game_settings.rs) are the user's: kept for
     /// any run a person plays in (`--play` / opening a Roblox place too),
     /// never for tests, benches, screenshots or scripted input.
     pub fn keeps_game_settings(&self) -> bool {

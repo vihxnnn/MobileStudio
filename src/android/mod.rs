@@ -1,11 +1,11 @@
 //! The Android app. `NativeActivity` loads `librustudio_android.so`
-//! (crates/rustudio-android), whose `android_main` calls [`run`] with the
+//! (crates/mobilestudio-android), whose `android_main` calls [`run`] with the
 //! `AndroidApp` handle android-activity made for it; everything after that
 //! is the same `RustudioApp` as on a desktop, in eframe's Android backend.
 //!
 //! What differs from a desktop and lives here:
 //!
-//! * The folders (crates/rustudio-core/src/android_dirs.rs, told to the core
+//! * The folders (crates/mobilestudio-core/src/android_dirs.rs, told to the core
 //!   crate by [`run`]): the app's own stand in for `~/.local/share` and
 //!   friends (`Context.getFilesDir()`, `getExternalFilesDir()`,
 //!   `getCacheDir()`), and `api-dump.json` is unpacked from the APK's
@@ -68,7 +68,7 @@ pub fn app() -> Option<&'static AndroidApp> {
     APP.get()
 }
 
-/// The app's folders (crates/rustudio-core/src/android_dirs.rs), told to the
+/// The app's folders (crates/mobilestudio-core/src/android_dirs.rs), told to the
 /// core crate by [`run`] before any path is read.
 pub use rustudio_core::android_dirs::{cache_dir, config_dir, data_dir, files_dir, pictures_dir, resource_dir, state_dir};
 

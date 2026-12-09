@@ -33,7 +33,7 @@
 
 use std::ffi::c_void;
 
-/// Called by the library's entry point (crates/rustudio-android) for every
+/// Called by the library's entry point (crates/mobilestudio-android) for every
 /// activity. True when `activity` is not the first of the process: it has
 /// been dealt with here and the entry point must not hand it to the glue.
 ///

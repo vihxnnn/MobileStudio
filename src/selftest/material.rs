@@ -159,9 +159,9 @@ impl SelfTest {
             }
             ok &= rustudio_render::render::material_reflectance(1088, reflectance) == 0.0;
         }
-        // (crates/rustudio-render/src/shader.wgsl;
+        // (crates/mobilestudio-render/src/shader.wgsl;
         // the same file the GPU pipeline compiles.)
-        let shader = include_str!("../../crates/rustudio-render/src/shader.wgsl");
+        let shader = include_str!("../../crates/mobilestudio-render/src/shader.wgsl");
         for law in [
             "mix(0.66, 1.0, (1.0 - alpha) * (1.0 - alpha))",
             "normal * (3.0 * (1.0 - eta))",

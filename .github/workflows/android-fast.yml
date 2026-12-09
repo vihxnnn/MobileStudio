@@ -40,7 +40,7 @@ jobs:
           if [ -n "${MOBILESTUDIO_DISCORD_APP_ID:-}" ]; then
             [[ "$MOBILESTUDIO_DISCORD_APP_ID" =~ ^[0-9]{17,20}$ ]] || { echo "Invalid Discord application ID"; exit 1; }
             python3 -c 'import os; assert 0 < int(os.environ["MOBILESTUDIO_DISCORD_APP_ID"]) < 2**64'
-            sed -i "s/1579421691728363603/$MOBILESTUDIO_DISCORD_APP_ID/g" src/discord_rpc.rs crates/rustudio-android/manifest.yaml .github/workflows/android-apk.yml
+            sed -i "s/1579421691728363603/$MOBILESTUDIO_DISCORD_APP_ID/g" src/discord_rpc.rs crates/mobilestudio-android/manifest.yaml .github/workflows/android-apk.yml
           fi
 
       - name: Set up JDK 17
@@ -90,10 +90,10 @@ jobs:
           D8="$ANDROID_HOME/build-tools/35.0.0/d8"
           mkdir -p /tmp/java-classes /tmp/dex-out
           javac --release 11 -classpath "$ANDROID_JAR" -d /tmp/java-classes \
-            crates/rustudio-android/java/com/logosforgestudios/rustudio/*.java
+            crates/mobilestudio-android/java/com/logosforgestudios/rustudio/*.java
           "$D8" --min-api 26 --lib "$ANDROID_JAR" --output /tmp/dex-out \
             /tmp/java-classes/com/logosforgestudios/rustudio/*.class
-          cp /tmp/dex-out/classes.dex crates/rustudio-android/classes.dex
+          cp /tmp/dex-out/classes.dex crates/mobilestudio-android/classes.dex
 
       - name: Build release APK for ${{ matrix.arch }}
         env:
@@ -132,7 +132,7 @@ jobs:
           if [ -n "${MOBILESTUDIO_DISCORD_APP_ID:-}" ]; then
             [[ "$MOBILESTUDIO_DISCORD_APP_ID" =~ ^[0-9]{17,20}$ ]] || { echo "Invalid Discord application ID"; exit 1; }
             python3 -c 'import os; assert 0 < int(os.environ["MOBILESTUDIO_DISCORD_APP_ID"]) < 2**64'
-            sed -i "s/1579421691728363603/$MOBILESTUDIO_DISCORD_APP_ID/g" src/discord_rpc.rs crates/rustudio-android/manifest.yaml .github/workflows/android-apk.yml
+            sed -i "s/1579421691728363603/$MOBILESTUDIO_DISCORD_APP_ID/g" src/discord_rpc.rs crates/mobilestudio-android/manifest.yaml .github/workflows/android-apk.yml
           fi
 
       - name: Set up JDK 17
@@ -164,13 +164,13 @@ jobs:
             SDK_REPO="${DISCORD_SDK_REPOSITORY}"
             [[ "$SDK_REPO" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]] || { echo "Invalid SDK repository name"; exit 1; }
             git -c http.userAgent="rustudio-ci" clone --depth 1 "https://x-access-token:${DISCORD_SDK_TOKEN}@github.com/${SDK_REPO}.git" /tmp/discord-sdk
-            mkdir -p crates/rustudio-android/discord_sdk
-            cp -r /tmp/discord-sdk/arm64-v8a /tmp/discord-sdk/*.jar crates/rustudio-android/discord_sdk/
+            mkdir -p crates/mobilestudio-android/discord_sdk
+            cp -r /tmp/discord-sdk/arm64-v8a /tmp/discord-sdk/*.jar crates/mobilestudio-android/discord_sdk/
             rm -rf /tmp/discord-sdk
             for abi in arm64-v8a; do
-              test -s "crates/rustudio-android/discord_sdk/$abi/libdiscord_partner_sdk.so"
+              test -s "crates/mobilestudio-android/discord_sdk/$abi/libdiscord_partner_sdk.so"
             done
-            test -s crates/rustudio-android/discord_sdk/discord_partner_sdk.jar
+            test -s crates/mobilestudio-android/discord_sdk/discord_partner_sdk.jar
             echo "Discord Social SDK files verified (runtime ABI compatibility not tested)"
           else
             if [ -n "${MOBILESTUDIO_DISCORD_APP_ID:-}" ]; then
@@ -186,12 +186,12 @@ jobs:
           D8="$ANDROID_HOME/build-tools/35.0.0/d8"
           mkdir -p /tmp/java-classes /tmp/dex-out /tmp/androidx-deps dist/dex
           javac --release 11 -classpath "$ANDROID_JAR" -d /tmp/java-classes \
-            crates/rustudio-android/java/com/logosforgestudios/rustudio/*.java
+            crates/mobilestudio-android/java/com/logosforgestudios/rustudio/*.java
           DISCORD_JARS=()
-          if [ -f crates/rustudio-android/discord_sdk/discord_partner_sdk.jar ]; then
-            DISCORD_JARS+=(crates/rustudio-android/discord_sdk/discord_partner_sdk.jar)
-            if [ -f crates/rustudio-android/discord_sdk/libwebrtc.jar ]; then
-              DISCORD_JARS+=(crates/rustudio-android/discord_sdk/libwebrtc.jar)
+          if [ -f crates/mobilestudio-android/discord_sdk/discord_partner_sdk.jar ]; then
+            DISCORD_JARS+=(crates/mobilestudio-android/discord_sdk/discord_partner_sdk.jar)
+            if [ -f crates/mobilestudio-android/discord_sdk/libwebrtc.jar ]; then
+              DISCORD_JARS+=(crates/mobilestudio-android/discord_sdk/libwebrtc.jar)
             fi
             # Download AndroidX Browser (Custom Tabs) + Core transitive deps required by
             # com.discord.socialsdk.AuthenticationActivity and ForegroundService.
@@ -349,7 +349,7 @@ jobs:
 
               # Bundle Discord Social SDK native libraries (compressed with extractNativeLibs="true")
               for abi in ("arm64-v8a",):
-                  so_src = pathlib.Path(f"crates/rustudio-android/discord_sdk/{abi}/libdiscord_partner_sdk.so")
+                  so_src = pathlib.Path(f"crates/mobilestudio-android/discord_sdk/{abi}/libdiscord_partner_sdk.so")
                   dst_name = f"lib/{abi}/libdiscord_partner_sdk.so"
                   if so_src.is_file() and dst_name not in written:
                       zi = zipfile.ZipInfo(dst_name, date_time=(2026, 1, 1, 0, 0, 0))

@@ -22,7 +22,7 @@
 //!   "loadPlugin … / Running plugin …"); plugins load when a place opens
 //!   (F3), not at the Start Page.
 //!
-//! rustudio's root is `<data>/rustudio` (crates/rustudio-core/src/paths.rs): `Plugins/` (unless
+//! rustudio's root is `<data>/rustudio` (crates/mobilestudio-core/src/paths.rs): `Plugins/` (unless
 //! Studio Settings > Plugins Dir points elsewhere) and `<userId>/InstalledPlugins/`.
 
 pub mod cli;

@@ -16,6 +16,6 @@ checks/**/dosdevices/
 checks/**/waxley-data/
 
 # Prebuilt Android libraries fetched by tools/android/fetch-turnip.sh
-crates/rustudio-android/libs/**/*.so
+crates/mobilestudio-android/libs/**/*.so
 # Optional proprietary Discord Social SDK (fetched privately in CI)
-crates/rustudio-android/discord_sdk/
+crates/mobilestudio-android/discord_sdk/

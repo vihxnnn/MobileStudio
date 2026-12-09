@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # The Mesa Vulkan drivers — Turnip for Adreno, PanVK for Mali — and
 # libadrenotools, into the Android APK's lib/arm64-v8a
-# (crates/rustudio-android/libs/arm64-v8a/, which manifest.yaml lists as
+# (crates/mobilestudio-android/libs/arm64-v8a/, which manifest.yaml lists as
 # runtime_libs). The app swaps the driver in at start on Snapdragon
 # devices (Turnip) and on Mali devices with ARM's kbase kernel driver
 # (PanVK) (src/android/turnip.rs; docs/ANDROID.md "Turnip driver"). Run
@@ -114,7 +114,7 @@ set -euo pipefail
 
 here="$(cd "$(dirname "$0")" && pwd)"
 root="$(cd "$here/../.." && pwd)"
-dest="$root/crates/rustudio-android/libs/arm64-v8a"
+dest="$root/crates/mobilestudio-android/libs/arm64-v8a"
 
 ADRENOTOOLS_ZIP_DEFAULT="https://nightly.link/TouseefX/libadrenotools-native/actions/runs/44679007919/libadrenotools-arm64-v8a.zip"
 TURNIP_ZIP_DEFAULT="https://github.com/nihui/mesa-turnip-android-driver/releases/download/26.3.1/mesa-turnip-android-26.3.1.zip"
@@ -278,7 +278,7 @@ xbuild_sysroot_markers() {
     [ -d "$sysroot" ] || { echo "xbuild: $sysroot still missing after unpacking $url" >&2; exit 1; }
   fi
   local min_sdk
-  min_sdk="$(sed -n 's/^[[:space:]]*min_sdk_version:[[:space:]]*\([0-9][0-9]*\).*/\1/p' "$root/crates/rustudio-android/manifest.yaml" 2>/dev/null | head -n 1 || true)"
+  min_sdk="$(sed -n 's/^[[:space:]]*min_sdk_version:[[:space:]]*\([0-9][0-9]*\).*/\1/p' "$root/crates/mobilestudio-android/manifest.yaml" 2>/dev/null | head -n 1 || true)"
   [ -n "$min_sdk" ] || min_sdk=26
   local f need
   local -a added=()

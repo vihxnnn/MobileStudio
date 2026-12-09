@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="assets/icons/rustudio-256.png" width="128" alt="rustudio icon">
+  <img src="assets/icons/mobilestudio-256.png" width="128" alt="rustudio icon">
 </p>
 
 <h1 align="center">MobileStudio (Android)</h1>

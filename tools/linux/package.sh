@@ -16,7 +16,7 @@ for license in "$repo"/LICENSE*; do
     [ ! -f "$license" ] || cp "$license" "$stage/"
 done
 mkdir -p "$stage/assets/icons" "$stage/assets/linux"
-cp "$repo"/assets/icons/rustudio-*.png "$repo/assets/icons/rustudio.svg" "$stage/assets/icons/"
-cp "$repo/assets/linux/rustudio.desktop" "$stage/assets/linux/"
+cp "$repo"/assets/icons/rustudio-*.png "$repo/assets/icons/mobilestudio.svg" "$stage/assets/icons/"
+cp "$repo/assets/linux/mobilestudio.desktop" "$stage/assets/linux/"
 mkdir -p "$(dirname "$2")"
 tar -czf "$2" -C "$temp" rustudio-linux-x86_64

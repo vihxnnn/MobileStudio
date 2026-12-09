@@ -21,7 +21,7 @@
 //! adapter, device and queue on that loader — ash's `Entry::from_static_fn`
 //! on its `vkGetInstanceProcAddr`, the instance exactly as wgpu-hal's own
 //! `Instance::init` makes one, `wgpu_hal::vulkan::Instance::from_raw`,
-//! `wgpu::Instance::from_hal` — and `wgpu_options` (crates/rustudio-player/src/offscreen.rs, finished by lib.rs `wgpu_setup`) hands them to eframe as
+//! `wgpu::Instance::from_hal` — and `wgpu_options` (crates/mobilestudio-player/src/offscreen.rs, finished by lib.rs `wgpu_setup`) hands them to eframe as
 //! `egui_wgpu::WgpuSetup::Existing`. wgpu itself is unchanged.
 //!
 //! Why not the fork's patch of the system loader. Left to itself the fork

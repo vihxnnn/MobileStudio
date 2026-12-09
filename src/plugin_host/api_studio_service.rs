@@ -709,7 +709,7 @@ fn prompt_poll(lua: &Lua, (id, kind, a_arg, extra): (u64, String, Value, Value))
 }
 
 /// ImportFbxAnimation: the file's animation as a KeyframeSequence in
-/// Workspace (crates/rustudio-core/src/fbx_anim.rs, api_fbx_anim.rs). After the pick, a rig
+/// Workspace (crates/mobilestudio-core/src/fbx_anim.rs, api_fbx_anim.rs). After the pick, a rig
 /// that isn't a Model is refused (Studio, measured with a Part); any file
 /// Studio can't read gives "Import failed".
 fn import_anim(lua: &Lua, path: &std::path::Path, rig: &Value, is_r15: &Value) -> Result<Value, String> {
@@ -735,7 +735,7 @@ fn import_anim(lua: &Lua, path: &std::path::Path, rig: &Value, is_r15: &Value) -
 }
 
 /// ImportFbxRig: the file's meshes as a parentless Model (rustudio's FBX
-/// importer, crates/rustudio-core/src/fbx.rs).
+/// importer, crates/mobilestudio-core/src/fbx.rs).
 fn import_3d(lua: &Lua, path: &std::path::Path, rig: bool, _extra: &Value) -> Result<Value, String> {
     let bytes = std::fs::read(path).map_err(|e| format!("Could not read {}: {e}", path.display()))?;
     if !rustudio_core::fbx::is_fbx(&bytes) {

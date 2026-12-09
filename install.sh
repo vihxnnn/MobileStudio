@@ -112,9 +112,9 @@ EOF
 chmod 755 "$bindir/mobilestudio"
 
 for s in $sizes; do
-    install -D -m 644 "$repo/assets/icons/rustudio-$s.png" "$icondir/${s}x${s}/apps/mobilestudio.png"
+    install -D -m 644 "$repo/assets/icons/mobilestudio-$s.png" "$icondir/${s}x${s}/apps/mobilestudio.png"
 done
-install -D -m 644 "$repo/assets/icons/rustudio.svg" "$icondir/scalable/apps/mobilestudio.svg"
+install -D -m 644 "$repo/assets/icons/mobilestudio.svg" "$icondir/scalable/apps/mobilestudio.svg"
 
 # Point the launcher at the full path, so it works even when $bindir
 # isn't on the desktop session's PATH.
@@ -123,7 +123,7 @@ while IFS= read -r line; do
         Exec=rustudio*) printf 'Exec="%s/mobilestudio"%s\n' "$bindir" "${line#Exec=rustudio}" ;;
         *) printf '%s\n' "$line" ;;
     esac
-done < "$repo/assets/linux/rustudio.desktop" > "$appdir/mobilestudio.desktop"
+done < "$repo/assets/linux/mobilestudio.desktop" > "$appdir/mobilestudio.desktop"
 chmod 644 "$appdir/mobilestudio.desktop"
 
 refresh

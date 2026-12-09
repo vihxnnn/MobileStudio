@@ -68,7 +68,7 @@ pub enum Tab {
     /// File Sync (src/file_sync): the project attached to the place.
     FileSync,
     /// View > MicroProfiler (Ctrl+F6): the profiler window
-    /// (crates/rustudio-profiler-ui), its own OS window by default.
+    /// (crates/mobilestudio-profiler-ui), its own OS window by default.
     Profiler,
     /// A script open in the code editor.
     Script(Ref),
@@ -748,7 +748,7 @@ impl RustudioApp {
         if let Some(hz) = std::env::var("RUSTUDIO_FIXED_DT").ok().and_then(|v| v.parse::<f32>().ok()).filter(|h| *h > 0.0) {
             ed.game.fixed_dt = Some(1.0 / hz);
         }
-        // --fixed-dt (crates/rustudio-core/src/sim_clock.rs): the same fixed step, every clock on it.
+        // --fixed-dt (crates/mobilestudio-core/src/sim_clock.rs): the same fixed step, every clock on it.
         if let Some(dt) = rustudio_core::sim_clock::dt() {
             ed.game.fixed_dt = Some(dt);
         }

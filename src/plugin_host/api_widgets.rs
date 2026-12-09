@@ -268,7 +268,7 @@ fn make_widget(
 }
 
 /// The testing domain's per-instance store (BindToClose's callback,
-/// HostWidgetWasRestored live there: crates/rustudio-engine/src/domains/testing.rs `store`).
+/// HostWidgetWasRestored live there: crates/mobilestudio-engine/src/domains/testing.rs `store`).
 fn store_table(lua: &Lua, r: Ref) -> mlua::Result<mlua::Table> {
     let all: mlua::Table = match lua.named_registry_value::<mlua::Table>("rs_testing_store") {
         Ok(t) => t,

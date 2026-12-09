@@ -45,10 +45,10 @@ Please verify the following before requesting review:
 - [ ] Native Android graphics drivers only (standard Vulkan 1.1+ / OpenGL ES 3.0+; no Turnip/PanVK/adrenotools).
 - [ ] Never silently downgrades user quality settings.
 - [ ] Touch & multi-touch isolation respected (floating panels/joystick do not leak pointer events to 3D camera).
-- [ ] `crates/rustudio-android/manifest.yaml` maintains package ID `com.logosforgestudios.rustudio`.
+- [ ] `crates/mobilestudio-android/manifest.yaml` maintains package ID `com.logosforgestudios.rustudio`.
 - [ ] Built APK contains only `lib/arm64-v8a/librustudio_android.so`.
 
 ### Documentation & Engine Gaps
-- [ ] New tuning values documented in `crates/rustudio-core/src/mech.rs`, `mechanics.json`, and `docs/MECHANICS.md`.
+- [ ] New tuning values documented in `crates/mobilestudio-core/src/mech.rs`, `mechanics.json`, and `docs/MECHANICS.md`.
 - [ ] Engine API checked against `api-dump.json` and updated `docs/ENGINE-GAPS.md` if an API gap is closed.
 - [ ] Relevant documentation updated (`README.md`, `docs/ANDROID.md`, `docs/DEVELOPING.md`).

@@ -127,11 +127,11 @@ ALLOWED = {
 # name). The account and network crates are outside this graph.
 CRATE_TREES = (
     ('src', None, 'rustudio'),
-    ('crates/rustudio-core/src', 'core', 'rustudio_core'),
-    ('crates/rustudio-physics/src', 'physics', 'rustudio_physics'),
-    ('crates/rustudio-render/src', 'render', 'rustudio_render'),
-    ('crates/rustudio-engine/src', 'engine', 'rustudio_engine'),
-    ('crates/rustudio-player/src', 'player', 'rustudio_player'),
+    ('crates/mobilestudio-core/src', 'core', 'rustudio_core'),
+    ('crates/mobilestudio-physics/src', 'physics', 'rustudio_physics'),
+    ('crates/mobilestudio-render/src', 'render', 'rustudio_render'),
+    ('crates/mobilestudio-engine/src', 'engine', 'rustudio_engine'),
+    ('crates/mobilestudio-player/src', 'player', 'rustudio_player'),
 )
 
 WORKSPACE_PACKAGES = tuple(package for _, _, package in CRATE_TREES)
@@ -481,7 +481,7 @@ class Graph:
         self.orphans = sorted(set().union(*(
             self._all_sources(tree) for tree, _, _ in self.trees)) - set(self.files))
         # The tree a module lives in and the table must agree: core's modules
-        # are under crates/rustudio-core and no longer under the root src/.
+        # are under crates/mobilestudio-core and no longer under the root src/.
         moved = {crate for _, crate, _ in self.trees if crate}
         for path, mp in self.files.items():
             if not mp:
@@ -1118,7 +1118,7 @@ use crate::StudioApp as Aliases;
             assert bool(graph.wrong_way().get(('core', 'studio'))) == prod, name
             assert bool(graph.wrong_way(True).get(('core', 'studio'))) == tests, name
         (studio / 'doc.rs').write_text('')
-        core = root / 'crates/rustudio-core/src/lib.rs'
+        core = root / 'crates/mobilestudio-core/src/lib.rs'
         core.write_text('fn boundary() { rustudio::studio_function(); }')
         assert Graph(temp).build().wrong_way().get(('core', 'studio')), 'root caller'
     print(f'{len(sources) + 1} scanner fixtures passed')
