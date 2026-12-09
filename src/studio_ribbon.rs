@@ -51,7 +51,7 @@ pub fn ribbon_button(ui: &mut egui::Ui, icon: &str, label: &str, active: bool, e
 /// Neutral tools follow the active theme's foreground text; disabled icons retain their hue at reduced brightness.
 fn ribbon_icon_color(icon: &str, pal: &theme::ThemePalette) -> Color32 {
     let rgb = match icon {
-        "cube" | "circle-dot" | "link" | "link-plus" | "sparkles" => {
+        "cube" | "circle-dot" | "link" | "link-plus" | "sparkles" | "layers-union" | "layers-subtract" | "layers-intersect" | "layers-off" => {
             if pal.is_light { [124, 58, 237] } else { [183, 135, 242] }
         }
         "mountain" | "arrows-maximize" => {
@@ -134,10 +134,6 @@ pub(crate) fn top_bar_center_rect(full: Rect, left_end: f32, right_rect: Rect, g
 #[derive(Clone, Copy)]
 struct TopBarWidthCache {
     ppp_bits: u32,
-    sync_compact_w: f32,
-    sync_full_w: f32,
-    mcp_base_w: f32,
-    collab_w: f32,
     tab_widths: [f32; 6],
 }
 
@@ -164,26 +160,6 @@ fn top_bar_cached_widths(ui: &mut egui::Ui, pal: &theme::ThemePalette) -> TopBar
     }
     let tab_font = egui::FontId::proportional(13.0);
     let computed = ui.fonts_mut(|f| {
-        let sync_compact_w = f
-            .layout_no_wrap("Sync".into(), egui::FontId::proportional(12.5), pal.text)
-            .size()
-            .x
-            + 22.0;
-        let sync_full_w = f
-            .layout_no_wrap("File Sync".into(), egui::FontId::proportional(13.0), pal.text)
-            .size()
-            .x
-            + 26.0;
-        let mcp_base_w = f
-            .layout_no_wrap("MCP".into(), egui::FontId::proportional(13.0), pal.text)
-            .size()
-            .x
-            + 26.0;
-        let collab_w = f
-            .layout_no_wrap("Collaborate".into(), egui::FontId::proportional(12.5), pal.text)
-            .size()
-            .x
-            + 18.0;
         let tab_widths = std::array::from_fn(|i| {
             let t = RibbonTab::ALL[i];
             let tw = f.layout_no_wrap(t.label().into(), tab_font.clone(), pal.text).size().x;
@@ -191,10 +167,6 @@ fn top_bar_cached_widths(ui: &mut egui::Ui, pal: &theme::ThemePalette) -> TopBar
         });
         TopBarWidthCache {
             ppp_bits,
-            sync_compact_w,
-            sync_full_w,
-            mcp_base_w,
-            collab_w,
             tab_widths,
         }
     });
@@ -203,38 +175,6 @@ fn top_bar_cached_widths(ui: &mut egui::Ui, pal: &theme::ThemePalette) -> TopBar
 }
 
 impl Editor {
-    /// Compact top-bar File Sync pill used on narrow screens (< 980 pt) so the
-    /// right cluster stays compact and never collides with the center tab strip.
-    fn compact_file_sync_top_button(&mut self, ui: &mut egui::Ui) {
-        let pal = theme::current();
-        let (col, text) = self.file_sync_status_text();
-        let waiting = self.file_sync.pending.as_ref().map(|p| p.lines.len()).unwrap_or(0);
-        let label = if waiting > 0 { format!("Sync {waiting}") } else { "Sync".into() };
-        let galley = ui.painter().layout_no_wrap(label, egui::FontId::proportional(12.5), pal.text);
-        let size = Vec2::new(galley.size().x + 22.0, 24.0);
-        let (r, resp) = ui.allocate_exact_size(size, Sense::click());
-        let bg = if self.file_sync.popover {
-            pal.tab_active
-        } else if resp.hovered() {
-            pal.hover
-        } else {
-            Color32::TRANSPARENT
-        };
-        ui.painter().rect_filled(r, 4.0, bg);
-        ui.painter().rect_stroke(r, 4.0, egui::Stroke::new(1.0, pal.divider), egui::StrokeKind::Inside);
-        ui.painter().circle_filled(egui::pos2(r.min.x + 8.5, r.center().y), 3.5, col);
-        ui.painter().galley(egui::pos2(r.min.x + 15.5, r.center().y - galley.size().y * 0.5), galley, pal.text);
-        self.ui_rects.insert("filesync.button", r);
-        let resp = if self.file_sync.popover {
-            resp
-        } else {
-            resp.on_hover_text(format!("File Sync: {text}"))
-        };
-        if resp.clicked() {
-            self.file_sync.popover = !self.file_sync.popover;
-        }
-    }
-
     /// Under the menus: run type, Play / Pause / Stop, the ribbon tabs in
     /// the middle, the account at the right (Studio's layout).
     ///
@@ -251,39 +191,9 @@ impl Editor {
         // ── Measure Zone 3 (Right Cluster) using cached static widths ─────────
         let top_ctx = ui.ctx().clone();
         let width_cache = top_bar_cached_widths(ui, &pal);
-        let right_spacing = if compact_right { 4.0 } else { 6.0 };
-        let waiting = self.file_sync.pending.as_ref().map(|p| p.lines.len()).unwrap_or(0);
-        let sync_w = if waiting == 0 {
-            if compact_right {
-                width_cache.sync_compact_w
-            } else {
-                width_cache.sync_full_w
-            }
-        } else {
-            let sync_label = if compact_right {
-                format!("Sync {waiting}")
-            } else {
-                format!("File Sync {waiting}")
-            };
-            let sync_font = egui::FontId::proportional(if compact_right { 12.5 } else { 13.0 });
-            ui.fonts_mut(|f| f.layout_no_wrap(sync_label, sync_font, pal.text).size().x)
-                + if compact_right { 22.0 } else { 26.0 }
-        };
-
-        let clients = self.mcp.clients().len();
-        let mcp_w = if clients == 0 {
-            width_cache.mcp_base_w
-        } else {
-            let mcp_label = format!("MCP {clients}");
-            ui.fonts_mut(|f| {
-                f.layout_no_wrap(mcp_label, egui::FontId::proportional(13.0), pal.text).size().x
-            }) + 26.0
-        };
-
-        let collab_w = if compact_right { 28.0 } else { width_cache.collab_w };
-
-        // 3 icon buttons (share, users-group, bell: 28 each) + avatar (24) + 7 gaps + 4px margin.
-        let raw_right_w = sync_w + mcp_w + collab_w + 28.0 * 3.0 + 24.0 + right_spacing * 6.0 + 4.0;
+        let right_spacing = if compact_right { 4.0 } else { 5.0 };
+        let icon_count: f32 = if compact_right { 4.0 } else { 5.0 };
+        let raw_right_w = 28.0 * icon_count + 24.0 + right_spacing * icon_count + 12.0;
         let (left_max_rect, right_rect) = top_bar_right_and_left_bounds(full, raw_right_w, 8.0);
         let left_limit_x = left_max_rect.max.x;
 
@@ -490,12 +400,37 @@ impl Editor {
                         resp.on_hover_text("Server Authority is active for this playtest");
                     }
 
+                    let can_add = self.game.can_add_play_client();
+                    let add_label = if compact_sw { "+" } else { "+ Client" };
+                    let add_tip = if can_add {
+                        "Spawn an additional simulated local client (up to 4)"
+                    } else {
+                        "Maximum of 4 simulated local clients reached"
+                    };
+                    let add_resp = ui.add_enabled_ui(can_add, |ui| {
+                        draw_target_pill(ui, add_label, add_tip, false)
+                    }).inner;
+                    if can_add && add_resp.clicked() {
+                        let _ = self.add_play_client();
+                    }
+
+                    let split_label = if compact_sw { "Split" } else { "Split View" };
+                    let split_resp = draw_target_pill(
+                        ui,
+                        split_label,
+                        "Toggle Multi-Client Split View selector bar over the viewport",
+                        self.ui.multi_client_split_view,
+                    );
+                    if split_resp.clicked() {
+                        self.ui.multi_client_split_view = !self.ui.multi_client_split_view;
+                    }
+
                     if let Some(target) = picked_target {
                         self.show_play_target(target);
                     }
                 }
                 let dev_emul = rustudio_engine::gui::Gui::device_emulator_enabled();
-                let dev_enabled = mode.is_none();
+                let dev_enabled = true;
                 let dev_color = if dev_emul && dev_enabled { pal.accent } else { pal.text };
                 let dev_resp = top_icon(ui, "device-mobile", dev_color, dev_enabled).on_hover_text(
                     if dev_emul {
@@ -769,11 +704,10 @@ impl Editor {
                             }
                         }
                         let (plus, plus_resp) = ui.allocate_exact_size(Vec2::new(24.0, 24.0), Sense::hover());
-                        ui.painter().text(
-                            plus.center(),
-                            egui::Align2::CENTER_CENTER,
-                            "+",
-                            egui::FontId::proportional(15.0),
+                        rustudio_engine::ti::paint(
+                            ui.painter(),
+                            plus.shrink(5.0),
+                            "plus",
                             pal.text_muted,
                         );
                         plus_resp.on_hover_text("Custom tabs: not in rustudio yet");
@@ -829,12 +763,11 @@ impl Editor {
             });
         }
 
-        // ── Zone 3: Right Cluster (File Sync, MCP, Collaborate, Icons, Account) ──
         ui.scope_builder(egui::UiBuilder::new().max_rect(right_rect), |ui| {
             ui.set_clip_rect(right_rect.intersect(ui.clip_rect()));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.spacing_mut().item_spacing = egui::vec2(right_spacing, 0.0);
-                // The account: a round button and its menu (Add Account, Log Out).
+                ui.add_space(6.0);
                 let (r, resp) = ui.allocate_exact_size(Vec2::splat(24.0), Sense::click());
                 self.paint_account_avatar(ui, r);
                 self.ui_rects.insert("account", r);
@@ -846,13 +779,18 @@ impl Editor {
                 if !compact_right {
                     top_icon(ui, "bell", pal.text, false).on_hover_text("Notifications: not in rustudio yet");
                 }
+                let tc_live = matches!(
+                    (&self.game.doc.cloud, &self.cloud.status),
+                    (Some(o), Some((u, _))) if *u == o.universe_id
+                );
                 let tc = match (&self.game.doc.cloud, &self.cloud.status) {
                     (Some(o), Some((u, s))) if *u == o.universe_id => {
                         self.describe_team_create_status(*u, s)
                     }
-                    _ => "Open a Team Create place to see its live collaborators".into(),
+                    _ => "Collaborate / Live Team Create".into(),
                 };
-                if top_icon(ui, "users-group", pal.text, true).on_hover_text(tc).clicked() {
+                let collab_col = if tc_live { pal.accent } else { pal.text };
+                if top_icon(ui, "users-group", collab_col, true).on_hover_text(tc).clicked() {
                     self.cloud.live_collaborators_open = true;
                 }
                 let share_tip = if self.game.doc.cloud.is_some() {
@@ -869,24 +807,8 @@ impl Editor {
                         self.cloud.live_collaborators_open = true;
                     }
                 }
-                if !compact_right {
-                    let collab_btn = egui::Button::new(egui::RichText::new("Collaborate").size(12.5).color(pal.text))
-                        .fill(pal.pill_bg)
-                        .stroke(egui::Stroke::new(1.0, pal.border))
-                        .corner_radius(egui::CornerRadius::same(6))
-                        .min_size(Vec2::new(0.0, 24.0));
-                    if ui.add(collab_btn).clicked() {
-                        self.cloud.live_collaborators_open = true;
-                    }
-                }
-                // (right to left: the MCP button sits left of Collaborate)
                 self.mcp_top_button(ui);
-                // (and File Sync left of MCP)
-                if compact_right {
-                    self.compact_file_sync_top_button(ui);
-                } else {
-                    self.file_sync_top_button(ui);
-                }
+                self.file_sync_top_button(ui);
             });
         });
     }
@@ -969,7 +891,10 @@ impl Editor {
                     self.rb(ui, "restore", "Reset", "pivot_reset", false, a);
                     divider(ui);
                     self.part_button(ui, a);
-                    let fx = ["ParticleEmitter", "Beam", "Trail", "Fire", "Smoke", "Sparkles", "Highlight"];
+                    let fx = [
+                        "ParticleEmitter", "Beam", "Trail", "Fire", "Smoke", "Sparkles", "Highlight",
+                        "PointLight", "SpotLight", "SurfaceLight",
+                    ];
                     self.class_menu_button(ui, "sparkles", "Effect", "effect", &fx, a);
                     divider(ui);
                     self.attachment_button(ui, a);
@@ -1060,9 +985,12 @@ impl Editor {
                     let o = self.ui.panels_open.contains("Output");
                     self.rb(ui, "terminal", "Output", "panel_output", o, a);
                     divider(ui);
-                    self.rb(ui, "point", "Breakpoints", "breakpoints", false, a);
-                    self.rb(ui, "stack-2", "Call Stack", "call_stack", false, a);
-                    self.rb(ui, "eye", "Watch", "watch", false, a);
+                    let bp_on = self.is_tool_panel_open(crate::studio_panels::studio_tools_panels::ToolPanel::Breakpoints);
+                    self.rb(ui, "point", "Breakpoints", "breakpoints", bp_on, a);
+                    let cs_on = self.is_tool_panel_open(crate::studio_panels::studio_tools_panels::ToolPanel::CallStack);
+                    self.rb(ui, "stack-2", "Call Stack", "call_stack", cs_on, a);
+                    let w_on = self.is_tool_panel_open(crate::studio_panels::studio_tools_panels::ToolPanel::Watch);
+                    self.rb(ui, "eye", "Watch", "watch", w_on, a);
                     divider(ui);
                     self.rb(ui, "chart-bar", "Analysis", "script_analysis", false, a);
                     self.rb(ui, "activity", "Script Activity", "script_activity", false, a);
@@ -2504,9 +2432,12 @@ impl Editor {
                                             let o = ed.ui.panels_open.contains("Output");
                                             ed.rail_action(ui, "terminal", "Output", "panel_output", o, a);
                                             Self::rail_divider(ui);
-                                            ed.rail_action(ui, "point", "Breakpoints", "breakpoints", false, a);
-                                            ed.rail_action(ui, "stack-2", "Call Stack", "call_stack", false, a);
-                                            ed.rail_action(ui, "eye", "Watch", "watch", false, a);
+                                            let bp_on = ed.is_tool_panel_open(crate::studio_panels::studio_tools_panels::ToolPanel::Breakpoints);
+                                            ed.rail_action(ui, "point", "Breakpoints", "breakpoints", bp_on, a);
+                                            let cs_on = ed.is_tool_panel_open(crate::studio_panels::studio_tools_panels::ToolPanel::CallStack);
+                                            ed.rail_action(ui, "stack-2", "Call Stack", "call_stack", cs_on, a);
+                                            let w_on = ed.is_tool_panel_open(crate::studio_panels::studio_tools_panels::ToolPanel::Watch);
+                                            ed.rail_action(ui, "eye", "Watch", "watch", w_on, a);
                                             ed.rail_action(ui, "chart-bar", "Analysis", "script_analysis", false, a);
                                             ed.rail_action(ui, "activity", "Script Activity", "script_activity", false, a);
                                         }

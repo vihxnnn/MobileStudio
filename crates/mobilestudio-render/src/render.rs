@@ -1853,12 +1853,12 @@ impl MaterialArrays {
         p
     }
 
-    fn new(device: &wgpu::Device, size: u32, capacity: u32, compact: bool) -> Self {
+    fn new(device: &wgpu::Device, queue: &wgpu::Queue, size: u32, capacity: u32, compact: bool) -> Self {
         let max_param_layers = if compact { MAT_PARAM_LAYERS_COMPACT } else { MAT_PARAM_LAYERS };
-        Self::with_params(device, size, capacity, max_param_layers, Self::default_params(compact))
+        Self::with_params(device, queue, size, capacity, max_param_layers, Self::default_params(compact))
     }
 
-    fn with_params(device: &wgpu::Device, size: u32, capacity: u32, max_param_layers: usize, params: Vec<[f32; 4]>) -> Self {
+    fn with_params(device: &wgpu::Device, queue: &wgpu::Queue, size: u32, capacity: u32, max_param_layers: usize, params: Vec<[f32; 4]>) -> Self {
         // (OpenGL: a one-layer array would be made a plain 2D texture)
         let layers = if crate::gpu_caps::single_layer_arrays_break(device) { capacity.max(2) } else { capacity };
         let make = |label, format| {
@@ -1887,11 +1887,14 @@ impl MaterialArrays {
         let albedo = make("material albedo", wgpu::TextureFormat::Rgba8Unorm);
         let surface = make("material surface", wgpu::TextureFormat::Rgba8Unorm);
         let emission = make("material emission and tint", wgpu::TextureFormat::Rg8Unorm);
-        let params_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        let params_bytes = bytemuck::cast_slice(&params);
+        let params_buf = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("material params"),
-            contents: bytemuck::cast_slice(&params),
+            size: params_bytes.len() as u64,
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
         });
+        queue.write_buffer(&params_buf, 0, params_bytes);
         MaterialArrays {
             albedo_view: view(&albedo),
             surface_view: view(&surface),
@@ -2116,9 +2119,7 @@ impl MeshPool {
         // instead of tracking which ranges were written and clearing the
         // rest when a draw first reads the slab)
         let buf = |label: &str, size: u64, usage: wgpu::BufferUsages| {
-            let b = device.create_buffer(&wgpu::BufferDescriptor { label: Some(label), size, usage: usage | wgpu::BufferUsages::COPY_DST, mapped_at_creation: true });
-            b.unmap();
-            b
+            device.create_buffer(&wgpu::BufferDescriptor { label: Some(label), size, usage: usage | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false })
         };
         let slab = std::sync::Arc::new(Slab {
             vbuf: buf("mesh slab vertices", SLAB_VERTEX_BYTES, wgpu::BufferUsages::VERTEX),
@@ -2812,9 +2813,9 @@ struct GlPipelineBuilder {
     started_at: Instant,
     steps: Vec<PipelineStep>,
     step_idx: usize,
-    // Step 0 outputs
+    precompiled_shader: Option<(std::sync::Arc<String>, std::sync::Arc<wgpu::ShaderModule>)>,
     spec_base: Option<std::sync::Arc<String>>,
-    shader: Option<wgpu::ShaderModule>,
+    shader: Option<std::sync::Arc<wgpu::ShaderModule>>,
     layout: Option<wgpu::PipelineLayout>,
     part_layout: Option<wgpu::PipelineLayout>,
     terrain_layout: Option<wgpu::PipelineLayout>,
@@ -2874,6 +2875,7 @@ impl GlPipelineBuilder {
         samples: u32,
         reduced: bool,
         caps: crate::gpu_caps::GpuCaps,
+        precompiled_shader: Option<(std::sync::Arc<String>, std::sync::Arc<wgpu::ShaderModule>)>,
     ) -> Self {
         use PipelineStep as S;
         let hdr_format = scene_hdr_format(&caps);
@@ -2958,6 +2960,7 @@ impl GlPipelineBuilder {
             started_at: Instant::now(),
             steps,
             step_idx: 0,
+            precompiled_shader,
             spec_base: None,
             shader: None,
             layout: None,
@@ -3032,7 +3035,7 @@ impl GlPipelineBuilder {
         constants: &[(&str, f64)],
         fmt: wgpu::TextureFormat,
     ) -> wgpu::RenderPipeline {
-        let shader = self.shader.as_ref().expect("shader built in step 0");
+        let shader = self.shader.as_deref().expect("shader built in step 0");
         let pl = if fs.starts_with("fs_part") || fs == "fs_decal_depth" {
             self.part_layout.as_ref().expect("part_layout built in step 0")
         } else {
@@ -3076,7 +3079,7 @@ impl GlPipelineBuilder {
     }
 
     fn make_cutout(&self, device: &wgpu::Device, label: &str, cull: Option<wgpu::Face>) -> wgpu::RenderPipeline {
-        let shader = self.shader.as_ref().expect("shader built in step 0");
+        let shader = self.shader.as_deref().expect("shader built in step 0");
         let part_layout = self.part_layout.as_ref().expect("part_layout built in step 0");
         let fs = if self.samples > 1 { "fs_part_cutout" } else { "fs_part_cutout_test" };
         let hdr_format = scene_hdr_format(&self.caps);
@@ -3129,7 +3132,7 @@ impl GlPipelineBuilder {
         fs: &str,
         constants: &[(&str, f64)],
     ) -> wgpu::RenderPipeline {
-        let shader = self.shader.as_ref().expect("shader built in step 0");
+        let shader = self.shader.as_deref().expect("shader built in step 0");
         let terrain_layout = self.terrain_layout.as_ref().expect("terrain_layout built in step 0");
         let hdr_format = scene_hdr_format(&self.caps);
         device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
@@ -3185,7 +3188,7 @@ impl GlPipelineBuilder {
         format: wgpu::TextureFormat,
         blend: Option<wgpu::BlendState>,
     ) -> wgpu::RenderPipeline {
-        let shader = self.shader.as_ref().expect("shader built in step 0");
+        let shader = self.shader.as_deref().expect("shader built in step 0");
         let ssao_pl = self.ssao_pl.as_ref().expect("ssao_pl built in step 0");
         device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some(label),
@@ -3230,29 +3233,16 @@ impl GlPipelineBuilder {
 
         match step {
             S::ShaderAndLayouts => {
-                let mut source = shader_source(
-                    self.reduced,
-                    self.caps.storage_lights(),
-                    self.caps.compact_mat_params(),
-                )
-                .replace(
-                    "const VIEWPORT_SAMPLES: i32 = 4;",
-                    &format!("const VIEWPORT_SAMPLES: i32 = {};", self.samples),
-                );
-                if cfg!(target_os = "android") {
-                    source = source
-                        .replace("const SSAO_DOWN_STEP: i32 = 2;", "const SSAO_DOWN_STEP: i32 = 4;")
-                        .replace("const SSAO_STEPS: u32 = 7u;", "const SSAO_STEPS: u32 = 3u;")
-                        .replace("const SSAO_BLUR_RADIUS: i32 = 3;", "const SSAO_BLUR_RADIUS: i32 = 2;");
-                }
-                let spec_base = std::sync::Arc::new(crate::gpu_caps::shader_for(
-                    device,
-                    &if self.samples == 1 { single_sample_shader(source) } else { source },
-                ));
-                let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-                    label: Some("viewport color and depth"),
-                    source: wgpu::ShaderSource::Wgsl(spec_base.as_str().into()),
-                });
+                let (spec_base, shader) = if let Some(pair) = self.precompiled_shader.take() {
+                    pair
+                } else {
+                    let spec_base = build_viewport_shader_source(device, self.reduced, &self.caps, self.samples);
+                    let shader = std::sync::Arc::new(device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                        label: Some("viewport color and depth"),
+                        source: wgpu::ShaderSource::Wgsl(spec_base.as_str().into()),
+                    }));
+                    (spec_base, shader)
+                };
                 let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
                     label: Some("viewport"),
                     bind_group_layouts: &[Some(&self.bgl), Some(&self.tex_layout)],
@@ -3451,21 +3441,21 @@ impl GlPipelineBuilder {
                 ));
             }
             S::SeeEncode => {
-                let shader = self.shader.as_ref().expect("shader built in step 0");
+                let shader = self.shader.as_deref().expect("shader built in step 0");
                 let see_pl = self.see_pl.as_ref().expect("see_pl built in step 0");
                 self.see_encode = Some(SeeThrough::make_pipe(
-                    device, shader, see_pl, self.ms(), "see-through encode", "fs_see_encode", false, see_format,
+                    device, shader, see_pl, self.ms(), "see-through encode", "fs_see_encode", true, see_format,
                 ));
             }
             S::SeeDecode => {
-                let shader = self.shader.as_ref().expect("shader built in step 0");
+                let shader = self.shader.as_deref().expect("shader built in step 0");
                 let see_pl = self.see_pl.as_ref().expect("see_pl built in step 0");
                 self.see_decode = Some(SeeThrough::make_pipe(
                     device, shader, see_pl, self.ms(), "see-through decode", "fs_see_decode", true, hdr_format,
                 ));
             }
             S::Water => {
-                let shader = self.shader.as_ref().expect("shader built in step 0");
+                let shader = self.shader.as_deref().expect("shader built in step 0");
                 self.water = Some(crate::water::WaterPass::new(
                     device,
                     &self.queue,
@@ -3655,6 +3645,7 @@ impl ViewportPipelines {
             samples,
             reduced,
             caps.clone(),
+            None,
         );
         while !builder.step_one(device) {}
         builder.finish()
@@ -3685,7 +3676,9 @@ fn spec_mask(g: &Globals) -> u32 {
 fn spec_source(base: &str, textured: bool, special_kinds: bool, mask: Option<u32>) -> String {
     let mut s = base
         .replace("const SPEC_TEXTURED: bool = true;", &format!("const SPEC_TEXTURED: bool = {textured};"))
-        .replace("const SPEC_SPECIAL_KINDS: bool = true;", &format!("const SPEC_SPECIAL_KINDS: bool = {special_kinds};"));
+        .replace("const SPEC_SPECIAL_KINDS: bool = true;", &format!("const SPEC_SPECIAL_KINDS: bool = {special_kinds};"))
+        .replace("const SPEC_CUTOUT: bool = true;", "const SPEC_CUTOUT: bool = false;")
+        .replace("const SPEC_DEBUG_VIEWS: bool = true;", "const SPEC_DEBUG_VIEWS: bool = false;");
     if let Some(m) = mask {
         s = s
             .replace("const SPEC_GLOBALS: bool = false;", "const SPEC_GLOBALS: bool = true;")
@@ -3816,6 +3809,31 @@ pub(crate) fn single_sample_shader(source: String) -> String {
         .replace("vec2<i32>(p.xy), i32(s)", "vec2<i32>(p.xy), 0")
         .replace("textureLoad(ssao_depth_ms, pixel, i)", "textureLoad(ssao_depth_ms, pixel, 0)")
         .replace("textureLoad(ssao_depth_ms, p, sample)", "textureLoad(ssao_depth_ms, p, 0)")
+}
+
+fn build_viewport_shader_source(
+    device: &wgpu::Device,
+    reduced: bool,
+    caps: &crate::gpu_caps::GpuCaps,
+    samples: u32,
+) -> std::sync::Arc<String> {
+    let mut source = shader_source(reduced, caps.storage_lights(), caps.compact_mat_params())
+        .replace(
+            "const VIEWPORT_SAMPLES: i32 = 4;",
+            &format!("const VIEWPORT_SAMPLES: i32 = {samples};"),
+        );
+    if cfg!(target_os = "android") {
+        source = source
+            .replace("const SSAO_DOWN_STEP: i32 = 2;", "const SSAO_DOWN_STEP: i32 = 4;")
+            .replace("const SSAO_STEPS: u32 = 7u;", "const SSAO_STEPS: u32 = 3u;")
+            .replace("const SSAO_BLUR_RADIUS: i32 = 3;", "const SSAO_BLUR_RADIUS: i32 = 2;");
+    }
+    let final_src = if samples == 1 || !caps.sampled_msaa() {
+        single_sample_shader(source)
+    } else {
+        source
+    };
+    std::sync::Arc::new(crate::gpu_caps::shader_for(device, &final_src))
 }
 
 /// True when viewport pipelines must be built incrementally on the UI thread
@@ -3996,6 +4014,10 @@ pub struct Renderer {
     postfx: crate::postfx::PostFx,
     last_postfx: crate::postfx::PostFxParams,
     pub defer_postfx: bool,
+    pub need_depth_after_render: bool,
+    pub batch_frame_submit: bool,
+    pending_cmds: Vec<wgpu::CommandBuffer>,
+    pending_cloud_slot: Option<usize>,
     shadow: Option<wgpu::RenderPipeline>,
     shadow_cutout: Option<wgpu::RenderPipeline>,
     /// Each sun cascade's static casters, kept between redraws (SunCache).
@@ -4005,9 +4027,13 @@ pub struct Renderer {
     lshadow_dummy_view: wgpu::TextureView,
     lshadow_sampler: wgpu::Sampler,
     lshadow_slots_buf: wgpu::Buffer,
+    base_shader: std::sync::Arc<wgpu::ShaderModule>,
+    base_shader_spec: std::sync::Arc<String>,
+    base_shader_samples: u32,
+    shadow_bgl: wgpu::BindGroupLayout,
     lshadow_face_layout: wgpu::BindGroupLayout,
-    lshadow_pipe: wgpu::RenderPipeline,
-    lshadow_cutout_pipe: wgpu::RenderPipeline,
+    lshadow_pipe: Option<wgpu::RenderPipeline>,
+    lshadow_cutout_pipe: Option<wgpu::RenderPipeline>,
     /// The reduced binding set (gpu_caps::GpuCaps::reduced_bindings).
     reduced: bool,
     /// What the GPU can do (gpu_caps.rs).
@@ -4175,12 +4201,16 @@ impl Renderer {
     pub fn with_caps(device: &wgpu::Device, queue: &wgpu::Queue, caps: &crate::gpu_caps::GpuCaps) -> Self {
         let reduced = caps.reduced_bindings();
         let caps = caps.clone();
-        let base_src = shader_source(reduced, caps.storage_lights(), caps.compact_mat_params());
-        let base_src = if !caps.sampled_msaa() { single_sample_shader(base_src) } else { base_src };
-        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        let base_shader_samples = if use_incremental_pipelines(&caps) || !caps.sampled_msaa() {
+            1
+        } else {
+            4
+        };
+        let base_shader_spec = build_viewport_shader_source(device, reduced, &caps, base_shader_samples);
+        let base_shader = std::sync::Arc::new(device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("rustudio viewport"),
-            source: wgpu::ShaderSource::Wgsl(crate::gpu_caps::shader_for(device, &base_src).into()),
-        });
+            source: wgpu::ShaderSource::Wgsl(base_shader_spec.as_str().into()),
+        }));
         let uniform_entry = wgpu::BindGroupLayoutEntry {
             binding: 0,
             visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
@@ -4462,7 +4492,7 @@ impl Renderer {
             ..Default::default()
         });
         let studs_view = Self::studs_texture(device, queue, 1, 1, &[128, 128, 128, 255]);
-        let materials = MaterialArrays::new(device, 1, 1, caps.compact_mat_params());
+        let materials = MaterialArrays::new(device, queue, 1, 1, caps.compact_mat_params());
         let studs_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("studs"),
             address_mode_u: wgpu::AddressMode::Repeat,
@@ -4694,102 +4724,7 @@ impl Renderer {
                 frag(1, wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Float { filterable: false }, view_dimension: wgpu::TextureViewDimension::D2, multisampled: false }),
             ],
         });
-        let vertex_layout = wgpu::VertexBufferLayout {
-            array_stride: std::mem::size_of::<Vertex>() as u64,
-            step_mode: wgpu::VertexStepMode::Vertex,
-            attributes: &wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x3, 8 => Float32x2, 12 => Float32x4, 11 => Float32x4],
-        };
-        let instance_layout = wgpu::VertexBufferLayout {
-            array_stride: std::mem::size_of::<InstanceRaw>() as u64,
-            step_mode: wgpu::VertexStepMode::Instance,
-            attributes: &wgpu::vertex_attr_array![2 => Float32x4, 3 => Float32x4, 4 => Float32x4, 5 => Float32x4, 6 => Float32x4, 7 => Float32x4, 9 => Float32x4, 10 => Float32x4, 13 => Float32x4],
-        };
-        use wgpu::CompareFunction as C;
-        use wgpu::PrimitiveTopology as T;
-        // Local light shadow faces: EVSM moments + depth, both sides.
-        let lshadow_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("light shadow"),
-            bind_group_layouts: &[Some(&shadow_bgl), Some(&lshadow_face_layout)],
-            immediate_size: 0,
-        });
-        let lshadow_pipe = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("light shadow"),
-            layout: Some(&lshadow_layout),
-            vertex: wgpu::VertexState {
-                module: &shader,
-                entry_point: Some("vs_light_shadow"),
-                compilation_options: Default::default(),
-                buffers: &[Some(vertex_layout.clone()), Some(instance_layout.clone())],
-            },
-            primitive: wgpu::PrimitiveState {
-                topology: T::TriangleList,
-                cull_mode: None,
-                ..Default::default()
-            },
-            depth_stencil: Some(wgpu::DepthStencilState {
-                format: DEPTH_FORMAT,
-                depth_write_enabled: Some(true),
-                depth_compare: Some(C::LessEqual),
-                stencil: Default::default(),
-                bias: Default::default(),
-            }),
-            multisample: Default::default(),
-            fragment: Some(wgpu::FragmentState {
-                module: &shader,
-                entry_point: Some("fs_light_shadow"),
-                compilation_options: Default::default(),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format: lshadow_format,
-                    blend: None,
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-            }),
-            multiview_mask: None,
-            cache: crate::pipeline_cache::current(),
-        });
-        let lshadow_cutout_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("light shadow cutout"),
-            bind_group_layouts: &[Some(&shadow_bgl), Some(&lshadow_face_layout), Some(&tex_layout)],
-            immediate_size: 0,
-        });
-        let lshadow_cutout_pipe = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("light shadow cutout"),
-            layout: Some(&lshadow_cutout_layout),
-            vertex: wgpu::VertexState {
-                module: &shader,
-                entry_point: Some("vs_light_shadow_cutout"),
-                compilation_options: Default::default(),
-                buffers: &[Some(vertex_layout.clone()), Some(instance_layout.clone())],
-            },
-            primitive: wgpu::PrimitiveState {
-                topology: T::TriangleList,
-                cull_mode: None,
-                ..Default::default()
-            },
-            depth_stencil: Some(wgpu::DepthStencilState {
-                format: DEPTH_FORMAT,
-                depth_write_enabled: Some(true),
-                depth_compare: Some(C::LessEqual),
-                stencil: Default::default(),
-                bias: Default::default(),
-            }),
-            multisample: Default::default(),
-            fragment: Some(wgpu::FragmentState {
-                module: &shader,
-                entry_point: Some("fs_light_shadow_cutout"),
-                compilation_options: Default::default(),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format: lshadow_format,
-                    blend: None,
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-            }),
-            multiview_mask: None,
-            cache: crate::pipeline_cache::current(),
-        });
         let sun_cache = SunCache::new(device);
-        // Smooth terrain (round 21): its own vertices (terrain.rs
-        // TerrainVertex) and per-palette parameters in group 1.
         let terrain_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("terrain params"),
             entries: &[wgpu::BindGroupLayoutEntry {
@@ -4817,170 +4752,37 @@ impl Renderer {
                 resource: terrain_params_buf.as_entire_binding(),
             }],
         });
-        let terrain_vertex_layout = wgpu::VertexBufferLayout {
-            array_stride: std::mem::size_of::<rustudio_core::terrain::TerrainVertex>() as u64,
-            step_mode: wgpu::VertexStepMode::Vertex,
-            attributes: &wgpu::vertex_attr_array![0 => Float32x3, 1 => Snorm8x4, 2 => Uint8x4, 3 => Uint8x4, 4 => Uint8x4, 5 => Float32x4],
-        };
-        // A cascade of the sun's shadow: depth only, both sides (thin
-        // parts). No depth bias: the EVSM test's minimum variance is the bias.
-        let (shadow, shadow_cutout, terrain_shadow, terrain_shadow_back, grass_shadow) = if let Some(sun) = sun.as_ref() {
-            let shadow_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-                label: Some("shadow"),
-                bind_group_layouts: &[Some(&shadow_bgl), Some(&sun.pass_layout)],
-                immediate_size: 0,
-            });
-            let shadow = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                label: Some("shadow"),
-                layout: Some(&shadow_layout),
-                vertex: wgpu::VertexState {
-                    module: &shader,
-                    entry_point: Some("vs_shadow"),
-                    compilation_options: Default::default(),
-                    buffers: &[Some(vertex_layout.clone()), Some(instance_layout.clone())],
-                },
-                primitive: wgpu::PrimitiveState {
-                    topology: T::TriangleList,
-                    cull_mode: None,
-                    ..Default::default()
-                },
-                depth_stencil: Some(wgpu::DepthStencilState {
-                    format: DEPTH_FORMAT,
-                    depth_write_enabled: Some(true),
-                    depth_compare: Some(C::LessEqual),
-                    stencil: Default::default(),
-                    bias: Default::default(),
-                }),
-                multisample: Default::default(),
-                fragment: None,
-                multiview_mask: None,
-                cache: crate::pipeline_cache::current(),
-            });
-            let shadow_cutout_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-                label: Some("shadow cutout"),
-                bind_group_layouts: &[Some(&shadow_bgl), Some(&sun.pass_layout), Some(&tex_layout)],
-                immediate_size: 0,
-            });
-            let shadow_cutout = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                label: Some("shadow cutout"),
-                layout: Some(&shadow_cutout_layout),
-                vertex: wgpu::VertexState {
-                    module: &shader,
-                    entry_point: Some("vs_shadow_cutout"),
-                    compilation_options: Default::default(),
-                    buffers: &[Some(vertex_layout), Some(instance_layout)],
-                },
-                primitive: wgpu::PrimitiveState {
-                    topology: T::TriangleList,
-                    cull_mode: None,
-                    ..Default::default()
-                },
-                depth_stencil: Some(wgpu::DepthStencilState {
-                    format: DEPTH_FORMAT,
-                    depth_write_enabled: Some(true),
-                    depth_compare: Some(C::LessEqual),
-                    stencil: Default::default(),
-                    bias: Default::default(),
-                }),
-                multisample: Default::default(),
-                fragment: Some(wgpu::FragmentState {
-                    module: &shader,
-                    entry_point: Some("fs_shadow_cutout"),
-                    compilation_options: Default::default(),
-                    targets: &[],
-                }),
-                multiview_mask: None,
-                cache: crate::pipeline_cache::current(),
-            });
-            let solid_shadow_layout = wgpu::VertexBufferLayout {
-                array_stride: std::mem::size_of::<rustudio_core::terrain::TerrainVertex>() as u64,
-                step_mode: wgpu::VertexStepMode::Vertex,
-                attributes: &wgpu::vertex_attr_array![0 => Float32x3],
-            };
-            let terrain_shadow = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                label: Some("terrain shadow"),
-                layout: Some(&shadow_layout),
-                vertex: wgpu::VertexState {
-                    module: &shader,
-                    entry_point: Some("vs_terrain_solid_shadow"),
-                    compilation_options: Default::default(),
-                    buffers: &[Some(solid_shadow_layout.clone())],
-                },
-                primitive: wgpu::PrimitiveState {
-                    topology: T::TriangleList,
-                    cull_mode: None,
-                    ..Default::default()
-                },
-                depth_stencil: Some(wgpu::DepthStencilState {
-                    format: DEPTH_FORMAT,
-                    depth_write_enabled: Some(true),
-                    depth_compare: Some(C::LessEqual),
-                    stencil: Default::default(),
-                    bias: Default::default(),
-                }),
-                multisample: Default::default(),
-                fragment: None,
-                multiview_mask: None,
-                cache: crate::pipeline_cache::current(),
-            });
-            let terrain_shadow_back = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                label: Some("terrain shadow back"),
-                layout: Some(&shadow_layout),
-                vertex: wgpu::VertexState {
-                    module: &shader,
-                    entry_point: Some("vs_terrain_solid_shadow"),
-                    compilation_options: Default::default(),
-                    buffers: &[Some(solid_shadow_layout)],
-                },
-                primitive: wgpu::PrimitiveState {
-                    topology: T::TriangleList,
-                    cull_mode: Some(wgpu::Face::Back),
-                    ..Default::default()
-                },
-                depth_stencil: Some(wgpu::DepthStencilState {
-                    format: DEPTH_FORMAT,
-                    depth_write_enabled: Some(true),
-                    depth_compare: Some(C::LessEqual),
-                    stencil: Default::default(),
-                    bias: Default::default(),
-                }),
-                multisample: Default::default(),
-                fragment: None,
-                multiview_mask: None,
-                cache: crate::pipeline_cache::current(),
-            });
-            // Each grass blade emits both front and back triangles with opposite
-            // winding, so backface culling halves shadow rasterization with zero loss.
-            let grass_shadow = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                label: Some("grass shadow"),
-                layout: Some(&shadow_layout),
-                vertex: wgpu::VertexState {
-                    module: &shader,
-                    entry_point: Some("vs_terrain_shadow"),
-                    compilation_options: Default::default(),
-                    buffers: &[Some(terrain_vertex_layout.clone())],
-                },
-                primitive: wgpu::PrimitiveState {
-                    topology: T::TriangleList,
-                    cull_mode: Some(wgpu::Face::Back),
-                    ..Default::default()
-                },
-                depth_stencil: Some(wgpu::DepthStencilState {
-                    format: DEPTH_FORMAT,
-                    depth_write_enabled: Some(true),
-                    depth_compare: Some(C::LessEqual),
-                    stencil: Default::default(),
-                    bias: Default::default(),
-                }),
-                multisample: Default::default(),
-                fragment: None,
-                multiview_mask: None,
-                cache: crate::pipeline_cache::current(),
-            });
-            (Some(shadow), Some(shadow_cutout), Some(terrain_shadow), Some(terrain_shadow_back), Some(grass_shadow))
+        let defer_shadow_pipes = use_incremental_pipelines(&caps);
+        let (lshadow_pipe, lshadow_cutout_pipe) = if defer_shadow_pipes {
+            (None, None)
         } else {
-            (None, None, None, None, None)
+            let (p, pc) = Self::build_light_shadow_pipelines(
+                device,
+                &base_shader,
+                &shadow_bgl,
+                &lshadow_face_layout,
+                &tex_layout,
+                lshadow_format,
+            );
+            (Some(p), Some(pc))
         };
+        let (shadow, shadow_cutout, terrain_shadow, terrain_shadow_back, grass_shadow) =
+            if !defer_shadow_pipes {
+                if let Some(sun) = sun.as_ref() {
+                    let (s, sc, ts, tsb, gs) = Self::build_sun_shadow_pipelines(
+                        device,
+                        &base_shader,
+                        &shadow_bgl,
+                        &sun.pass_layout,
+                        &tex_layout,
+                    );
+                    (Some(s), Some(sc), Some(ts), Some(tsb), Some(gs))
+                } else {
+                    (None, None, None, None, None)
+                }
+            } else {
+                (None, None, None, None, None)
+            };
         let sky_globals = reduced.then(|| {
             let layout = Self::sky_globals_layout(device);
             let bg = Self::sky_globals_group(device, &layout, &globals_buf, &sky_view, &sky_sampler);
@@ -5019,6 +4821,10 @@ impl Renderer {
             postfx: crate::postfx::PostFx::new(device, queue, scene_hdr_format(&caps), scene_hdr_alpha_format(&caps), DISPLAY_FORMAT, caps.r16_float_rt),
             last_postfx: crate::postfx::PostFxParams::default(),
             defer_postfx: false,
+            need_depth_after_render: true,
+            batch_frame_submit: false,
+            pending_cmds: Vec::new(),
+            pending_cloud_slot: None,
             world_gui: [None, None, None],
             highlight: [None, None, None],
             adorn: [None, None, None],
@@ -5045,6 +4851,10 @@ impl Renderer {
             lshadow_dummy_view,
             lshadow_sampler,
             lshadow_slots_buf,
+            base_shader,
+            base_shader_spec,
+            base_shader_samples,
+            shadow_bgl,
             lshadow_face_layout,
             lshadow_pipe,
             lshadow_cutout_pipe,
@@ -5436,7 +5246,7 @@ impl Renderer {
                 mip_level_count: levels,
                 sample_count: 1,
                 dimension: wgpu::TextureDimension::D2,
-                format: wgpu::TextureFormat::Rgba8UnormSrgb,
+                format: wgpu::TextureFormat::Rgba8Unorm,
                 usage: wgpu::TextureUsages::TEXTURE_BINDING,
                 view_formats: &[],
             },
@@ -5964,7 +5774,7 @@ impl Renderer {
                 needed.div_ceil(8) * 8
             };
             let params = std::mem::take(&mut self.materials.params);
-            let mut grown = MaterialArrays::with_params(device, crate::matpack::LAYER_SIZE, cap, self.materials.max_param_layers, params);
+            let mut grown = MaterialArrays::with_params(device, queue, crate::matpack::LAYER_SIZE, cap, self.materials.max_param_layers, params);
             grown.layers = std::mem::take(&mut self.materials.layers);
             grown.cpu = std::mem::take(&mut self.materials.cpu);
             // The layers already there are copied on the GPU (their maps
@@ -6282,6 +6092,8 @@ impl Renderer {
             if self.pipelines[sample_slot(samples)].is_some() {
                 return;
             }
+            let precompiled = (samples == self.base_shader_samples)
+                .then(|| (self.base_shader_spec.clone(), self.base_shader.clone()));
             self.gl_builder = Some(GlPipelineBuilder::new(
                 self.globals_layout.clone(),
                 self.tex_layout.clone(),
@@ -6291,6 +6103,7 @@ impl Renderer {
                 samples,
                 self.reduced,
                 self.caps.clone(),
+                precompiled,
             ));
         }
         let _ = self.step_gl_builder(device);
@@ -6333,6 +6146,8 @@ impl Renderer {
         }
         if use_incremental_pipelines(&self.caps) {
             if self.gl_builder.as_ref().map_or(true, |b| b.samples != samples) {
+                let precompiled = (samples == self.base_shader_samples)
+                    .then(|| (self.base_shader_spec.clone(), self.base_shader.clone()));
                 self.gl_builder = Some(GlPipelineBuilder::new(
                     self.globals_layout.clone(),
                     self.tex_layout.clone(),
@@ -6342,6 +6157,7 @@ impl Renderer {
                     samples,
                     self.reduced,
                     self.caps.clone(),
+                    precompiled,
                 ));
             }
             return self.step_gl_builder(&rs.device);
@@ -6424,6 +6240,330 @@ impl Renderer {
         true
     }
 
+    fn build_light_shadow_pipelines(
+        device: &wgpu::Device,
+        shader: &wgpu::ShaderModule,
+        shadow_bgl: &wgpu::BindGroupLayout,
+        lshadow_face_layout: &wgpu::BindGroupLayout,
+        tex_layout: &wgpu::BindGroupLayout,
+        lshadow_format: wgpu::TextureFormat,
+    ) -> (wgpu::RenderPipeline, wgpu::RenderPipeline) {
+        use wgpu::CompareFunction as C;
+        use wgpu::PrimitiveTopology as T;
+        let vertex_layout = wgpu::VertexBufferLayout {
+            array_stride: std::mem::size_of::<Vertex>() as u64,
+            step_mode: wgpu::VertexStepMode::Vertex,
+            attributes: &wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x3, 8 => Float32x2, 12 => Float32x4, 11 => Float32x4],
+        };
+        let instance_layout = wgpu::VertexBufferLayout {
+            array_stride: std::mem::size_of::<InstanceRaw>() as u64,
+            step_mode: wgpu::VertexStepMode::Instance,
+            attributes: &wgpu::vertex_attr_array![2 => Float32x4, 3 => Float32x4, 4 => Float32x4, 5 => Float32x4, 6 => Float32x4, 7 => Float32x4, 9 => Float32x4, 10 => Float32x4, 13 => Float32x4],
+        };
+        let lshadow_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("light shadow"),
+            bind_group_layouts: &[Some(shadow_bgl), Some(lshadow_face_layout)],
+            immediate_size: 0,
+        });
+        let lshadow_pipe = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("light shadow"),
+            layout: Some(&lshadow_layout),
+            vertex: wgpu::VertexState {
+                module: shader,
+                entry_point: Some("vs_light_shadow"),
+                compilation_options: Default::default(),
+                buffers: &[Some(vertex_layout.clone()), Some(instance_layout.clone())],
+            },
+            primitive: wgpu::PrimitiveState {
+                topology: T::TriangleList,
+                cull_mode: None,
+                ..Default::default()
+            },
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: DEPTH_FORMAT,
+                depth_write_enabled: Some(true),
+                depth_compare: Some(C::LessEqual),
+                stencil: Default::default(),
+                bias: Default::default(),
+            }),
+            multisample: Default::default(),
+            fragment: Some(wgpu::FragmentState {
+                module: shader,
+                entry_point: Some("fs_light_shadow"),
+                compilation_options: Default::default(),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: lshadow_format,
+                    blend: None,
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+            }),
+            multiview_mask: None,
+            cache: crate::pipeline_cache::current(),
+        });
+        let lshadow_cutout_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("light shadow cutout"),
+            bind_group_layouts: &[Some(shadow_bgl), Some(lshadow_face_layout), Some(tex_layout)],
+            immediate_size: 0,
+        });
+        let lshadow_cutout_pipe = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("light shadow cutout"),
+            layout: Some(&lshadow_cutout_layout),
+            vertex: wgpu::VertexState {
+                module: shader,
+                entry_point: Some("vs_light_shadow_cutout"),
+                compilation_options: Default::default(),
+                buffers: &[Some(vertex_layout), Some(instance_layout)],
+            },
+            primitive: wgpu::PrimitiveState {
+                topology: T::TriangleList,
+                cull_mode: None,
+                ..Default::default()
+            },
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: DEPTH_FORMAT,
+                depth_write_enabled: Some(true),
+                depth_compare: Some(C::LessEqual),
+                stencil: Default::default(),
+                bias: Default::default(),
+            }),
+            multisample: Default::default(),
+            fragment: Some(wgpu::FragmentState {
+                module: shader,
+                entry_point: Some("fs_light_shadow_cutout"),
+                compilation_options: Default::default(),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: lshadow_format,
+                    blend: None,
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+            }),
+            multiview_mask: None,
+            cache: crate::pipeline_cache::current(),
+        });
+        (lshadow_pipe, lshadow_cutout_pipe)
+    }
+
+    fn build_sun_shadow_pipelines(
+        device: &wgpu::Device,
+        shader: &wgpu::ShaderModule,
+        shadow_bgl: &wgpu::BindGroupLayout,
+        sun_pass_layout: &wgpu::BindGroupLayout,
+        tex_layout: &wgpu::BindGroupLayout,
+    ) -> (
+        wgpu::RenderPipeline,
+        wgpu::RenderPipeline,
+        wgpu::RenderPipeline,
+        wgpu::RenderPipeline,
+        wgpu::RenderPipeline,
+    ) {
+        use wgpu::CompareFunction as C;
+        use wgpu::PrimitiveTopology as T;
+        let vertex_layout = wgpu::VertexBufferLayout {
+            array_stride: std::mem::size_of::<Vertex>() as u64,
+            step_mode: wgpu::VertexStepMode::Vertex,
+            attributes: &wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x3, 8 => Float32x2, 12 => Float32x4, 11 => Float32x4],
+        };
+        let instance_layout = wgpu::VertexBufferLayout {
+            array_stride: std::mem::size_of::<InstanceRaw>() as u64,
+            step_mode: wgpu::VertexStepMode::Instance,
+            attributes: &wgpu::vertex_attr_array![2 => Float32x4, 3 => Float32x4, 4 => Float32x4, 5 => Float32x4, 6 => Float32x4, 7 => Float32x4, 9 => Float32x4, 10 => Float32x4, 13 => Float32x4],
+        };
+        let terrain_vertex_layout = wgpu::VertexBufferLayout {
+            array_stride: std::mem::size_of::<rustudio_core::terrain::TerrainVertex>() as u64,
+            step_mode: wgpu::VertexStepMode::Vertex,
+            attributes: &wgpu::vertex_attr_array![0 => Float32x3, 1 => Snorm8x4, 2 => Uint8x4, 3 => Uint8x4, 4 => Uint8x4, 5 => Float32x4],
+        };
+        let shadow_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("shadow"),
+            bind_group_layouts: &[Some(shadow_bgl), Some(sun_pass_layout)],
+            immediate_size: 0,
+        });
+        let shadow = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("shadow"),
+            layout: Some(&shadow_layout),
+            vertex: wgpu::VertexState {
+                module: shader,
+                entry_point: Some("vs_shadow"),
+                compilation_options: Default::default(),
+                buffers: &[Some(vertex_layout.clone()), Some(instance_layout.clone())],
+            },
+            primitive: wgpu::PrimitiveState {
+                topology: T::TriangleList,
+                cull_mode: None,
+                ..Default::default()
+            },
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: DEPTH_FORMAT,
+                depth_write_enabled: Some(true),
+                depth_compare: Some(C::LessEqual),
+                stencil: Default::default(),
+                bias: Default::default(),
+            }),
+            multisample: Default::default(),
+            fragment: None,
+            multiview_mask: None,
+            cache: crate::pipeline_cache::current(),
+        });
+        let shadow_cutout_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("shadow cutout"),
+            bind_group_layouts: &[Some(shadow_bgl), Some(sun_pass_layout), Some(tex_layout)],
+            immediate_size: 0,
+        });
+        let shadow_cutout = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("shadow cutout"),
+            layout: Some(&shadow_cutout_layout),
+            vertex: wgpu::VertexState {
+                module: shader,
+                entry_point: Some("vs_shadow_cutout"),
+                compilation_options: Default::default(),
+                buffers: &[Some(vertex_layout), Some(instance_layout)],
+            },
+            primitive: wgpu::PrimitiveState {
+                topology: T::TriangleList,
+                cull_mode: None,
+                ..Default::default()
+            },
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: DEPTH_FORMAT,
+                depth_write_enabled: Some(true),
+                depth_compare: Some(C::LessEqual),
+                stencil: Default::default(),
+                bias: Default::default(),
+            }),
+            multisample: Default::default(),
+            fragment: Some(wgpu::FragmentState {
+                module: shader,
+                entry_point: Some("fs_shadow_cutout"),
+                compilation_options: Default::default(),
+                targets: &[],
+            }),
+            multiview_mask: None,
+            cache: crate::pipeline_cache::current(),
+        });
+        let solid_shadow_layout = wgpu::VertexBufferLayout {
+            array_stride: std::mem::size_of::<rustudio_core::terrain::TerrainVertex>() as u64,
+            step_mode: wgpu::VertexStepMode::Vertex,
+            attributes: &wgpu::vertex_attr_array![0 => Float32x3],
+        };
+        let terrain_shadow = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("terrain shadow"),
+            layout: Some(&shadow_layout),
+            vertex: wgpu::VertexState {
+                module: shader,
+                entry_point: Some("vs_terrain_solid_shadow"),
+                compilation_options: Default::default(),
+                buffers: &[Some(solid_shadow_layout.clone())],
+            },
+            primitive: wgpu::PrimitiveState {
+                topology: T::TriangleList,
+                cull_mode: None,
+                ..Default::default()
+            },
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: DEPTH_FORMAT,
+                depth_write_enabled: Some(true),
+                depth_compare: Some(C::LessEqual),
+                stencil: Default::default(),
+                bias: Default::default(),
+            }),
+            multisample: Default::default(),
+            fragment: None,
+            multiview_mask: None,
+            cache: crate::pipeline_cache::current(),
+        });
+        let terrain_shadow_back = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("terrain shadow back"),
+            layout: Some(&shadow_layout),
+            vertex: wgpu::VertexState {
+                module: shader,
+                entry_point: Some("vs_terrain_solid_shadow"),
+                compilation_options: Default::default(),
+                buffers: &[Some(solid_shadow_layout)],
+            },
+            primitive: wgpu::PrimitiveState {
+                topology: T::TriangleList,
+                cull_mode: Some(wgpu::Face::Back),
+                ..Default::default()
+            },
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: DEPTH_FORMAT,
+                depth_write_enabled: Some(true),
+                depth_compare: Some(C::LessEqual),
+                stencil: Default::default(),
+                bias: Default::default(),
+            }),
+            multisample: Default::default(),
+            fragment: None,
+            multiview_mask: None,
+            cache: crate::pipeline_cache::current(),
+        });
+        let grass_shadow = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("grass shadow"),
+            layout: Some(&shadow_layout),
+            vertex: wgpu::VertexState {
+                module: shader,
+                entry_point: Some("vs_terrain_shadow"),
+                compilation_options: Default::default(),
+                buffers: &[Some(terrain_vertex_layout)],
+            },
+            primitive: wgpu::PrimitiveState {
+                topology: T::TriangleList,
+                cull_mode: Some(wgpu::Face::Back),
+                ..Default::default()
+            },
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: DEPTH_FORMAT,
+                depth_write_enabled: Some(true),
+                depth_compare: Some(C::LessEqual),
+                stencil: Default::default(),
+                bias: Default::default(),
+            }),
+            multisample: Default::default(),
+            fragment: None,
+            multiview_mask: None,
+            cache: crate::pipeline_cache::current(),
+        });
+        (shadow, shadow_cutout, terrain_shadow, terrain_shadow_back, grass_shadow)
+    }
+
+    fn ensure_sun_shadow_pipelines(&mut self) {
+        if self.shadow.is_some() {
+            return;
+        }
+        let Some(sun) = self.sun.as_ref() else {
+            return;
+        };
+        let (s, sc, ts, tsb, gs) = Self::build_sun_shadow_pipelines(
+            &self.device,
+            &self.base_shader,
+            &self.shadow_bgl,
+            &sun.pass_layout,
+            &self.tex_layout,
+        );
+        self.shadow = Some(s);
+        self.shadow_cutout = Some(sc);
+        self.terrain_shadow = Some(ts);
+        self.terrain_shadow_back = Some(tsb);
+        self.grass_shadow = Some(gs);
+    }
+
+    fn ensure_light_shadow_pipelines(&mut self) {
+        if self.lshadow_pipe.is_some() {
+            return;
+        }
+        let lshadow_format = LightShadows::format(&self.caps);
+        let (p, pc) = Self::build_light_shadow_pipelines(
+            &self.device,
+            &self.base_shader,
+            &self.shadow_bgl,
+            &self.lshadow_face_layout,
+            &self.tex_layout,
+            lshadow_format,
+        );
+        self.lshadow_pipe = Some(p);
+        self.lshadow_cutout_pipe = Some(pc);
+    }
+
     fn ensure_target(&mut self, rs: &egui_wgpu::RenderState, size: [u32; 2], samples: u32) -> bool {
         if self.target.as_ref().is_some_and(|t| t.size == size && t.samples == samples) {
             return self.ensure_pipelines(rs, samples);
@@ -6431,8 +6571,23 @@ impl Renderer {
         if !self.ensure_pipelines(rs, samples) {
             return false;
         }
+        if self.try_make_target(rs, size, samples) {
+            return true;
+        }
+        if samples > 1 {
+            self.target = None;
+            if self.ensure_pipelines(rs, 1) && self.try_make_target(rs, size, 1) {
+                return true;
+            }
+        }
+        self.target.is_some()
+    }
+
+    fn try_make_target(&mut self, rs: &egui_wgpu::RenderState, size: [u32; 2], samples: u32) -> bool {
         let device = &rs.device;
         let viewport = self.pipelines(samples);
+        let oom_scope = device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
+        let val_scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
         let tex =
             |label: &str, format: wgpu::TextureFormat, samples: u32, usage: wgpu::TextureUsages| {
                 device.create_texture(&wgpu::TextureDescriptor {
@@ -6475,7 +6630,6 @@ impl Renderer {
             "viewport-depth",
             DEPTH_FORMAT,
             samples,
-            // (read by the world GUI pass)
             wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
         );
         let scene_copy = tex(
@@ -6498,8 +6652,6 @@ impl Renderer {
                 wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&glass_depth) },
             ],
         });
-        // SSAO intermediate target dimensions (quarter-res on Android for 4x less tile bandwidth;
-        // 1x1 dummy on PowerVR where SSAO is permanently skipped).
         let half = if self.caps.is_powervr() {
             [1, 1]
         } else if cfg!(target_os = "android") {
@@ -6537,8 +6689,6 @@ impl Renderer {
                 ],
             })
         };
-        // down (input unused) → a … occlusion reads the depth → a, blur
-        // across a → b, blur down b → a, apply reads a.
         let ssao_bgs = [
             ssao_bg("ssao down", &ssao_views[1]),
             ssao_bg("ssao", &ssao_depth_view),
@@ -6554,6 +6704,16 @@ impl Renderer {
                 | wgpu::TextureUsages::COPY_SRC,
         );
         let display_view = display.create_view(&Default::default());
+        let val_err = crate::gpu_caps::pop_error_scope(val_scope);
+        let oom_err = crate::gpu_caps::pop_error_scope(oom_scope);
+        if let Some(err) = oom_err {
+            crate::gpu_health::record_uncaptured(&err);
+            return false;
+        }
+        if let Some(err) = val_err {
+            log::warn!(target: "rustudio::gpu", "viewport target creation failed ({samples}x {}x{}): {err}", size[0], size[1]);
+            return false;
+        }
         self.postfx.rebuild_targets(device, size, samples, &hdr_view, &depth_view);
         let mut egui_renderer = rs.renderer.write();
         match self.texture_id {
@@ -6627,7 +6787,16 @@ impl Renderer {
         // (effects light themselves from the frame's local lights)
         pass.lights = self.lights_buf.clone();
         pass.n_lights = self.gui_n_lights;
-        let drew = pass.effects(rs, &t.hdr_view, t.size, &t.depth, batches, fx, tone_curve, self.gui_fog.0, self.gui_fog.1, self.gui_exposure);
+        let drew = if self.batch_frame_submit {
+            if let Some(cmd) = pass.effects_cmd(rs, &t.hdr_view, t.size, &t.depth, batches, fx, tone_curve, self.gui_fog.0, self.gui_fog.1, self.gui_exposure) {
+                self.pending_cmds.push(cmd);
+                true
+            } else {
+                false
+            }
+        } else {
+            pass.effects(rs, &t.hdr_view, t.size, &t.depth, batches, fx, tone_curve, self.gui_fog.0, self.gui_fog.1, self.gui_exposure)
+        };
         if drew || deferred {
             self.finish_again(rs);
         }
@@ -6664,11 +6833,15 @@ impl Renderer {
                 work.push((h, meshes));
             }
         }
-        pass.draw(&rs.device, &rs.queue, t.size, t.samples, &t.depth, &t.display_view, self.last_view_proj, &work);
+        if self.batch_frame_submit {
+            if let Some(cmd) = pass.draw_cmd(&rs.device, &rs.queue, t.size, t.samples, &t.depth, &t.display_view, self.last_view_proj, &work) {
+                self.pending_cmds.push(cmd);
+            }
+        } else {
+            pass.draw(&rs.device, &rs.queue, t.size, t.samples, &t.depth, &t.display_view, self.last_view_proj, &work);
+        }
     }
 
-    /// 3D viewport adornments (collaborator camera gizmos, adorn.rs) drawn
-    /// onto the finished image, depth-tested against the scene's depth buffer.
     pub fn draw_adorn(&mut self, rs: &egui_wgpu::RenderState, list: &[crate::adorn::AdornDraw]) {
         if list.is_empty() {
             return;
@@ -6676,10 +6849,15 @@ impl Renderer {
         let Some(t) = self.target.as_ref() else { return };
         let pass = self.adorn[sample_slot(t.samples)]
             .get_or_insert_with(|| crate::adorn::AdornPass::new(&rs.device, &rs.queue, DISPLAY_FORMAT, t.samples));
-        pass.draw(&rs.device, &rs.queue, &t.depth, &t.display_view, self.last_view_proj, list);
+        if self.batch_frame_submit {
+            if let Some(cmd) = pass.draw_cmd(&rs.device, &rs.queue, &t.depth, &t.display_view, self.last_view_proj, list) {
+                self.pending_cmds.push(cmd);
+            }
+        } else {
+            pass.draw(&rs.device, &rs.queue, &t.depth, &t.display_view, self.last_view_proj, list);
+        }
     }
 
-    /// Re-run post-processing after world GUIs and effects are drawn into HDR.
     fn finish_again(&mut self, rs: &egui_wgpu::RenderState) {
         let _b = rustudio_core::bench::scope("fx_post_again");
         let Some(target) = self.target.as_ref() else { return };
@@ -6692,7 +6870,26 @@ impl Renderer {
             &self.last_postfx,
             false,
         );
-        rs.queue.submit([encoder.finish()]);
+        let cmd = encoder.finish();
+        if self.batch_frame_submit {
+            self.pending_cmds.push(cmd);
+        } else {
+            rs.queue.submit([cmd]);
+        }
+    }
+
+    pub fn flush_frame_submits(&mut self, rs: &egui_wgpu::RenderState) {
+        self.batch_frame_submit = false;
+        let cmds = std::mem::take(&mut self.pending_cmds);
+        if !cmds.is_empty() {
+            let _s = rustudio_core::bench::scope("r_submit_batch");
+            rs.queue.submit(cmds);
+        }
+        if let Some(slot) = self.pending_cloud_slot.take() {
+            if let Some(c) = self.clouds[slot].as_mut() {
+                c.after_submit();
+            }
+        }
     }
 
     /// The last frame's fog (`Globals::fog`) and its linear colour, as
@@ -6778,6 +6975,9 @@ impl Renderer {
         if !self.ensure_target(rs, size, samples) {
             self.defer_postfx = false;
             return None;
+        }
+        if let Some(t) = self.target.as_ref() {
+            samples = t.samples;
         }
         if frame.probe.as_ref().is_some_and(|pf| pf.tasks.iter().any(|t| matches!(t, env_probe_gpu::Task::Face(_)))) {
             if !self.ensure_pipelines(rs, self.probe_samples) {
@@ -7189,7 +7389,15 @@ impl Renderer {
         // Stable index sorts using reusable `scratch.sort_order` (in-place
         // cycle permutation preserves each scratch Vec's allocated capacity).
         let sort_order = &mut scratch.sort_order;
-        sort_stable_by_with_order(dyn_opaque, sort_order, |a, b| a.0.cmp(&b.0));
+        let dyn_bucket = |r: &InstanceRaw| -> u32 {
+            let dx = r.r0[3] - cam.x;
+            let dy = r.r1[3] - cam.y;
+            let dz = r.r2[3] - cam.z;
+            ((dx * dx + dy * dy + dz * dz).min(1.0e12) as u32) >> 10
+        };
+        sort_stable_by_with_order(dyn_opaque, sort_order, |a, b| {
+            (dyn_bucket(&a.1), a.0).cmp(&(dyn_bucket(&b.1), b.0))
+        });
         sort_stable_by_with_order(dyn_cutout, sort_order, |a, b| a.0.cmp(&b.0));
         sort_stable_by_with_order(dyn_decal, sort_order, |a, b| a.0.cmp(&b.0));
         // Glass samples the opaque scene and must precede other transparents.
@@ -7396,6 +7604,9 @@ impl Renderer {
             }
             [false; crate::sun_shadow::CASCADES]
         };
+        if sun_due.iter().any(|&d| d) {
+            self.ensure_sun_shadow_pipelines();
+        }
 
         if !self.reduced
             && !self.caps.is_powervr()
@@ -7406,6 +7617,9 @@ impl Renderer {
         {
             self.lshadow = Some(LightShadows::new(device, &self.caps, &self.lshadow_face_layout));
             self.rebind_globals(device);
+        }
+        if self.lshadow.is_some() {
+            self.ensure_light_shadow_pipelines();
         }
         let scene_lod = |key: (usize, usize), instances: &[InstanceRaw]| {
             self.meshes.get(key.0).map_or(0, |mesh| mesh.scene_lod(mesh_lod_view, instances))
@@ -7835,7 +8049,11 @@ impl Renderer {
                     }
                     h.finish()
                 };
-                if let Some(ls) = self.lshadow.as_mut() {
+                if let (Some(ls), Some(lshadow_pipe), Some(lshadow_cutout_pipe)) = (
+                    self.lshadow.as_mut(),
+                    self.lshadow_pipe.as_ref(),
+                    self.lshadow_cutout_pipe.as_ref(),
+                ) {
                     if ls.key != Some(key) {
                     ls.key = Some(key);
                     let n = rustudio_core::mech::LSHADOW_MAX_LIGHTS;
@@ -7893,7 +8111,7 @@ impl Renderer {
                         occlusion_query_set: None,
                         multiview_mask: None,
                     });
-                    pass.set_pipeline(&self.lshadow_pipe);
+                    pass.set_pipeline(lshadow_pipe);
                     pass.set_bind_group(0, &self.shadow_globals_bg, &[]);
                     pass.set_vertex_buffer(1, self.static_buf.slice(..));
                     // (one pass, only part meshes bind slot 0 in it)
@@ -7929,7 +8147,7 @@ impl Renderer {
                             let (x, y) = ((k % cols) * face_px, (k / cols) * face_px);
                             pass.set_viewport(x as f32, y as f32, face_px as f32, face_px as f32, 0.0, 1.0);
                             pass.set_scissor_rect(x, y, face_px, face_px);
-                            pass.set_pipeline(&self.lshadow_pipe);
+                            pass.set_pipeline(lshadow_pipe);
                             pass.set_bind_group(1, &ls.face_bg, &[k * LSHADOW_FACE_STRIDE as u32]);
                             for &bi in near.iter() {
                                 let b = &self.st.batches[bi];
@@ -7952,7 +8170,7 @@ impl Renderer {
                                 }
                             }
                             if !near_cutout.is_empty() {
-                                pass.set_pipeline(&self.lshadow_cutout_pipe);
+                                pass.set_pipeline(lshadow_cutout_pipe);
                                 pass.set_bind_group(1, &ls.face_bg, &[k * LSHADOW_FACE_STRIDE as u32]);
                                 let mut bound_t = usize::MAX;
                                 for &bi in near_cutout.iter() {
@@ -8275,6 +8493,15 @@ impl Renderer {
                 }
             }
         };
+        let ssao_on = !self.caps.is_powervr()
+            && frame.globals.ssao[3] >= 0.5
+            && frame.quality.map_or_else(
+                || rustudio_core::rustudio_settings::performance_value("ssao") != "off",
+                |profile| profile.ssao(),
+            );
+        let keep_depth_after_last = ssao_on
+            || self.need_depth_after_render
+            || self.postfx.needs_depth(&self.last_postfx);
         let scene_pass = |encoder: &mut wgpu::CommandEncoder, label: &str, first: bool, last: bool, resolve: bool| {
             encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some(label),
@@ -8291,8 +8518,7 @@ impl Renderer {
                     view: &target.depth,
                     depth_ops: Some(wgpu::Operations {
                         load: if first { wgpu::LoadOp::Clear(0.0) } else { wgpu::LoadOp::Load },
-                        // Kept: the world GUI pass tests against it (round 23).
-                        store: wgpu::StoreOp::Store,
+                        store: if last && !keep_depth_after_last { wgpu::StoreOp::Discard } else { wgpu::StoreOp::Store },
                     }),
                     stencil_ops: None,
                 }),
@@ -8305,31 +8531,6 @@ impl Renderer {
         // The see-through encoding: the MSAA scene copied in (per sample),
         // then a pass drawing into it with the scene's depth.
         let see_begin = |encoder: &mut wgpu::CommandEncoder| {
-            {
-                let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                    label: Some("see-through encode"),
-                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                        view: &target.see,
-                        depth_slice: None,
-                        resolve_target: None,
-                        // Clear to transparent in on-chip tile memory (zero-bandwidth
-                        // on Mali/Adreno TBDR instead of full-screen DRAM LoadOp::Load).
-                        ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT), store: wgpu::StoreOp::Store },
-                    })],
-                    depth_stencil_attachment: None,
-                    timestamp_writes: None,
-                    occlusion_query_set: None,
-                    multiview_mask: None,
-                });
-                pass.set_pipeline(&viewport.see.encode);
-                pass.set_bind_group(0, &self.globals_bg, &[]);
-                pass.set_bind_group(1, &target.see_encode_bg, &[]);
-                for &[x, y, w, h] in see_rects {
-                    pass.set_scissor_rect(x, y, w, h);
-                    pass.draw(0..3, 0..1);
-                }
-            }
-            crate::gpu_timing::mark(encoder, "gpu: see-through encode (bounded)");
             let mut pass = encoder
                 .begin_render_pass(&wgpu::RenderPassDescriptor {
                     label: Some("see-through"),
@@ -8337,11 +8538,11 @@ impl Renderer {
                         view: &target.see,
                         depth_slice: None,
                         resolve_target: None,
-                        ops: wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store },
+                        ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT), store: wgpu::StoreOp::Store },
                     })],
                     depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
                         view: &target.depth,
-                        depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store }),
+                        depth_ops: None,
                         stencil_ops: None,
                     }),
                     timestamp_writes: None,
@@ -8349,7 +8550,14 @@ impl Renderer {
                     multiview_mask: None,
                 })
                 .forget_lifetime();
+            pass.set_pipeline(&viewport.see.encode);
             pass.set_bind_group(0, &self.globals_bg, &[]);
+            pass.set_bind_group(1, &target.see_encode_bg, &[]);
+            for &[x, y, w, h] in see_rects {
+                pass.set_scissor_rect(x, y, w, h);
+                pass.draw(0..3, 0..1);
+            }
+            pass.set_scissor_rect(0, 0, target.size[0], target.size[1]);
             pass.set_bind_group(2, &target.glass_bg, &[]);
             pass
         };
@@ -8580,7 +8788,8 @@ impl Renderer {
                 pass.set_bind_group(0, &self.globals_bg, &[]);
                 pass.set_bind_group(1, &self.textures[0], &[]);
                 pass.set_bind_group(2, &target.glass_bg, &[]);
-                if !gl_sky_first {
+                let clouds_active = self.clouds[cloud_slot].as_ref().is_some_and(|c| frame.clouds.is_some() && c.is_active());
+                if !gl_sky_first && !clouds_active {
                     pass.set_pipeline(&viewport.sky);
                     pass.draw(0..3, 0..1);
                 }
@@ -8750,12 +8959,7 @@ impl Renderer {
         // SSAO, then its multiply into the scene.
         // Performance > Ambient occlusion Off skips both (a full-resolution
         // pass on a weak chip).
-        if !self.caps.is_powervr()
-            && frame.globals.ssao[3] >= 0.5
-            && frame.quality.map_or_else(
-                || rustudio_core::rustudio_settings::performance_value("ssao") != "off",
-                |profile| profile.ssao(),
-            ) {
+        if ssao_on {
             // On Android SSAO_FAST_APPLY uses direct multiplicative blending without
             // sampling scene_copy, eliminating a full-screen HDR copy every frame.
             if !cfg!(target_os = "android") {
@@ -8810,11 +9014,16 @@ impl Renderer {
         let r_scope = rustudio_core::bench::scope("r_finish");
         let commands = encoder.finish();
         drop(r_scope);
-        let r_scope = rustudio_core::bench::scope("r_submit");
-        queue.submit([commands]);
-        drop(r_scope);
-        if let Some(c) = self.clouds[cloud_slot].as_mut() {
-            c.after_submit();
+        if self.batch_frame_submit {
+            self.pending_cmds.push(commands);
+            self.pending_cloud_slot = Some(cloud_slot);
+        } else {
+            let r_scope = rustudio_core::bench::scope("r_submit");
+            queue.submit([commands]);
+            drop(r_scope);
+            if let Some(c) = self.clouds[cloud_slot].as_mut() {
+                c.after_submit();
+            }
         }
         self.stats = stats;
         self.scratch = scratch;
@@ -9713,7 +9922,7 @@ impl Renderer {
         self.sun_cache.slots = [None, None, None, None];
         self.lshadow = None;
         self.last_grass_shadow_cam = None;
-        self.materials = MaterialArrays::new(&self.device, 1, 1, self.caps.compact_mat_params());
+        self.materials = MaterialArrays::new(&self.device, &self.queue, 1, 1, self.caps.compact_mat_params());
         if self.static_buf.size() > (2 << 20) {
             self.static_cap = 1024;
             self.static_buf = Self::make_buf(
@@ -10356,7 +10565,7 @@ fn shader_source_all() -> String {
         m::LIGHTOCC_DENSITY,
         m::LIGHTOCC_START_VOXELS,
         m::LIGHTOCC_LIGHT_SKIP_VOXELS,
-        m::LIGHTOCC_MAX_STEPS,
+        if cfg!(target_os = "android") { 12.0_f32 } else { m::LIGHTOCC_MAX_STEPS },
         m::ATMOS_T_EPS,
         m::ATMOS_FOG_MIP,
         m::ATMOS_ENV_CUBE_LEVELS,
@@ -10383,7 +10592,7 @@ fn shader_source_all() -> String {
         m::EVSM_BLEED_CUT,
         m::LSHADOW_ATLAS / m::LSHADOW_FACE,
         m::LSHADOW_FACE as f32 / m::LSHADOW_ATLAS as f32,
-        format!("const SSAO_FAST_APPLY: bool = {};\nconst TERRAIN_CAPTURE_ID: bool = {};\nconst TERRAIN_CAPTURE_NO_AO: bool = {};\nconst DETILE_LEVELS: f32 = {:?};\nconst WANG_CELLS: f32 = {:?};\nconst MATERIAL_DIFFUSE_FADE_DEPTH: f32 = {:?};\nconst MATERIAL_LQ_DIFFUSE_CUTOFF: f32 = {:?};\n{}", cfg!(target_os = "android"), std::env::var_os("RUSTUDIO_TERRAIN_CAPTURE_ID").is_some(), std::env::var_os("RUSTUDIO_TERRAIN_CAPTURE_NO_AO").is_some(), m::DETILE_LEVELS, m::WANG_CELLS, m::MATERIAL_DIFFUSE_FADE_DEPTH, m::MATERIAL_LQ_DIFFUSE_CUTOFF, format!("{grass}{}", include_str!("shader.wgsl")))
+        format!("const SSAO_FAST_APPLY: bool = {};\nconst SSAO_DOWN_STEP: i32 = {};\nconst SSAO_STEPS: u32 = {}u;\nconst SSAO_BLUR_RADIUS: i32 = {};\nconst MOBILE_FAST_DETILE: bool = {};\nconst TERRAIN_CAPTURE_ID: bool = {};\nconst TERRAIN_CAPTURE_NO_AO: bool = {};\nconst DETILE_LEVELS: f32 = {:?};\nconst WANG_CELLS: f32 = {:?};\nconst MATERIAL_DIFFUSE_FADE_DEPTH: f32 = {:?};\nconst MATERIAL_LQ_DIFFUSE_CUTOFF: f32 = {:?};\n{}", cfg!(target_os = "android"), if cfg!(target_os = "android") { 4 } else { 2 }, if cfg!(target_os = "android") { 4u32 } else { 7u32 }, if cfg!(target_os = "android") { 2 } else { 3 }, cfg!(target_os = "android"), std::env::var_os("RUSTUDIO_TERRAIN_CAPTURE_ID").is_some(), std::env::var_os("RUSTUDIO_TERRAIN_CAPTURE_NO_AO").is_some(), m::DETILE_LEVELS, m::WANG_CELLS, m::MATERIAL_DIFFUSE_FADE_DEPTH, m::MATERIAL_LQ_DIFFUSE_CUTOFF, format!("{grass}{}", include_str!("shader.wgsl")))
     )
 }
 

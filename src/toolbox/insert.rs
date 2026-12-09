@@ -207,6 +207,9 @@ pub fn prepare(h: &dyn Http, job: u64, mut asset: Asset, target: Target, cancel:
                     std::thread::sleep(std::time::Duration::from_millis(10));
                 }
             }
+            if asset.price.is_free() && h.signed_in() {
+                let _ = api::acquire_free(h, &asset);
+            }
             let bytes = match download(h, asset.id, cancel) {
                 Ok(b) => b,
                 Err(Failure::Forbidden(_)) if asset.price.is_free() => {

@@ -213,6 +213,8 @@ impl Default for Mcp {
 
 impl Drop for Mcp {
     fn drop(&mut self) {
+        #[cfg(target_os = "android")]
+        crate::android::jni::set_mcp_foreground_service_active(false);
         if let Some(f) = self.session_file.take() {
             let _ = std::fs::remove_file(f);
         }
@@ -281,6 +283,7 @@ impl Mcp {
     pub fn toggle_public_tunnel(&mut self) {
         if self.tunnel.is_some() {
             self.tunnel = None;
+            self.sync_android_foreground_service();
             return;
         }
         if let Some(port) = self.port() {
@@ -294,7 +297,20 @@ impl Mcp {
                 self.settings.connect_code.clone(),
                 self.settings.token.clone(),
             ));
+            self.sync_android_foreground_service();
         }
+    }
+
+    fn sync_android_foreground_service(&self) {
+        #[cfg(target_os = "android")]
+        {
+            let active = self.server.is_some() || self.tunnel.is_some();
+            crate::android::jni::set_mcp_foreground_service_active(active);
+        }
+    }
+
+    pub fn has_urgent_work(&self) -> bool {
+        !self.pending.is_empty() || !self.confirm.is_empty()
     }
 
     /// Re-registers the active tunnel with the relay after `connect_code`,
@@ -352,6 +368,7 @@ impl Mcp {
                 Ok(s) => {
                     self.error = None;
                     self.server = Some(s);
+                    self.sync_android_foreground_service();
                 }
                 Err(e) => self.error = Some(e),
             }
@@ -366,6 +383,7 @@ impl Mcp {
     fn stop_server(&mut self) {
         self.tunnel = None;
         self.server = None;
+        self.sync_android_foreground_service();
         self.shared.lock().unwrap().clients.clear();
         // Calls still queued or running get an answer.
         for p in self.pending.drain(..) {

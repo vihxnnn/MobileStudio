@@ -622,7 +622,17 @@ enum Tok {
     Num,
     Comment,
     Op,
+    Directive,
+    Attribute,
+    Type,
 }
+
+const LUAU_TYPE_NAMES: &[&str] = &[
+    "number", "string", "boolean", "table", "any", "unknown", "never", "thread", "buffer",
+    "Vector3", "Vector2", "CFrame", "Color3", "UDim2", "UDim", "Instance", "BasePart",
+    "Model", "Player", "Script", "LocalScript", "ModuleScript", "EnumItem",
+    "RBXScriptSignal", "RBXScriptConnection",
+];
 
 /// Splits Luau source into coloured spans (byte ranges).
 fn tokenize(src: &str) -> Vec<(std::ops::Range<usize>, Tok)> {
@@ -655,9 +665,31 @@ fn tokenize(src: &str) -> Vec<(std::ops::Range<usize>, Tok)> {
         let c = b[i];
         let start = i;
         if c == b'-' && b.get(i + 1) == Some(&b'-') {
-            i = long_bracket(i + 2)
+            let is_long = long_bracket(i + 2);
+            i = is_long
                 .unwrap_or_else(|| src[i..].find('\n').map(|p| i + p).unwrap_or(src.len()));
-            out.push((start..i, Tok::Comment));
+            let is_directive = is_long.is_none()
+                && b.get(start + 2) == Some(&b'!')
+                && {
+                    let dir_word = src[start + 3..i]
+                        .trim_start()
+                        .split_whitespace()
+                        .next()
+                        .unwrap_or("");
+                    matches!(
+                        dir_word,
+                        "strict" | "nonstrict" | "nocheck" | "native" | "nolint" | "optimize"
+                    )
+                };
+            out.push((start..i, if is_directive { Tok::Directive } else { Tok::Comment }));
+        } else if c == b'@'
+            && b.get(i + 1).is_some_and(|ch| ch.is_ascii_alphabetic() || *ch == b'_')
+        {
+            i += 1;
+            while i < b.len() && (b[i].is_ascii_alphanumeric() || b[i] == b'_') {
+                i += 1;
+            }
+            out.push((start..i, Tok::Attribute));
         } else if c == b'"' || c == b'\'' || c == b'`' {
             i += 1;
             while i < b.len() && b[i] != c && b[i] != b'\n' {
@@ -688,8 +720,20 @@ fn tokenize(src: &str) -> Vec<(std::ops::Range<usize>, Tok)> {
                     .unwrap_or(rest.len());
                 matches!(&rest[..next_end], "local" | "const" | "function" | "type")
             };
+            let is_type_pos = !after_dot && LUAU_TYPE_NAMES.contains(&word) && {
+                let before = src[..start].trim_end_matches([' ', '\t']);
+                let after = src[i..].trim_start_matches([' ', '\t']);
+                let preceded_by_type_op = before.ends_with(':')
+                    || before.ends_with("->")
+                    || before.ends_with('|')
+                    || before.ends_with('&');
+                let followed_by_call = after.starts_with('(') || after.starts_with('.');
+                preceded_by_type_op && !followed_by_call
+            };
             let t = if KEYWORDS.contains(&word) || is_export_kw {
                 Tok::Keyword
+            } else if is_type_pos {
+                Tok::Type
             } else if GLOBALS.contains(&word) && !after_dot {
                 Tok::Global
             } else {
@@ -971,6 +1015,7 @@ fn highlight_with_matches(
     let use_light_syntax = pal.is_light && sc.background == default_dark_bg && sc.text == default_dark_text;
     let mut m_cursor = 0usize;
     for (range, tok) in tokenize(src) {
+        let type_col = crate::studio_settings::color("Studio", "TypeColor", Color32::from_rgb(82, 139, 255));
         let color = if use_light_syntax {
             match tok {
                 Tok::Plain => pal.text,
@@ -980,6 +1025,9 @@ fn highlight_with_matches(
                 Tok::Num => Color32::from_rgb(176, 98, 16),
                 Tok::Comment => pal.text_dim,
                 Tok::Op => pal.text_muted,
+                Tok::Directive => Color32::from_rgb(138, 43, 180),
+                Tok::Attribute => Color32::from_rgb(176, 108, 12),
+                Tok::Type => Color32::from_rgb(16, 124, 148),
             }
         } else {
             match tok {
@@ -990,6 +1038,9 @@ fn highlight_with_matches(
                 Tok::Num => sc.number,
                 Tok::Comment => sc.comment,
                 Tok::Op => sc.operator,
+                Tok::Directive => Color32::from_rgb(198, 120, 221),
+                Tok::Attribute => Color32::from_rgb(229, 192, 123),
+                Tok::Type => type_col,
             }
         };
         while m_cursor < matches.len() && matches[m_cursor].end <= range.start {
@@ -1254,6 +1305,8 @@ pub struct ScriptBuf {
     pub text: String,
     last_doc_source: String,
     pub error: Option<(usize, String)>,
+    pub diagnostics: Vec<crate::luau_intellisense::ScriptDiagnostic>,
+    diag_settings_sig: (bool, u32, bool, bool, bool),
     checked: Option<String>,
     edited: Instant,
     /// Plugins' ScriptEditorService analysis results (line, message) and
@@ -1452,6 +1505,8 @@ impl Editor {
                 text: source.clone(),
                 last_doc_source: source,
                 error: None,
+                diagnostics: Vec::new(),
+                diag_settings_sig: (true, 0, true, true, true),
                 checked: None,
                 edited: Instant::now(),
                 plugin_diags: Vec::new(),
@@ -1606,6 +1661,8 @@ impl Editor {
             text: source.clone(),
             last_doc_source: source.clone(),
             error: None,
+            diagnostics: Vec::new(),
+            diag_settings_sig: (true, 0, true, true, true),
             checked: None,
             edited: Instant::now(),
             plugin_diags: Vec::new(),
@@ -1637,12 +1694,49 @@ impl Editor {
             buf.checked = None;
             buf.ac.open = false;
         }
-        // Compile check once typing pauses.
-        if buf.checked.as_deref() != Some(buf.text.as_str())
-            && buf.edited.elapsed() > Duration::from_millis(250)
-        {
-            buf.error = runtime::check_syntax(&buf.text, &full_name);
+        let enable_analysis = crate::studio_settings::flag("Studio", "Enable Script Analysis", true);
+        let default_mode_idx = match crate::studio_settings::get("Studio", "DefaultTypeCheckMode") {
+            Some(crate::studio_settings::Val::Enum(v)) => v,
+            _ => 0,
+        };
+        let enable_type_checking = crate::studio_settings::flag("Studio", "EnableLuauTypeChecking", true);
+        let enable_unused_lint = crate::studio_settings::flag("Studio", "EnableUnusedLocalLint", true);
+        let enable_deprecated_lint = crate::studio_settings::flag("Studio", "EnableDeprecatedApiLint", true);
+        let diag_sig = (
+            enable_analysis,
+            default_mode_idx,
+            enable_type_checking,
+            enable_unused_lint,
+            enable_deprecated_lint,
+        );
+        let needs_recheck = buf.checked.as_deref() != Some(buf.text.as_str())
+            || buf.diag_settings_sig != diag_sig;
+        if needs_recheck && (buf.diag_settings_sig != diag_sig || buf.edited.elapsed() > Duration::from_millis(250)) {
+            if enable_analysis {
+                let default_mode = match default_mode_idx {
+                    1 => crate::luau_intellisense::LuauTypeMode::Strict,
+                    2 => crate::luau_intellisense::LuauTypeMode::Nocheck,
+                    _ => crate::luau_intellisense::LuauTypeMode::Nonstrict,
+                };
+                let opts = crate::luau_intellisense::AnalysisOptions {
+                    default_mode,
+                    enable_type_checking,
+                    enable_unused_local_lint: enable_unused_lint,
+                    enable_deprecated_api_lint: enable_deprecated_lint,
+                    enable_local_shadow_lint: true,
+                };
+                let diags = crate::luau_intellisense::analyze_script_with_options(&buf.text, &full_name, opts);
+                buf.error = diags
+                    .iter()
+                    .find(|d| d.code == "E001")
+                    .map(|d| (d.line, d.message.clone()));
+                buf.diagnostics = diags;
+            } else {
+                buf.error = runtime::check_syntax(&buf.text, &full_name);
+                buf.diagnostics.clear();
+            }
             buf.checked = Some(buf.text.clone());
+            buf.diag_settings_sig = diag_sig;
         }
         // Plugins' script analysis callbacks (ScriptEditorService), once
         // typing pauses too.
@@ -1701,15 +1795,78 @@ impl Editor {
                     .small()
                     .color(pal.text_dim),
             );
+            let err_count = buf
+                .diagnostics
+                .iter()
+                .filter(|d| d.severity == crate::luau_intellisense::ScriptDiagSeverity::Error)
+                .count();
+            let warn_count = buf
+                .diagnostics
+                .iter()
+                .filter(|d| d.severity == crate::luau_intellisense::ScriptDiagSeverity::Warning)
+                .count();
+            if err_count > 0 || warn_count > 0 {
+                let (pill_bg, pill_fg, pill_text) = if err_count > 0 && warn_count > 0 {
+                    (
+                        Color32::from_rgba_unmultiplied(pal.danger.r(), pal.danger.g(), pal.danger.b(), 36),
+                        pal.danger,
+                        format!("{err_count}E · {warn_count}W"),
+                    )
+                } else if err_count > 0 {
+                    (
+                        Color32::from_rgba_unmultiplied(pal.danger.r(), pal.danger.g(), pal.danger.b(), 36),
+                        pal.danger,
+                        format!("{err_count}E"),
+                    )
+                } else {
+                    (
+                        Color32::from_rgba_unmultiplied(pal.warning.r(), pal.warning.g(), pal.warning.b(), 36),
+                        pal.warning,
+                        format!("{warn_count}W"),
+                    )
+                };
+                let pill_resp = egui::Frame::new()
+                    .fill(pill_bg)
+                    .stroke(Stroke::new(1.0, pill_fg))
+                    .corner_radius(egui::CornerRadius::same(10))
+                    .inner_margin(egui::Margin::symmetric(7, 2))
+                    .show(ui, |ui| {
+                        ui.label(RichText::new(pill_text).small().strong().color(pill_fg))
+                    })
+                    .response;
+                pill_resp.on_hover_ui(|ui| {
+                    for d in buf.diagnostics.iter().take(12) {
+                        let col = if d.severity == crate::luau_intellisense::ScriptDiagSeverity::Error {
+                            pal.danger
+                        } else {
+                            pal.warning
+                        };
+                        ui.label(
+                            RichText::new(format!("L{} [{}] {}", d.line, d.code, d.message))
+                                .small()
+                                .color(col),
+                        );
+                    }
+                    if buf.diagnostics.len() > 12 {
+                        ui.label(
+                            RichText::new(format!("... +{} more", buf.diagnostics.len() - 12))
+                                .small()
+                                .color(pal.text_dim),
+                        );
+                    }
+                });
+            }
+
             match &buf.error {
                 Some((_, msg)) => {
                     ui.label(RichText::new("⚠ Syntax error").color(pal.danger)).on_hover_text(msg);
                 }
-                None => {
+                None if err_count == 0 && warn_count == 0 => {
                     let color = pal.success;
                     ui.label(rustudio_engine::ti::text("check", 12.0).color(color));
                     ui.label(RichText::new("no syntax errors").small().color(color));
                 }
+                None => {}
             }
             if let Some((ref toast_msg, is_warn)) = active_toast {
                 let col = if is_warn { pal.warning } else { pal.success };
@@ -2837,7 +2994,7 @@ impl Editor {
         }
 
         let script_path = crate::mcp::tree::path(&self.game.doc, r);
-        let script_bps = rustudio_engine::debugger::breakpoints_for(&script_path);
+        let script_bps = rustudio_engine::debugger::breakpoints_with_state_for(&script_path);
         let pause_snap = rustudio_engine::debugger::pause_snapshot();
         let paused_line_here = pause_snap
             .as_ref()
@@ -2876,8 +3033,9 @@ impl Editor {
                         ui.label(RichText::new(summary).monospace().small().color(pal.text_dim));
                     }
                 } else {
+                    let armed_here = script_bps.values().filter(|&&en| en).count();
                     ui.label(
-                        RichText::new(format!("● Debugger armed ({} bp)", script_bps.len()))
+                        RichText::new(format!("● Debugger armed ({} bp)", armed_here))
                             .small()
                             .color(pal.danger),
                     );
@@ -2905,6 +3063,21 @@ impl Editor {
                             buf.text.chars().take(idx).filter(|&c| c == '\n').count() + 1
                         });
                     let lines = buf.text.split('\n').count().max(1);
+                    let (atlas_size, atlas_fill, font_count) = ui.ctx().fonts(|f| {
+                        (f.font_image_size(), f.font_atlas_fill_ratio(), f.definitions().font_data.len())
+                    });
+                    let atlas_gen: u64 = ui.ctx().data_mut(|d| {
+                        let id = egui::Id::new("script_editor_atlas_gen");
+                        let (mut gen, prev_size, prev_fill, prev_fonts) = d
+                            .get_temp::<(u64, [usize; 2], f32, usize)>(id)
+                            .unwrap_or((0, atlas_size, atlas_fill, font_count));
+                        if atlas_size != prev_size || atlas_fill < prev_fill || font_count != prev_fonts {
+                            gen = gen.wrapping_add(1);
+                        }
+                        d.insert_temp(id, (gen, atlas_size, atlas_fill, font_count));
+                        gen
+                    });
+                    let atlas_sig = (atlas_gen, atlas_size, ui.ctx().pixels_per_point().to_bits());
                     let gutter_key = (
                         lines,
                         error_line,
@@ -2913,10 +3086,11 @@ impl Editor {
                         pal.danger.to_array(),
                         pal.text.to_array(),
                         pal.text_dim.to_array(),
+                        atlas_sig,
                     );
                     let gutter_cache_id = egui::Id::new(("script_gutter_galley", r));
                     let cached_gutter: Option<Arc<egui::Galley>> = ui.ctx().data(|d| {
-                        d.get_temp::<((usize, Option<usize>, Option<usize>, u32, [u8; 4], [u8; 4], [u8; 4]), Arc<egui::Galley>)>(gutter_cache_id)
+                        d.get_temp::<((usize, Option<usize>, Option<usize>, u32, [u8; 4], [u8; 4], [u8; 4], (u64, [usize; 2], u32)), Arc<egui::Galley>)>(gutter_cache_id)
                             .and_then(|(k, g)| (k == gutter_key).then_some(g))
                     });
                     let galley = if let Some(g) = cached_gutter {
@@ -2977,14 +3151,15 @@ impl Editor {
                             rustudio_engine::debugger::toggle_breakpoint(&script_path, clicked_line);
                         }
                     }
-                    for &bp_line in &script_bps {
+                    for (&bp_line, &bp_enabled) in &script_bps {
                         if bp_line >= 1 && bp_line <= lines {
                             let cy = rect.min.y + 2.0 + (bp_line as f32 - 0.5) * line_h;
-                            ui.painter().circle_filled(
-                                egui::pos2(rect.min.x + 8.0, cy),
-                                4.5,
-                                pal.danger,
-                            );
+                            let center = egui::pos2(rect.min.x + 8.0, cy);
+                            if bp_enabled {
+                                ui.painter().circle_filled(center, 4.5, pal.danger);
+                            } else {
+                                ui.painter().circle_stroke(center, 4.5, Stroke::new(1.5, pal.danger));
+                            }
                         }
                     }
                     if let Some(pl) = paused_line_here {
@@ -3000,6 +3175,48 @@ impl Editor {
                                 pal.warning,
                                 egui::Stroke::NONE,
                             ));
+                        }
+                    }
+                    for d in &buf.diagnostics {
+                        if d.line >= 1 && d.line <= lines {
+                            let cy = rect.min.y + 2.0 + (d.line as f32 - 0.5) * line_h;
+                            let col = if d.severity == crate::luau_intellisense::ScriptDiagSeverity::Error {
+                                pal.danger
+                            } else {
+                                pal.warning
+                            };
+                            if !script_bps.contains_key(&d.line) {
+                                ui.painter().circle_filled(
+                                    egui::pos2(rect.min.x + 8.0, cy),
+                                    3.2,
+                                    col,
+                                );
+                            }
+                        }
+                    }
+                    if let Some(hover_pos) = gutter_resp.hover_pos() {
+                        let hovered_line = (((hover_pos.y - rect.min.y - 2.0) / line_h).floor() as isize + 1)
+                            .clamp(1, lines as isize) as usize;
+                        let line_diags: Vec<&crate::luau_intellisense::ScriptDiagnostic> = buf
+                            .diagnostics
+                            .iter()
+                            .filter(|d| d.line == hovered_line)
+                            .collect();
+                        if !line_diags.is_empty() {
+                            gutter_resp.on_hover_ui(|ui| {
+                                for d in line_diags {
+                                    let col = if d.severity == crate::luau_intellisense::ScriptDiagSeverity::Error {
+                                        pal.danger
+                                    } else {
+                                        pal.warning
+                                    };
+                                    ui.label(
+                                        RichText::new(format!("[{}] {}", d.code, d.message))
+                                            .small()
+                                            .color(col),
+                                    );
+                                }
+                            });
                         }
                     }
                     ui.painter()
@@ -3034,9 +3251,10 @@ impl Editor {
                             font.size.to_bits(),
                             matches_hash,
                             theme_sig,
+                            atlas_sig,
                         );
                         if let Some(g) = ui.ctx().data(|d| {
-                            d.get_temp::<((u64, usize, Option<usize>, bool, u32, u32, u64, ([u8; 4], [u8; 4], [u8; 4])), Arc<egui::Galley>)>(hl_cache_id)
+                            d.get_temp::<((u64, usize, Option<usize>, bool, u32, u32, u64, ([u8; 4], [u8; 4], [u8; 4]), (u64, [usize; 2], u32)), Arc<egui::Galley>)>(hl_cache_id)
                                 .and_then(|(k, g)| (k == key).then_some(g))
                         }) {
                             return g;
@@ -3078,6 +3296,72 @@ impl Editor {
                         .show(ui);
                     if let Some(prev) = prev_surrender {
                         ui.ctx().options_mut(|o| o.input_options.surrender_focus_on = prev);
+                    }
+                    if !buf.diagnostics.is_empty() {
+                        let te_rect = out.response.rect;
+                        let painter = ui.painter_at(te_rect);
+                        let src_lines: Vec<&str> = buf.text.split('\n').collect();
+                        let char_w = ui.fonts_mut(|f| f.glyph_width(&font, ' ')).max(6.0);
+                        let mut drawn_lines: std::collections::HashSet<usize> = std::collections::HashSet::new();
+                        for d in &buf.diagnostics {
+                            if d.line < 1 || d.line > src_lines.len() || !drawn_lines.insert(d.line) {
+                                continue;
+                            }
+                            let raw_l = src_lines[d.line - 1];
+                            let lead_ws = raw_l.chars().take_while(|c| *c == ' ' || *c == '\t').count();
+                            let trimmed_len = raw_l.trim().chars().count().max(1);
+                            let x0 = te_rect.min.x + (lead_ws as f32) * char_w;
+                            let x1 = (x0 + (trimmed_len as f32) * char_w).min(te_rect.max.x - 4.0);
+                            let y_base = te_rect.min.y + 2.0 + (d.line as f32) * line_h - 1.5;
+                            let col = if d.severity == crate::luau_intellisense::ScriptDiagSeverity::Error {
+                                pal.danger
+                            } else {
+                                pal.warning
+                            };
+                            let mut pts = Vec::new();
+                            let step = 3.0f32;
+                            let mut x = x0;
+                            let mut up = true;
+                            while x <= x1 {
+                                pts.push(egui::pos2(x, y_base + if up { -1.2 } else { 1.2 }));
+                                x += step;
+                                up = !up;
+                            }
+                            if pts.len() >= 2 {
+                                painter.add(egui::Shape::line(pts, Stroke::new(1.2, col)));
+                            }
+                        }
+                        if let Some(hover_pos) = out.response.hover_pos() {
+                            let hovered_line = (((hover_pos.y - te_rect.min.y - 2.0) / line_h).floor() as isize + 1)
+                                .clamp(1, lines as isize) as usize;
+                            let line_diags: Vec<&crate::luau_intellisense::ScriptDiagnostic> = buf
+                                .diagnostics
+                                .iter()
+                                .filter(|d| d.line == hovered_line)
+                                .collect();
+                            if !line_diags.is_empty() {
+                                egui::Tooltip::always_open(
+                                    ui.ctx().clone(),
+                                    ui.layer_id(),
+                                    egui::Id::new(("script_diag_hover", r, hovered_line)),
+                                    egui::PopupAnchor::Pointer,
+                                )
+                                .show(|ui| {
+                                    for d in line_diags {
+                                        let col = if d.severity == crate::luau_intellisense::ScriptDiagSeverity::Error {
+                                            pal.danger
+                                        } else {
+                                            pal.warning
+                                        };
+                                        ui.label(
+                                            RichText::new(format!("[{}] {}", d.code, d.message))
+                                                .small()
+                                                .color(col),
+                                        );
+                                    }
+                                });
+                            }
+                        }
                     }
                     // The soft keyboard came up under the editor: the caret
                     // scrolls into the room left above it.
@@ -3541,6 +3825,46 @@ impl Editor {
                 self.warn(format!("MicroProfiler: no script named {path} in the DataModel being shown"));
                 false
             }
+        }
+    }
+
+    /// Opens the script matching a debugger source path (handling StarterPlayer /
+    /// StarterGui / StarterPack runtime clone aliases) and scrolls to `line` (1-based).
+    pub fn open_debugger_source(&mut self, source: &str, line: Option<usize>) -> bool {
+        let norm = rustudio_engine::debugger::normalize_source(source);
+        if norm.is_empty() {
+            return false;
+        }
+        let mut exact: Option<Ref> = None;
+        let mut alias: Option<Ref> = None;
+        for inst in self.game.doc.dom.descendants() {
+            if !matches!(inst.class.as_str(), "Script" | "LocalScript" | "ModuleScript") {
+                continue;
+            }
+            let r = inst.referent();
+            let mcp_path = crate::mcp::tree::path(&self.game.doc, r);
+            let full = self.full_name(r);
+            if rustudio_engine::debugger::normalize_source(&mcp_path) == norm
+                || rustudio_engine::debugger::normalize_source(&full) == norm
+            {
+                exact = Some(r);
+                break;
+            }
+            if alias.is_none()
+                && (rustudio_engine::debugger::source_matches(source, &mcp_path)
+                    || rustudio_engine::debugger::source_matches(source, &full))
+            {
+                alias = Some(r);
+            }
+        }
+        if let Some(r) = exact.or(alias) {
+            self.open_script.push(r);
+            if let Some(l) = line.filter(|&l| l > 0) {
+                self.scripts.goto.insert(r, l);
+            }
+            true
+        } else {
+            false
         }
     }
 

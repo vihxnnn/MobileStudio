@@ -5294,6 +5294,7 @@ fn enum_item(lua: &Lua, en: &str, item: &str) -> mlua::Result<Value> {
 fn device_prop(lua: &Lua, r: Ref, class: &str, key: &str) -> mlua::Result<Option<Value>> {
     let b = |v: bool| Ok(Some(Value::Boolean(v)));
     let touch = crate::touch_input::game_touch();
+    let emul_touch = crate::gui::Gui::device_emulator_is_touch();
     match (class, key) {
         ("UserInputService", "VREnabled") => b(false),
         ("UserInputService", "GamepadEnabled") => b(world(lua)?.input.gamepads != 0),
@@ -5313,16 +5314,16 @@ fn device_prop(lua: &Lua, r: Ref, class: &str, key: &str) -> mlua::Result<Option
         ("UserInputService", "AccelerometerEnabled") => b(crate::device_sensors::available().0),
         ("UserInputService", "GyroscopeEnabled") => b(crate::device_sensors::available().1),
         ("UserInputService", "KeyboardEnabled") => {
-            b(!touch || (crate::touch_input::kbm_active() && crate::touch_input::has_hardware_keyboard()))
+            b(!touch || (!emul_touch && crate::touch_input::kbm_active() && crate::touch_input::has_hardware_keyboard()))
         }
         ("UserInputService", "MouseEnabled") => {
-            b(!touch || (crate::touch_input::kbm_active() && crate::touch_input::has_hardware_mouse()))
+            b(!touch || (!emul_touch && crate::touch_input::kbm_active() && crate::touch_input::has_hardware_mouse()))
         }
         ("UserInputService", "PreferredInput") => {
             let has_gamepad = world(lua)?.input.gamepads != 0;
             let pref = if has_gamepad {
                 "Gamepad"
-            } else if touch && !crate::touch_input::kbm_active() {
+            } else if touch && (emul_touch || !crate::touch_input::kbm_active()) {
                 "Touch"
             } else {
                 "KeyboardAndMouse"

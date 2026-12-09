@@ -6,7 +6,7 @@ It gives every Rustudio Android user:
 - A **permanent HTTPS MCP URL** (`https://<your-app>.vercel.app/api/mcp/<key>`) that works in **Claude** (Mobile / Web / Desktop) and **ChatGPT Connectors** even when the underlying phone tunnel URL changes.
 - A **Connect Code bridge** (`/api/gpt/openapi.json` + `/api/gpt/call`) for a **ChatGPT Custom GPT** ("Rustudio Companion").
 
-Built with zero runtime npm dependencies—plain TypeScript + native `fetch` talking directly to **Upstash Redis REST** (with an automatic in-memory `Map` fallback for local/quick testing).
+Built with zero runtime npm dependencies—plain TypeScript + native `fetch` talking directly to **Turso SQLite over HTTP** (recommended, 500M reads + 10M writes/month free), with **Upstash Redis REST** and in-memory `Map` fallbacks plus a 45s warm-instance read cache.
 
 ---
 
@@ -21,18 +21,18 @@ Push your repository containing the `mcp-relay/` folder to GitHub (public or pri
 3. Under **Root Directory**, click **Edit** and select `mcp-relay`.
 4. Leave Framework Preset as **Other** and click **Deploy**.
 
-### Step 3: Add Upstash Redis (Free Tier) & Copy Your URL
-1. Open your deployed Vercel project → **Storage** (or **Integrations / Marketplace**) → add **Upstash Redis** (Free Tier, no credit card required).
-2. Connect it to your project—Vercel automatically injects:
-   - `UPSTASH_REDIS_REST_URL`
-   - `UPSTASH_REDIS_REST_TOKEN`
-3. Trigger a **Redeploy** so the serverless functions pick up the new environment variables.
+### Step 3: Add Turso (Recommended Free Tier) & Copy Your URL
+1. Create a free database at [Turso](https://turso.tech) (no credit card required; 500M row reads/mo & 10M row writes/mo).
+2. In your Vercel project → **Settings → Environment Variables**, add:
+   - `TURSO_DATABASE_URL` (your `libsql://...turso.io` or `https://...turso.io` URL)
+   - `TURSO_AUTH_TOKEN` (your database auth token)
+3. Trigger a **Redeploy** so the serverless functions pick up the new environment variables. The `tunnels` table is created automatically on first request.
 4. Copy your deployment URL (`https://<your-app>.vercel.app`) and paste it into:
    - **Rustudio Android → MCP Settings → Relay URL**: `https://<your-app>.vercel.app`
    - **Claude / ChatGPT Connectors**: `https://<your-app>.vercel.app/api/mcp/<your-key>`
    - **ChatGPT Custom GPT → Actions → Import from URL**: `https://<your-app>.vercel.app/api/gpt/openapi.json`
 
-> **Note:** If `UPSTASH_REDIS_REST_URL` / `UPSTASH_REDIS_REST_TOKEN` are not set, the relay falls back to an in-memory `Map` for quick testing. Because serverless instances can cold-start or scale horizontally, add Upstash Redis for reliable production use.
+> **Fallback backends:** If `TURSO_DATABASE_URL` / `TURSO_AUTH_TOKEN` are not set, the relay automatically falls back to **Upstash Redis** (`UPSTASH_REDIS_REST_URL` + `UPSTASH_REDIS_REST_TOKEN`), and finally to an in-memory `Map` for local testing.
 
 ---
 
@@ -40,7 +40,7 @@ Push your repository containing the `mcp-relay/` folder to GitHub (public or pri
 
 | Method | Path | Purpose |
 | --- | --- | --- |
-| `POST` | `/api/register` | Register `{ key, tunnelUrl, token? }` (24h TTL). Returns `permanentMcpUrl`, `gptEndpoint`, and `gptOpenApiUrl`. |
+| `POST` | `/api/register` | Register `{ key, tunnelUrl, token? }` (24h TTL). Returns `permanentMcpUrl`, `gptEndpoint`, `gptOpenApiUrl`, and `storage`. |
 | `DELETE` | `/api/register` | Remove `{ key }` mapping when Rustudio shuts down MCP. |
 | `POST` / `GET` / `DELETE` | `/api/mcp/<key>` | Permanent Streamable HTTP / SSE MCP proxy (forwards `Mcp-Session-Id`, `Authorization`, and injects `bypass-tunnel-reminder: true`). |
 | `GET` | `/api/gpt/openapi.json` | Dynamically generates the OpenAPI 3.1.0 schema pointing to your deployed Vercel host for ChatGPT Custom GPT Actions. |

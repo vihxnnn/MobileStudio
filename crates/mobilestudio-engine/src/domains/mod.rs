@@ -649,10 +649,6 @@ pub fn step(lua: &Lua, dt: f64) -> mlua::Result<()> {
             testing::step(lua, dt)?;
         }
     } else {
-        // Edit-mode plugin VM: skip Play-only domains (pages, avatar face
-        // tracking, data stores, motor/animation loops, pathfinding nav,
-        // chat/players, web shop). Keep camera interp, GUI/input, explicit
-        // plugin audio, RunService timing, asset fetches, and test/debug hooks.
         {
             let _s = rustudio_core::bench::scope("dstep_world");
             world::step(lua, dt)?;
@@ -660,6 +656,10 @@ pub fn step(lua: &Lua, dt: f64) -> mlua::Result<()> {
         {
             let _s = rustudio_core::bench::scope("dstep_gui_input");
             gui_input::step(lua, dt)?;
+        }
+        {
+            let _s = rustudio_core::bench::scope("dstep_anim_tween");
+            anim::anim_tween::step(lua, dt)?;
         }
         {
             let _s = rustudio_core::bench::scope("dstep_media");

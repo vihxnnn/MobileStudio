@@ -123,7 +123,7 @@ fn parse_impl(bytes: &[u8], lods: Option<&mut MeshLods>, depth: usize) -> Result
         return parse_impl(&decoded, lods, depth + 1);
     }
     if bytes.starts_with(b"<roblox!") {
-        let dom = rbx_binary::from_reader(std::io::Cursor::new(bytes)).map_err(|e| e.to_string())?;
+        let dom = crate::doc::Document::decode(bytes)?;
         for inst in dom.descendants() {
             if inst.class != "PartOperationAsset" { continue; }
             if let Some(rbx_dom_weak::types::Variant::BinaryString(blob)) = inst.properties.get(&"MeshData".into()) {

@@ -299,6 +299,10 @@ struct Sized {
     half: [u32; 2],
     quarter_view: wgpu::TextureView,
     half_view: wgpu::TextureView,
+    bsm_bg: wgpu::BindGroup,
+    quarter_bg: wgpu::BindGroup,
+    half_bg: wgpu::BindGroup,
+    comp_bg: wgpu::BindGroup,
 }
 
 pub struct CloudsGpu {
@@ -570,7 +574,13 @@ impl CloudsGpu {
                 })
                 .create_view(&Default::default())
         };
-        self.sized = Some(Sized { full, quarter, half, quarter_view: make("clouds quarter", quarter), half_view: make("clouds half", half) });
+        let quarter_view = make("clouds quarter", quarter);
+        let half_view = make("clouds half", half);
+        let bsm_bg = self.group(device, &self.dummy2d, &self.dummy2d, &self.dummy2d, &self.dummy_depth);
+        let quarter_bg = self.group(device, &self.bsm, &self.dummy2d, &self.dummy2d, &self.dummy_depth);
+        let half_bg = self.group(device, &self.bsm, &quarter_view, &self.dummy2d, &self.dummy_depth);
+        let comp_bg = self.group(device, &self.bsm, &half_view, &self.dummy2d, &self.dummy_depth);
+        self.sized = Some(Sized { full, quarter, half, quarter_view, half_view, bsm_bg, quarter_bg, half_bg, comp_bg });
     }
 
     /// The sun cover read back (if it has arrived), smoothed by dt.
@@ -587,7 +597,8 @@ impl CloudsGpu {
                             self.cover = self.target;
                             self.have_cover = true;
                         }
-                        if std::env::var_os("RUSTUDIO_CLOUDS_DEBUG").is_some() {
+                        static CLOUDS_DEBUG: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+                        if *CLOUDS_DEBUG.get_or_init(|| std::env::var_os("RUSTUDIO_CLOUDS_DEBUG").is_some()) {
                             eprintln!("[clouds] sun cover texel {b} target {:.4} smoothed {:.4}", self.target, self.cover);
                         }
                     }
@@ -636,6 +647,7 @@ impl CloudsGpu {
             self.noise = noise;
             self.missing_content = !(ok_dist && ok_adv && ok_detail && ok_noise);
             self.bsm_key = None;
+            self.sized = None;
         }
         if self.missing_content {
             self.active = false;
@@ -647,9 +659,9 @@ impl CloudsGpu {
         self.last = now;
         self.active = true;
         self.update_cover(device, dt);
-        let time = std::env::var("RUSTUDIO_CLOUDS_TIME")
-            .ok()
-            .and_then(|s| s.parse::<f32>().ok())
+        static CLOUDS_TIME: std::sync::OnceLock<Option<f32>> = std::sync::OnceLock::new();
+        let time = CLOUDS_TIME
+            .get_or_init(|| std::env::var("RUSTUDIO_CLOUDS_TIME").ok().and_then(|s| s.parse::<f32>().ok()))
             .unwrap_or_else(|| rustudio_core::sim_clock::since(self.started).as_secs_f32());
         let wind = if look.wind.length() > WIND_MAX { look.wind.normalize() * WIND_MAX } else { look.wind };
         // fmodf: the sign follows the dividend.
@@ -695,12 +707,10 @@ impl CloudsGpu {
         let key = [cdq[0], cdq[1], cdq[2], sun_y];
         if self.bsm_key != Some(key) {
             self.bsm_key = Some(key);
-            let bg = self.group(device, &self.dummy2d, &self.dummy2d, &self.dummy2d, &self.dummy_depth);
-            pass(encoder, "clouds bsm", &self.bsm, &self.bsm_pipe, &bg);
+            pass(encoder, "clouds bsm", &self.bsm, &self.bsm_pipe, &s.bsm_bg);
         }
-        let quarter_bg = self.group(device, &self.bsm, &self.dummy2d, &self.dummy2d, &self.dummy_depth);
         if self.readback == 0 {
-            pass(encoder, "clouds sun cover", &self.cover_view, &self.cover_pipe, &quarter_bg);
+            pass(encoder, "clouds sun cover", &self.cover_view, &self.cover_pipe, &s.quarter_bg);
             encoder.copy_texture_to_buffer(
                 self.cover_tex.as_image_copy(),
                 wgpu::TexelCopyBufferInfo {
@@ -711,13 +721,16 @@ impl CloudsGpu {
             );
             self.readback = 1;
         }
-        pass(encoder, "clouds wind", &s.quarter_view, &self.wind_pipe, &quarter_bg);
-        let half_bg = self.group(device, &self.bsm, &s.quarter_view, &self.dummy2d, &self.dummy_depth);
-        pass(encoder, "clouds upsample", &s.half_view, &self.up_pipe, &half_bg);
+        pass(encoder, "clouds wind", &s.quarter_view, &self.wind_pipe, &s.quarter_bg);
+        pass(encoder, "clouds upsample", &s.half_view, &self.up_pipe, &s.half_bg);
     }
 
     /// Draws the clouds over the sky inside the main MSAA scene pass, before
     /// opaque, terrain, water, glass and transparent passes.
+    pub fn is_active(&self) -> bool {
+        self.active && self.sized.is_some()
+    }
+
     pub fn draw_over_sky(
         &self,
         device: &wgpu::Device,
@@ -727,11 +740,11 @@ impl CloudsGpu {
         if !self.active {
             return;
         }
+        let _ = device;
         let Some(s) = self.sized.as_ref() else { return };
-        let bg = self.group(device, &self.bsm, &s.half_view, &self.dummy2d, &self.dummy_depth);
         pass.set_pipeline(&self.comp_pipe);
         pass.set_bind_group(0, globals_bg, &[]);
-        pass.set_bind_group(3, &bg, &[]);
+        pass.set_bind_group(3, &s.comp_bg, &[]);
         pass.draw(0..3, 0..1);
     }
 

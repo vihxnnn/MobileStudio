@@ -97,6 +97,8 @@ pub(super) struct CacheWith {
     /// atlas from scratch (glyphs move) at the next frame.
     fonts: (usize, usize),
     ppp: f32,
+    pub(super) core_scale: f32,
+    pub(super) adorn_screen_rects: Vec<Rect>,
 }
 
 /// What a GUI root is drawn onto.
@@ -119,6 +121,8 @@ struct DevicePresetSpec {
     /// Logical safe-area insets `[left, top, right, bottom]` in landscape / portrait.
     safe_landscape: [f32; 4],
     safe_portrait: [f32; 4],
+    /// Whether this preset emulates a touch-first mobile/tablet device.
+    touch: bool,
 }
 
 const DEVICE_PRESETS: &[DevicePresetSpec] = &[
@@ -128,6 +132,7 @@ const DEVICE_PRESETS: &[DevicePresetSpec] = &[
         height: 1080,
         safe_landscape: [0.0, 0.0, 0.0, 0.0],
         safe_portrait: [0.0, 0.0, 0.0, 0.0],
+        touch: false,
     },
     DevicePresetSpec {
         label: "iPhone 15 (19.5:9)",
@@ -135,6 +140,7 @@ const DEVICE_PRESETS: &[DevicePresetSpec] = &[
         height: 393,
         safe_landscape: [59.0, 0.0, 59.0, 21.0],
         safe_portrait: [0.0, 59.0, 0.0, 34.0],
+        touch: true,
     },
     DevicePresetSpec {
         label: "Pixel 7 (20:9)",
@@ -142,6 +148,7 @@ const DEVICE_PRESETS: &[DevicePresetSpec] = &[
         height: 412,
         safe_landscape: [36.0, 0.0, 0.0, 16.0],
         safe_portrait: [0.0, 36.0, 0.0, 24.0],
+        touch: true,
     },
     DevicePresetSpec {
         label: "iPad Pro (4:3)",
@@ -149,6 +156,7 @@ const DEVICE_PRESETS: &[DevicePresetSpec] = &[
         height: 1024,
         safe_landscape: [0.0, 24.0, 0.0, 20.0],
         safe_portrait: [0.0, 24.0, 0.0, 20.0],
+        touch: true,
     },
 ];
 
@@ -157,6 +165,8 @@ struct DeviceEmulatorConfig {
     enabled: bool,
     preset: usize,
     landscape: bool,
+    /// Optional explicit scale (`None` = Fit to viewport, `Some(s)` = fixed scale clamped to fit).
+    scale: Option<f32>,
 }
 
 impl Default for DeviceEmulatorConfig {
@@ -165,12 +175,25 @@ impl Default for DeviceEmulatorConfig {
             enabled: false,
             preset: 0,
             landscape: true,
+            scale: None,
         }
     }
 }
 
 static DEVICE_EMULATOR_ENABLED_ATOMIC: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
+static DEVICE_EMULATOR_TOUCH_ATOMIC: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+fn sync_device_emulator_atomics(cfg: DeviceEmulatorConfig) {
+    let touch = cfg.enabled
+        && DEVICE_PRESETS
+            .get(cfg.preset)
+            .map(|s| s.touch)
+            .unwrap_or(false);
+    DEVICE_EMULATOR_ENABLED_ATOMIC.store(cfg.enabled, std::sync::atomic::Ordering::Relaxed);
+    DEVICE_EMULATOR_TOUCH_ATOMIC.store(touch, std::sync::atomic::Ordering::Relaxed);
+}
 
 fn device_emulator_state() -> &'static std::sync::RwLock<DeviceEmulatorConfig> {
     static STATE: std::sync::OnceLock<std::sync::RwLock<DeviceEmulatorConfig>> =
@@ -333,9 +356,7 @@ impl Gui {
                 for m in marks {
                     let doc::Mark::Tree(t) = m else { continue };
                     for r in d.subtree(t) {
-                        let adorn = d.dom.get_by_ref(r).is_some_and(|i| {
-                            doc::is_a(&i.class, "HandleAdornment") || doc::is_a(&i.class, "HandlesBase")
-                        });
+                        let adorn = d.dom.get_by_ref(r).is_some_and(|i| super::adorn::is_adornment(&i.class));
                         if adorn && ws.is_some_and(|w| d.is_ancestor(w, r)) {
                             self.adorn_roots.insert(r);
                         } else {
@@ -380,7 +401,7 @@ impl Gui {
                     Some(ws) => d
                         .dom
                         .descendants_of(ws)
-                        .filter(|i| doc::is_a(&i.class, "HandleAdornment") || doc::is_a(&i.class, "HandlesBase"))
+                        .filter(|i| super::adorn::is_adornment(&i.class))
                         .map(|i| i.referent())
                         .collect(),
                     None => HashSet::new(),
@@ -843,6 +864,8 @@ impl Gui {
             fill,
             fonts,
             ppp,
+            core_scale: self.cache_with.core_scale,
+            adorn_screen_rects: std::mem::take(&mut self.cache_with.adorn_screen_rects),
         };
         let was = std::mem::replace(&mut self.cache_with, now);
         if let Some(rs) = render_state {
@@ -982,10 +1005,10 @@ impl Gui {
     }
 
     pub fn active_display_scale(rect: Rect, playing: bool) -> f32 {
-        if playing || !Self::device_emulator_enabled() || rect.width() <= 1.0 || rect.height() <= 1.0 {
+        if !Self::device_emulator_enabled() || rect.width() <= 1.0 || rect.height() <= 1.0 {
             return 1.0;
         }
-        let screen = Self::active_screen_rect(rect, false);
+        let screen = Self::active_screen_rect(rect, playing);
         let (lw, lh) = Self::device_emulator_resolution();
         let sx = screen.width() / (lw.max(1) as f32);
         let sy = screen.height() / (lh.max(1) as f32);
@@ -993,12 +1016,11 @@ impl Gui {
     }
 
     pub(crate) fn effective_safe_insets(playing: bool, rect: Rect, win_rect: Rect) -> [f32; 4] {
+        if Self::device_emulator_enabled() {
+            return Self::device_emulator_safe_insets();
+        }
         if !playing {
-            return if Self::device_emulator_enabled() {
-                Self::device_emulator_safe_insets()
-            } else {
-                [0.0; 4]
-            };
+            return [0.0; 4];
         }
         let [raw_l, raw_t, raw_r, raw_b] = crate::runtime::domains::gui_input::device_safe_insets();
         [
@@ -1009,25 +1031,41 @@ impl Gui {
         ]
     }
 
-    /// Returns whether the Edit-mode Device Emulator is currently enabled.
+    /// Returns whether the Device Emulator is currently enabled (Edit or Playtest).
     #[inline]
     pub fn device_emulator_enabled() -> bool {
         DEVICE_EMULATOR_ENABLED_ATOMIC.load(std::sync::atomic::Ordering::Relaxed)
     }
 
-    /// Enables or disables the Edit-mode Device Emulator.
+    /// Returns whether the Device Emulator is enabled with a touch device preset (phone/tablet).
+    #[inline]
+    pub fn device_emulator_is_touch() -> bool {
+        DEVICE_EMULATOR_TOUCH_ATOMIC.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Returns whether the given preset index is a touch device preset.
+    pub fn device_emulator_preset_is_touch(idx: usize) -> bool {
+        DEVICE_PRESETS.get(idx).is_some_and(|s| s.touch)
+    }
+
+    /// Enables or disables the Device Emulator.
     pub fn set_device_emulator_enabled(enabled: bool) {
-        DEVICE_EMULATOR_ENABLED_ATOMIC.store(enabled, std::sync::atomic::Ordering::Relaxed);
         if let Ok(mut c) = device_emulator_state().write() {
             c.enabled = enabled;
+            sync_device_emulator_atomics(*c);
+        } else {
+            DEVICE_EMULATOR_ENABLED_ATOMIC.store(enabled, std::sync::atomic::Ordering::Relaxed);
+            if !enabled {
+                DEVICE_EMULATOR_TOUCH_ATOMIC.store(false, std::sync::atomic::Ordering::Relaxed);
+            }
         }
     }
 
-    /// Toggles the Edit-mode Device Emulator and returns the new state.
+    /// Toggles the Device Emulator and returns the new state.
     pub fn toggle_device_emulator() -> bool {
         if let Ok(mut c) = device_emulator_state().write() {
             c.enabled = !c.enabled;
-            DEVICE_EMULATOR_ENABLED_ATOMIC.store(c.enabled, std::sync::atomic::Ordering::Relaxed);
+            sync_device_emulator_atomics(*c);
             c.enabled
         } else {
             false
@@ -1046,6 +1084,37 @@ impl Gui {
     pub fn set_device_emulator_preset(idx: usize) {
         if let Ok(mut c) = device_emulator_state().write() {
             c.preset = idx.min(DEVICE_PRESETS.len().saturating_sub(1));
+            sync_device_emulator_atomics(*c);
+        }
+    }
+
+    /// Returns the optional explicit scale (`None` = Fit to viewport).
+    pub fn device_emulator_scale() -> Option<f32> {
+        device_emulator_state()
+            .read()
+            .map(|c| c.scale)
+            .unwrap_or(None)
+    }
+
+    /// Sets the optional explicit scale (`None` = Fit to viewport).
+    pub fn set_device_emulator_scale(scale: Option<f32>) {
+        if let Ok(mut c) = device_emulator_state().write() {
+            c.scale = scale.map(|s| s.clamp(0.25, 2.0));
+        }
+    }
+
+    /// Cycles the Device Emulator scale mode: Fit -> 50% -> 75% -> 100% -> Fit.
+    pub fn cycle_device_emulator_scale() -> Option<f32> {
+        if let Ok(mut c) = device_emulator_state().write() {
+            c.scale = match c.scale {
+                None => Some(0.5),
+                Some(s) if s < 0.65 => Some(0.75),
+                Some(s) if s < 0.9 => Some(1.0),
+                _ => None,
+            };
+            c.scale
+        } else {
+            None
         }
     }
 
@@ -1187,11 +1256,20 @@ impl Gui {
         let max_screen_h =
             (avail_h - outer_pad_top - outer_pad_bot - extra_stand - bezel_t - bezel_b).max(16.0);
 
-        let (fit_w, fit_h) = if max_screen_w / max_screen_h > target_aspect {
+        let (mut fit_w, mut fit_h) = if max_screen_w / max_screen_h > target_aspect {
             (max_screen_h * target_aspect, max_screen_h)
         } else {
             (max_screen_w, max_screen_w / target_aspect)
         };
+        if let Some(req_scale) = cfg.scale {
+            let s = req_scale.clamp(0.25, 2.0);
+            let sw = w * s;
+            let sh = h * s;
+            if sw <= max_screen_w && sh <= max_screen_h {
+                fit_w = sw;
+                fit_h = sh;
+            }
+        }
         let fit_w = fit_w.round().max(1.0);
         let fit_h = fit_h.round().max(1.0);
 
@@ -1238,11 +1316,14 @@ impl Gui {
     ///   `UDim2` Scale-based `StarterGui` elements never stretch horizontally or squash
     ///   vertically — without drawing any permanent phone/PC frame or letterbox border.
     pub fn active_screen_rect(rect: Rect, playing: bool) -> Rect {
-        if playing || rect.width() <= 1.0 || rect.height() <= 1.0 {
+        if rect.width() <= 1.0 || rect.height() <= 1.0 {
             return rect;
         }
         if let Some((screen, _)) = Self::device_emulator_frame_rects(rect) {
             return screen;
+        }
+        if playing {
+            return rect;
         }
         // 2:1 (18:9) sits cleanly between 16:9 desktop (1.78) and 20:9 phone (2.22),
         // keeping standard desktop viewports untouched while preventing 2x-3x horizontal
@@ -1274,7 +1355,7 @@ impl Gui {
         playing: bool,
     ) -> (Target, [f32; 2], [f32; 2]) {
         let screen = Self::active_screen_rect(rect, playing);
-        let emulated = !playing && Self::device_emulator_enabled();
+        let emulated = Self::device_emulator_enabled();
         let (logical_w, logical_h, scale) = if emulated && screen.width() > 1.0 && screen.height() > 1.0 {
             let (rw, rh) = Self::device_emulator_resolution();
             let lw = rw.max(1) as f32;
@@ -1394,7 +1475,7 @@ impl Gui {
         self.vf_live.clear();
         self.image_use_tick = self.image_use_tick.wrapping_add(1).max(1);
         self.hits.clear();
-        self.hits_gen = self.hits_gen.wrapping_add(1);
+        let mut hits_dirty = false;
         self.world_batches.clear();
         self.poll_images(ctx);
         self.cache_check(ctx, inp.doc, inp.render_state);
@@ -1411,7 +1492,7 @@ impl Gui {
         self.fx_frame(inp.doc);
         if (inp.playing && inp.roots == Roots::View) || inp.roots == Roots::CoreGui {
             let _a = rustudio_core::bench::scope("gui_adorn");
-            self.draw_adornments(inp.doc, inp.cam, inp.rect, painter);
+            self.draw_adornments(ctx, inp.doc, inp.cam, inp.rect, inp.store, inp.doc_dir, painter);
         }
         if inp.roots == Roots::View && inp.playing {
             self.draw_messages(ctx, painter, inp.store, inp.doc, inp.rect);
@@ -1565,10 +1646,11 @@ impl Gui {
             }
         }
         match inp.roots {
-            Roots::View => {}
-            // A plugin's dock widget: its panel's content is the canvas, in
-            // widget pixels from the panel's top-left.
+            Roots::View => {
+                self.cache_with.core_scale = 1.0;
+            }
             Roots::Widget(w) => {
+                self.cache_with.core_scale = 1.0;
                 if d.exists(w) {
                     roots.push(Root {
                         on_top: true,
@@ -1588,7 +1670,14 @@ impl Gui {
             // in Folders) cover the whole view with no inset (F46: the
             // viewport's size, IgnoreGuiInset false).
             Roots::CoreGui => {
+                let core_scale = if cfg!(target_os = "android") && rect.width() < 768.0 && rect.width() > 0.0 {
+                    (rect.width() / 768.0).clamp(0.55, 1.0)
+                } else {
+                    1.0
+                };
+                self.cache_with.core_scale = core_scale;
                 if let Some(core) = d.find_child(root, "CoreGui") {
+                    let core_canvas = [rect.width() / core_scale, rect.height() / core_scale];
                     let mut stack: Vec<Ref> = children(d, core);
                     stack.reverse();
                     while let Some(g) = stack.pop() {
@@ -1601,8 +1690,8 @@ impl Gui {
                                     order: 1_000_000 + num(d, g, "DisplayOrder", 0.0) as i64,
                                     dist: 0.0,
                                     gui: g,
-                                    target: Target::Screen { origin: rect.min, scale: 1.0 },
-                                    canvas: [rect.width(), rect.height()],
+                                    target: Target::Screen { origin: rect.min, scale: core_scale },
+                                    canvas: core_canvas,
                                     abs_offset: [0.0, 0.0],
                                     clip_safe: false,
                                     is_core: true,
@@ -1641,7 +1730,12 @@ impl Gui {
         }));
         drop(pre);
         let place = rustudio_core::bench::scope("gui_place");
-        let view_proj = inp.cam.view_proj(rect);
+        let world_rect = if inp.playing && inp.roots == Roots::View {
+            Self::active_screen_rect(rect, true)
+        } else {
+            rect
+        };
+        let view_proj = inp.cam.view_proj(world_rect);
         let mut billboard_light = None;
         let mut light_terms = None;
         for (i, g) in layered.into_iter().enumerate() {
@@ -1663,7 +1757,7 @@ impl Gui {
                     let geo = self.surface_geo.entry(g).or_default();
                     spec.place_kept(d, inp.cam, geo).map(|p| (p, spec.on_top, spec.light_props, spec.z_offset))
                 }
-                None => place_3d(d, inp.cam, &view_proj, rect, g, &mut self.billboard_model_centers).map(|p| {
+                None => place_3d(d, inp.cam, &view_proj, world_rect, g, &mut self.billboard_model_centers).map(|p| {
                     let on_top = boolp(d, g, "AlwaysOnTop", false);
                     let light_props = if on_top { [0.0; 2] } else { light_props(d, g) };
                     (p, on_top, light_props, num(d, g, "ZOffset", 0.0) as i64)
@@ -1698,19 +1792,12 @@ impl Gui {
         // Back to front: 3D GUIs (far first, AlwaysOnTop after), then ScreenGuis by DisplayOrder.
         if roots.len() > 1 {
             let _sort = rustudio_core::bench::scope("gui_z_sort");
-            let mut keys: Vec<(i64, f32, usize)> = roots
-                .iter()
-                .enumerate()
-                .map(|(i, r)| (r.order, r.dist, i))
-                .collect();
-            keys.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| b.1.total_cmp(&a.1)).then_with(|| a.2.cmp(&b.2)));
-            let mut slots: Vec<Option<Root>> = roots.into_iter().map(Some).collect();
-            roots = keys.into_iter().map(|(_, _, i)| slots[i].take().unwrap()).collect();
+            roots.sort_by(|a, b| a.order.cmp(&b.order).then_with(|| b.dist.total_cmp(&a.dist)));
         }
         drop(place);
 
         // The renderer's reverse-Z projection: the depth the world GUI pass tests.
-        let view_proj_rz = inp.cam.view_proj_reverse_z(rect);
+        let view_proj_rz = inp.cam.view_proj_reverse_z(world_rect);
         // (No prepared discs: they only speed up small circles; lazily initialized on cache miss.)
         let mut tess: Option<Tessellator> = None;
         let mut out: Vec<Shape> = Vec::new();
@@ -1723,7 +1810,7 @@ impl Gui {
             view_proj,
             view_proj_rz,
             cam_pos: inp.cam.pos,
-            rect,
+            rect: world_rect,
             ppp: ctx.pixels_per_point(),
         };
         let mut cached_roots = 0;
@@ -1731,8 +1818,10 @@ impl Gui {
         let mut drawn_roots: Vec<Ref> = Vec::with_capacity(roots.len());
         // (RUSTUDIO_GUI_CACHE_WHY: say why each GUI was walked)
         let why_on = debug_env(DebugEnv::Why);
+        let mut cur_roots: Vec<Ref> = Vec::with_capacity(roots.len());
         for root in roots {
             let g = root.gui;
+            cur_roots.push(g);
             let read_props = || {
                 let class = d.class_of(g).unwrap_or_default();
                 let class = class.as_str();
@@ -1883,7 +1972,6 @@ impl Gui {
                     let c = self.cache.get(&g).unwrap();
                     out.extend(c.shapes.iter().cloned());
                     self.hits.extend(c.hits.iter().cloned());
-                    self.hits_gen = self.hits_gen.wrapping_add(1);
                     crate::runtime::domains::services::perf::draw(crate::runtime::domains::services::perf::UI2D, c.ui2d.0, c.ui2d.1);
                     cached_roots += 1;
                     continue;
@@ -2358,9 +2446,7 @@ impl Gui {
                     opaque_core,
                 });
             }
-            if self.hits.len() > hits_from {
-                self.hits_gen = self.hits_gen.wrapping_add(1);
-            }
+            hits_dirty = true;
             drop(hit_scope);
             if let Some(mut c) = reuse {
                 // (drawn from what was kept: keep it)
@@ -2405,6 +2491,10 @@ impl Gui {
                     }
                 );
             }
+        }
+        if hits_dirty || cur_roots != self.last_drawn_roots {
+            self.last_drawn_roots = cur_roots;
+            self.hits_gen = self.hits_gen.wrapping_add(1);
         }
         // The world SurfaceGuis' triangles, then every world root's in order.
         {
@@ -2578,7 +2668,8 @@ impl Gui {
             return;
         };
         let inset = self.input_inset.unwrap_or(mech::GUI_TOP_INSET);
-        let (x, y) = (p.x - rect.left(), p.y - rect.top() - inset);
+        let scale = self.core_scale();
+        let (x, y) = ((p.x - rect.left()) / scale, (p.y - rect.top() - inset) / scale);
         if t.button {
             self.events.push(GuiEvent::Fire(t.r, "MouseButton1Up", vec![GuiArg::Num(x as f64), GuiArg::Num(y as f64)]));
         }
@@ -2600,7 +2691,24 @@ impl Gui {
     pub fn touch_input(&mut self, touches: &[GuiTouch], rect: Rect) -> Vec<TouchOut> {
         use crate::gui::{TouchFinger, TouchState};
         let inset = self.input_inset.unwrap_or(mech::GUI_TOP_INSET);
-        let gui_xy = |p: Pos2| (p.x - rect.left(), p.y - rect.top() - inset);
+        let emulated = self.input_inset.is_none() && Self::device_emulator_enabled();
+        let active_rect = if emulated {
+            Self::active_screen_rect(rect, true)
+        } else {
+            rect
+        };
+        let scale = if emulated {
+            Self::active_display_scale(rect, true)
+        } else {
+            self.core_scale()
+        };
+        let gui_xy = |p: Pos2| {
+            if emulated {
+                ((p.x - active_rect.left()) / scale, (p.y - active_rect.top()) / scale - inset)
+            } else {
+                ((p.x - active_rect.left()) / scale, (p.y - active_rect.top() - inset) / scale)
+            }
+        };
         let mut out = Vec::with_capacity(touches.len());
         for t in touches {
             let (x, y) = gui_xy(t.pos);
@@ -2630,7 +2738,35 @@ impl Gui {
                         .rev()
                         .find(|h| h.scrollbar.is_some() && point_in_quad(&h.quad, t.pos) && h.clip.is_none_or(|c| point_in_quad(&c, t.pos)))
                         .cloned();
-                    let top_sink = under.iter().rev().find(|h| h.textbox || h.active || h.drag).cloned();
+                    let max_w = active_rect.width() * 0.95;
+                    let max_h = active_rect.height() * 0.95;
+                    let is_visible_ui = |h: &Hit| -> bool {
+                        if !h.painted {
+                            return false;
+                        }
+                        let (mut min_x, mut max_x) = (f32::MAX, f32::MIN);
+                        let (mut min_y, mut max_y) = (f32::MAX, f32::MIN);
+                        for q in h.quad {
+                            min_x = min_x.min(q.x);
+                            max_x = max_x.max(q.x);
+                            min_y = min_y.min(q.y);
+                            max_y = max_y.max(q.y);
+                        }
+                        !(max_x - min_x >= max_w && max_y - min_y >= max_h)
+                    };
+                    let top_sink = under
+                        .iter()
+                        .rev()
+                        .find(|h| {
+                            h.textbox
+                                || h.active
+                                || h.drag
+                                || h.scrolling
+                                || h.scroll_ancestor.is_some()
+                                || h.opaque_core
+                                || is_visible_ui(h)
+                        })
+                        .cloned();
                     let top_press = under
                         .iter()
                         .rev()
@@ -2756,6 +2892,7 @@ impl Gui {
                         // (a finger landing stops the canvas gliding)
                         self.events.push(GuiEvent::ScrollDrag(sf, [0.0, 0.0]));
                     }
+                    let finger_sunk = sunk || dragging.is_some() || scroll.is_some();
                     self.touch_fingers.insert(
                         t.id,
                         TouchFinger {
@@ -2763,7 +2900,7 @@ impl Gui {
                             y,
                             start: (x, y),
                             since: now_t,
-                            sunk: sunk || dragging.is_some(),
+                            sunk: finger_sunk,
                             pressed,
                             under: now,
                             began_on: began_on.clone(),
@@ -2775,7 +2912,7 @@ impl Gui {
                             moved_at: now_t,
                         },
                     );
-                    out.push(TouchOut { id: t.id, state: t.state, x, y, dx: 0.0, dy: 0.0, sunk, began_on });
+                    out.push(TouchOut { id: t.id, state: t.state, x, y, dx: 0.0, dy: 0.0, sunk: finger_sunk, began_on });
                 }
                 TouchState::Change => {
                     let Some(f) = self.touch_fingers.get_mut(&t.id) else { continue };
@@ -2921,6 +3058,25 @@ impl Gui {
         !self.touch_fingers.is_empty()
     }
 
+    pub fn core_scale(&self) -> f32 {
+        if self.cache_with.core_scale > 0.0 {
+            self.cache_with.core_scale
+        } else {
+            1.0
+        }
+    }
+
+    pub fn adornment_at(&self, p: Pos2, slop: f32) -> bool {
+        self.cache_with
+            .adorn_screen_rects
+            .iter()
+            .any(|r| r.expand(slop).contains(p))
+    }
+
+    pub fn adorn_screen_rects(&self) -> &[Rect] {
+        &self.cache_with.adorn_screen_rects
+    }
+
     pub fn input(&mut self, ctx: &egui::Context, resp: &egui::Response, rect: Rect) -> bool {
         let has_wheel_event = ctx.input(|i| {
             i.raw
@@ -2939,9 +3095,15 @@ impl Gui {
                     || i.pointer.any_pressed()
                     || i.pointer.any_released()
             });
+        let emulated = self.input_inset.is_none() && Self::device_emulator_enabled();
+        let active_rect = if emulated {
+            Self::active_screen_rect(rect, true)
+        } else {
+            rect
+        };
         let event_button_pos = ctx.input(|i| {
             i.events.iter().rev().find_map(|e| match e {
-                egui::Event::PointerButton { pos, .. } if rect.contains(*pos) => Some(*pos),
+                egui::Event::PointerButton { pos, .. } if active_rect.contains(*pos) => Some(*pos),
                 _ => None,
             })
         });
@@ -2954,7 +3116,7 @@ impl Gui {
                     .then(|| ctx.input(|i| i.pointer.interact_pos().or_else(|| i.pointer.latest_pos())))
                     .flatten()
             });
-        let pointer = raw_pointer.filter(|p| rect.contains(*p));
+        let pointer = raw_pointer.filter(|p| active_rect.contains(*p));
         let under: Vec<Hit> = match pointer {
             Some(p) => self
                 .hits
@@ -2991,7 +3153,18 @@ impl Gui {
         // InputBegan, MouseButton1Click before MouseButton1Up, Activated's
         // click count is 0.
         let plugin = self.input_inset.is_some();
-        let gui_xy = |p: Pos2| (p.x - rect.left(), p.y - rect.top() - inset);
+        let scale = if emulated {
+            Self::active_display_scale(rect, true)
+        } else {
+            self.core_scale()
+        };
+        let gui_xy = |p: Pos2| {
+            if emulated {
+                ((p.x - active_rect.left()) / scale, (p.y - active_rect.top()) / scale - inset)
+            } else {
+                ((p.x - active_rect.left()) / scale, (p.y - active_rect.top() - inset) / scale)
+            }
+        };
         let now: HashSet<Ref> = under.iter().map(|h| h.r).collect();
         let moved = ctx.input(|i| i.pointer.delta() != egui::Vec2::ZERO);
         if let Some(p) = pointer {
@@ -3145,13 +3318,14 @@ impl Gui {
                         if !had_active {
                             continue;
                         }
-                        raw_pointer.unwrap_or(rect.center())
+                        raw_pointer.unwrap_or(active_rect.center())
                     }
                 }
             };
             {
                 let mut sh = super::share();
-                sh.mouse_edges.push((b, pressed, top.is_some()));
+                let gui_hit = if plugin { self.last_over_sink } else { top.is_some() };
+                sh.mouse_edges.push((b, pressed, gui_hit));
                 if sh.mouse_edges.len() > 64 {
                     sh.mouse_edges.remove(0);
                 }
@@ -3434,10 +3608,10 @@ impl Gui {
                 .find_map(|h| h.scrolling.then_some(h.r).or(h.scroll_ancestor))
             {
                 if point_delta != egui::Vec2::ZERO {
-                    self.events.push(GuiEvent::ScrollDrag(sf_r, [-point_delta.x, -point_delta.y]));
+                    self.events.push(GuiEvent::ScrollDrag(sf_r, [-point_delta.x / scale, -point_delta.y / scale]));
                 }
                 if notch_wheel != egui::Vec2::ZERO {
-                    self.events.push(GuiEvent::Scroll(sf_r, [-notch_wheel.x, -notch_wheel.y]));
+                    self.events.push(GuiEvent::Scroll(sf_r, [-notch_wheel.x / scale, -notch_wheel.y / scale]));
                 }
                 took = true;
                 self.last_wheel_sunk = true;
@@ -5008,7 +5182,7 @@ mod billboard_canvas_tests {
             ..Gui::default()
         };
         let output = || RootCache {
-            key: [24; 13],
+            key: [24; 14],
             shapes: Vec::new(),
             hits: Vec::new(),
             ui2d: (0, 0),
@@ -5019,11 +5193,11 @@ mod billboard_canvas_tests {
         gui.cache.insert(root, output());
         gui.root_boxes.insert(root, Vec::new());
         gui.cache_owned.insert(root, (vec![(label, label)], vec![root]));
-        gui.reuse_billboard_canvas(root, [36; 13]);
+        gui.reuse_billboard_canvas(root, [36; 14]);
         gui.cache.insert(other_root, output());
         gui.root_boxes.insert(other_root, Vec::new());
         gui.cache_owned.insert(other_root, (vec![(other_root, other_root)], vec![other_root]));
-        gui.reuse_billboard_canvas(other_root, [36; 13]);
+        gui.reuse_billboard_canvas(other_root, [36; 14]);
 
         gui.cache_marks(&d, &doc::Marks::Some(vec![
             doc::Mark::Prop(Ref::new(), rbx_dom_weak::ustr("CFrame")),
@@ -5047,8 +5221,8 @@ mod billboard_canvas_tests {
             vfs: Vec::new(), citems: Vec::new(), lhits: Vec::new(),
         };
         let mut gui = Gui::default();
-        let small_key = [24; 13];
-        let large_key = [36; 13];
+        let small_key = [24; 14];
+        let large_key = [36; 14];
         let small = GuiBox { size: [24.0, 24.0], ..GuiBox::default() };
         let large = GuiBox { size: [36.0, 36.0], ..GuiBox::default() };
         gui.cache.insert(root, make_output(small_key));
@@ -5209,6 +5383,7 @@ mod device_emulator_tests {
                     enabled: true,
                     preset,
                     landscape,
+                    scale: None,
                 };
                 let (screen, chassis) = Gui::compute_device_emulator_rects(vp, cfg);
                 assert!(chassis.left() >= vp.left(), "preset {preset} landscape={landscape} left clip");
@@ -5230,6 +5405,48 @@ mod device_emulator_tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn device_emulator_stays_active_during_playtest_and_tracks_touch_presets() {
+        let vp = Rect::from_min_size(Pos2::new(0.0, 0.0), egui::vec2(1280.0, 720.0));
+        Gui::set_device_emulator_scale(None);
+        Gui::set_device_emulator_preset(0); // Desktop 1080p
+        Gui::set_device_emulator_landscape(true);
+        Gui::set_device_emulator_enabled(true);
+        assert!(!Gui::device_emulator_is_touch());
+        let play_screen = Gui::active_screen_rect(vp, true);
+        assert_ne!(play_screen, vp);
+        assert!(Gui::active_display_scale(vp, true) < 1.0);
+
+        Gui::set_device_emulator_preset(1); // iPhone 15
+        assert!(Gui::device_emulator_is_touch());
+        Gui::set_device_emulator_landscape(false);
+        let portrait_screen = Gui::active_screen_rect(vp, true);
+        assert!(portrait_screen.height() > portrait_screen.width());
+
+        // Touch coordinate mapping maps screen-space points inside letterboxed rect to logical coords.
+        let mut gui = Gui::default();
+        let scale = Gui::active_display_scale(vp, true);
+        let sample = Pos2::new(
+            portrait_screen.left() + 100.0 * scale,
+            portrait_screen.top() + (80.0 + mech::GUI_TOP_INSET) * scale,
+        );
+        let outs = gui.touch_input(
+            &[GuiTouch {
+                id: 99,
+                state: crate::gui::TouchState::Begin,
+                pos: sample,
+            }],
+            vp,
+        );
+        assert_eq!(outs.len(), 1);
+        assert!((outs[0].x - 100.0).abs() < 0.5, "got x={}", outs[0].x);
+        assert!((outs[0].y - 80.0).abs() < 0.5, "got y={}", outs[0].y);
+
+        Gui::set_device_emulator_enabled(false);
+        assert!(!Gui::device_emulator_is_touch());
+        assert_eq!(Gui::active_screen_rect(vp, true), vp);
     }
 }
 

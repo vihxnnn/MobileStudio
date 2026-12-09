@@ -2901,10 +2901,7 @@ fn serialize(lua: &Lua, list: Table) -> mlua::Result<Value> {
 fn deserialize(lua: &Lua, v: Value) -> mlua::Result<Table> {
     let Value::Buffer(b) = v else { return Err(rt_err("Argument 1 missing or nil")) };
     let bytes = b.to_vec();
-    if !bytes.starts_with(b"<roblox!") {
-        return Err(rt_err("Serializer::checkHeaderForXML can't read header"));
-    }
-    let dom = rbx_binary::from_reader(std::io::Cursor::new(bytes)).map_err(|e| rt_err(e.to_string()))?;
+    let dom = rustudio_core::doc::Document::decode(&bytes).map_err(rt_err)?;
     let roots = dom.root().children().to_vec();
     let made: Vec<Ref> = {
         let mut w = world(lua)?;

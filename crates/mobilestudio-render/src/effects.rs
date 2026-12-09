@@ -1393,20 +1393,60 @@ struct View<'a> {
     right: Vec3,
     up: Vec3,
     forward: Vec3,
-    /// Screen points per stud at 1 stud away (pixel-size culling).
     px_per_stud: f32,
-    /// The scene's light this frame.
+    ndc_x_per_stud: f32,
+    ndc_y_per_stud: f32,
+    ortho: bool,
     light: &'a SceneLight,
-    /// See-through parts this frame (dimming what's behind them).
     glass: &'a [Glass],
-    /// RUSTUDIO_FX_LIGHT_CHECK: the CPU's light goes along for comparison.
     check: bool,
-    /// The frame's lists of glass in front of each effect (indices into
-    /// `glass`), for the GPU (FxFrame::glass_idx).
     glass_idx: std::cell::RefCell<Vec<u32>>,
 }
 
-impl View<'_> {
+impl<'a> View<'a> {
+    fn new(
+        cam: &Camera,
+        rect: Rect,
+        light: &'a SceneLight,
+        glass: &'a [Glass],
+        check: bool,
+        glass_idx: Vec<u32>,
+    ) -> Self {
+        let aspect = (rect.width() / rect.height().max(1.0)).max(0.01);
+        let tan_half = (cam.fov_deg.to_radians() * 0.5).tan().max(1e-4);
+        let ortho_half = cam.ortho.map(|(size, mode)| {
+            let s = size * 0.5;
+            let h = match mode {
+                1 => s / aspect,
+                2 => s / (1.0 + aspect * aspect).sqrt(),
+                3 if aspect >= 1.0 => s / aspect,
+                _ => s,
+            };
+            (h * aspect * cam.stretch.max(1e-3), h)
+        });
+        let (ortho, ndc_x_per_stud, ndc_y_per_stud) = match ortho_half {
+            Some((w, h)) => (true, 1.0 / w.max(1e-4), 1.0 / h.max(1e-4)),
+            None => {
+                let ny = 1.0 / tan_half;
+                (false, ny / aspect, ny)
+            }
+        };
+        Self {
+            vp: cam.view_proj_reverse_z(rect),
+            pos: cam.pos,
+            right: cam.right(),
+            up: cam.up(),
+            forward: cam.forward(),
+            px_per_stud: rect.height() / (2.0 * tan_half),
+            ndc_x_per_stud,
+            ndc_y_per_stud,
+            ortho,
+            light,
+            glass,
+            check,
+            glass_idx: std::cell::RefCell::new(glass_idx),
+        }
+    }
     /// The see-through parts in front of an effect (centre `c`, radius
     /// `r`, `glass_between`), listed for the GPU: (first, count) in
     /// FxFrame::glass_idx. The vertex shader dims the effect by each one
@@ -1567,6 +1607,181 @@ fn particle_texture_id(
     }
 }
 
+#[derive(Clone, Copy)]
+struct ParticleCand {
+    depth: f32,
+    idx: u32,
+    center: Vec3,
+    area: f32,
+    t: f32,
+    half: f32,
+    alpha: f32,
+    sa: f32,
+    sb: f32,
+    sin: f32,
+    cos: f32,
+}
+
+struct PreparedEmitter {
+    start: usize,
+    end: usize,
+    lo: Vec3,
+    hi: Vec3,
+    area_sum: f32,
+}
+
+#[inline]
+fn particle_rank(seed: u32) -> f32 {
+    let mut x = seed.wrapping_add(0x9E37_79B9);
+    x ^= x >> 16;
+    x = x.wrapping_mul(0x7FEB_352D);
+    x ^= x >> 15;
+    x = x.wrapping_mul(0x846C_A68B);
+    x ^= x >> 16;
+    (x as f32) * (1.0 / 4_294_967_296.0)
+}
+
+#[inline]
+fn overdraw_fade(rank: f32, keep: f32) -> f32 {
+    if keep >= 1.0 {
+        return 1.0;
+    }
+    if keep <= 0.0 || rank >= keep {
+        return 0.0;
+    }
+    let band = (1.0 - keep).min(0.15 * keep);
+    let fade_start = keep - band;
+    if rank <= fade_start || band <= 1e-6 {
+        1.0
+    } else {
+        ((keep - rank) / band).clamp(0.0, 1.0)
+    }
+}
+
+fn solve_overdraw_lambda(cands: &[ParticleCand], budget: f32) -> f32 {
+    if budget <= 0.0 {
+        return 0.0;
+    }
+    let mut lo = 0.0f32;
+    let mut hi = 1.0f32;
+    for _ in 0..16 {
+        let mid = 0.5 * (lo + hi);
+        let sum: f32 = cands.iter().map(|c| c.area.min(mid)).sum();
+        if sum > budget {
+            hi = mid;
+        } else {
+            lo = mid;
+        }
+    }
+    lo
+}
+
+fn particles_prepare(
+    c: &EmitterCfg,
+    st: &EmitterState,
+    xf: &Xform,
+    view: &View,
+    out_cands: &mut Vec<ParticleCand>,
+) -> Option<PreparedEmitter> {
+    let start = out_cands.len();
+    let mut lo = Vec3::splat(f32::MAX);
+    let mut hi = Vec3::splat(f32::MIN);
+    let mut area_sum = 0.0f32;
+    let clip_near_billboard = !view.ortho && c.orientation == 0 && c.zoffset == 0.0;
+    for (i, p) in st.particles.iter().enumerate() {
+        let center = if c.locked { xf.pos + xf.rot * p.pos } else { p.pos };
+        let depth = (center - view.pos).dot(view.forward);
+        if depth < 0.001 || (clip_near_billboard && depth < mech::NEAR) {
+            continue;
+        }
+        let t = (p.age / p.life.max(1e-6)).clamp(0.0, 1.0);
+        let size = c.size.at(t, p.env[0]);
+        if size <= 0.0 {
+            continue;
+        }
+        let half = size * mech::FX_PARTICLE_HALF_SIZE;
+        if half * 2.0 * view.px_per_stud / depth < mech::FX_MIN_PIXELS {
+            continue;
+        }
+        let alpha = (1.0 - c.transparency.at(t, p.env[1])).clamp(0.0, 1.0) * c.look.alpha;
+        if alpha <= 0.0 {
+            continue;
+        }
+        let s = c.squash.at(t, p.env[2]);
+        let (sa, sb) = if s <= 0.0 { (1.0 - s, 1.0 / (1.0 - s)) } else { (1.0 / (1.0 + s), 1.0 + s) };
+        let (sin, cos) = p.rot.to_radians().sin_cos();
+
+        let clip = view.vp * center.extend(1.0);
+        if clip.w <= 1e-4 {
+            continue;
+        }
+        let inv_w = 1.0 / clip.w;
+        let nx = clip.x * inv_w;
+        let ny = clip.y * inv_w;
+        let r_x = (half * sa).abs();
+        let r_y = (half * sb).abs();
+        let area = if c.orientation == 0 {
+            let rx = (cos.abs() * r_x + sin.abs() * r_y) * view.ndc_x_per_stud * inv_w;
+            let ry = (sin.abs() * r_x + cos.abs() * r_y) * view.ndc_y_per_stud * inv_w;
+            let x0 = (nx - rx).max(-1.0);
+            let x1 = (nx + rx).min(1.0);
+            let y0 = (ny - ry).max(-1.0);
+            let y1 = (ny + ry).min(1.0);
+            if x1 <= x0 || y1 <= y0 {
+                continue;
+            }
+            let aabb_area = (x1 - x0) * (y1 - y0) * 0.25;
+            let ex = (r_x * view.ndc_x_per_stud * inv_w).min(std::f32::consts::SQRT_2);
+            let ey = (r_y * view.ndc_y_per_stud * inv_w).min(std::f32::consts::SQRT_2);
+            let quad_area = ex * ey;
+            aabb_area.min(quad_area).clamp(0.0, 1.0)
+        } else {
+            let r = r_x.hypot(r_y);
+            let safe_inv_w = if view.ortho { inv_w } else { 1.0 / clip.w.max(mech::NEAR) };
+            let ex = (r_x * view.ndc_x_per_stud * safe_inv_w).min(std::f32::consts::SQRT_2);
+            let ey = (r_y * view.ndc_y_per_stud * safe_inv_w).min(std::f32::consts::SQRT_2);
+            let quad_area = ex * ey;
+            if view.ortho || clip.w > r {
+                let rx = r * view.ndc_x_per_stud * inv_w;
+                let ry = r * view.ndc_y_per_stud * inv_w;
+                let x0 = (nx - rx).max(-1.0);
+                let x1 = (nx + rx).min(1.0);
+                let y0 = (ny - ry).max(-1.0);
+                let y1 = (ny + ry).min(1.0);
+                if x1 <= x0 || y1 <= y0 {
+                    continue;
+                }
+                let aabb_area = (x1 - x0) * (y1 - y0) * 0.25;
+                aabb_area.min(quad_area).clamp(0.0, 1.0)
+            } else {
+                quad_area.clamp(0.0, 1.0)
+            }
+        };
+
+        lo = lo.min(center);
+        hi = hi.max(center);
+        area_sum += area;
+        out_cands.push(ParticleCand {
+            depth,
+            idx: i as u32,
+            center,
+            area,
+            t,
+            half,
+            alpha,
+            sa,
+            sb,
+            sin,
+            cos,
+        });
+    }
+    let end = out_cands.len();
+    if end == start {
+        return None;
+    }
+    Some(PreparedEmitter { start, end, lo, hi, area_sum })
+}
+
 #[allow(clippy::too_many_arguments)]
 fn particles_collect(
     c: &EmitterCfg,
@@ -1575,34 +1790,50 @@ fn particles_collect(
     view: &View,
     tex: (TextureId, bool),
     emitter_seq: u32,
+    cands: &mut [ParticleCand],
+    lo: Vec3,
+    hi: Vec3,
+    lambda: f32,
     budget: &mut usize,
     out: &mut Vec<SortedParticle>,
 ) {
-    if st.particles.is_empty() || *budget == 0 {
+    if cands.is_empty() || *budget == 0 {
+        return;
+    }
+    let keep_len = if lambda.is_finite() && cands.len() > 4 {
+        let mut w = 0usize;
+        for i in 0..cands.len() {
+            let mut cand = cands[i];
+            if cand.area > lambda {
+                let keep = (lambda / cand.area).clamp(0.0, 1.0);
+                let rank = particle_rank(st.particles[cand.idx as usize].seed);
+                let fade = overdraw_fade(rank, keep);
+                if fade <= 0.0 {
+                    continue;
+                }
+                let boost = (1.0 / keep).min(2.0);
+                cand.alpha = (1.0 - (1.0 - cand.alpha).powf(boost)) * fade;
+                if cand.alpha <= 0.0 {
+                    continue;
+                }
+            }
+            cands[w] = cand;
+            w += 1;
+        }
+        w
+    } else {
+        cands.len()
+    };
+    let slice = &cands[..keep_len];
+    if slice.is_empty() {
         return;
     }
     let white = egui::epaint::WHITE_UV;
     let (cols, rows) = (c.grid.0.max(1), c.grid.1.max(1));
     let frames = cols * rows;
-    // World position and camera depth of each live particle, plus the cloud's
-    // bounding sphere (lights and glass are picked per emitter).
-    let mut lo = Vec3::splat(f32::MAX);
-    let mut hi = Vec3::splat(f32::MIN);
-    let mut order: Vec<(f32, usize, Vec3)> = st
-        .particles
-        .iter()
-        .enumerate()
-        .map(|(i, p)| {
-            let w = if c.locked { xf.pos + xf.rot * p.pos } else { p.pos };
-            lo = lo.min(w);
-            hi = hi.max(w);
-            ((w - view.pos).dot(view.forward), i, w)
-        })
-        .collect();
     let max_size = c.size.0.iter().map(|k| (k.1 + k.2.abs()) * mech::FX_PARTICLE_HALF_SIZE).fold(0.0f32, f32::max);
     let centre = (lo + hi) * 0.5;
     let radius = (hi - lo).length() * 0.5 + max_size;
-    // (RUSTUDIO_FX_LIGHT_CHECK: the lights the CPU reference reads)
     let lights = if view.check && c.look.lit() {
         view.light.near(centre, radius + mech::FX_LIGHT_TOWARD_CAMERA)
     } else {
@@ -1615,47 +1846,29 @@ fn particles_collect(
     };
     let glass = view.glass_ids(centre, radius, host);
     let kind = if c.sparkles { FxKind::Sparkles } else { FxKind::Particles };
-    for (depth, i, center) in order.drain(..) {
+    for cand in slice {
         if *budget == 0 {
             break;
         }
-        let p = &st.particles[i];
-        let t = (p.age / p.life.max(1e-6)).clamp(0.0, 1.0);
-        let size = c.size.at(t, p.env[0]);
-        if size <= 0.0 {
-            continue;
-        }
-        let half = size * mech::FX_PARTICLE_HALF_SIZE;
-        // Behind the camera (Studio culls depth < 0.001), or too small to colour a pixel.
-        if depth < 0.001 || half * 2.0 * view.px_per_stud / depth < mech::FX_MIN_PIXELS {
-            continue;
-        }
-        // (the glass in front dims it on the GPU, at the centre)
-        let alpha = (1.0 - c.transparency.at(t, p.env[1])).clamp(0.0, 1.0) * c.look.alpha;
-        if alpha <= 0.0 {
-            continue;
-        }
+        let depth = cand.depth;
+        let center = cand.center;
+        let p = &st.particles[cand.idx as usize];
+        let t = cand.t;
+        let half = cand.half;
+        let alpha = cand.alpha;
         let (color, p_look) = if c.sparkles {
-            // ParticleCurveCrazySparklesFS: f1 = color_curve(t) * ModulateColor
-            // passed in full f32 via look.xyz; Params.y = 0.6 in look.w.
             let f1 = c.color.at(t) * c.modulate;
             ([255, 255, 255, (alpha.clamp(0.0, 1.0) * 255.0).round() as u8], [f1.x, f1.y, f1.z, 1.0 - c.look.emission])
         } else {
             (unpremul(c.color.at(t), alpha), look)
         };
-        // Lit once per particle, FX_LIGHT_TOWARD_CAMERA toward the camera
-        // (ParticleLightingVS), on the GPU; the CPU's for the check.
         let check = if view.check && !c.sparkles {
             let at = center + (view.pos - center).normalize_or_zero() * mech::FX_LIGHT_TOWARD_CAMERA;
             view.check(view.light_at(&c.look, at, &lights), glass, center)
         } else {
             [0.0; 3]
         };
-        // Squash: x × 1/(1+s), y × (1+s) for s > 0, the inverse below (area
-        // kept), then the rotation (ParticleCustomVS).
-        let s = c.squash.at(t, p.env[2]);
-        let (sa, sb) = if s <= 0.0 { (1.0 - s, 1.0 / (1.0 - s)) } else { (1.0 / (1.0 + s), 1.0 + s) };
-        let (sin, cos) = p.rot.to_radians().sin_cos();
+        let (sa, sb, sin, cos) = (cand.sa, cand.sb, cand.sin, cand.cos);
         let m = [cos * half * sa, -sin * half * sb, sin * half * sa, cos * half * sb];
         // ParticleOrientation: FacingCamera, FacingCameraWorldUp,
         // VelocityParallel, VelocityPerpendicular (ParticleCustomVS's axes).
@@ -2048,8 +2261,8 @@ pub struct Effects {
     pose_deps: FxHashMap<Ref, FxHashSet<Ref>>,
     /// Reverse index of `pose_deps`: effect → instances that reference it.
     pose_deps_rev: FxHashMap<Ref, Vec<Ref>>,
-    /// Beams' kept strips (dropped with their pose).
     kept: FxHashMap<Ref, Kept>,
+    cands: Vec<ParticleCand>,
 }
 
 fn is_effect(d: &Document, r: Ref) -> bool {
@@ -2066,6 +2279,17 @@ fn light_check() -> bool {
 fn fx_trace() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("RUSTUDIO_FX_TRACE").is_some())
+}
+
+fn overdraw_budget_override() -> Option<f32> {
+    static VAL: std::sync::OnceLock<Option<f32>> = std::sync::OnceLock::new();
+    *VAL.get_or_init(|| {
+        std::env::var("RUSTUDIO_FX_OVERDRAW_BUDGET")
+            .ok()?
+            .parse::<f32>()
+            .ok()
+            .filter(|v| v.is_finite() && *v > 0.0)
+    })
 }
 
 /// What a frame needs from the viewport.
@@ -2399,18 +2623,14 @@ impl Effects {
         }
 
         let cam = f.cam;
-        let view = View {
-            light: f.light,
-            glass: f.glass,
-            vp: cam.view_proj_reverse_z(f.rect),
-            pos: cam.pos,
-            right: cam.right(),
-            up: cam.up(),
-            forward: cam.forward(),
-            px_per_stud: f.rect.height() / (2.0 * (cam.fov_deg.to_radians() * 0.5).tan()),
-            check: light_check(),
-            glass_idx: std::cell::RefCell::new(std::mem::take(&mut self.out.glass_idx)),
-        };
+        let view = View::new(
+            cam,
+            f.rect,
+            f.light,
+            f.glass,
+            light_check(),
+            std::mem::take(&mut self.out.glass_idx),
+        );
         view.glass_idx.borrow_mut().clear();
 
         // (one lookup per texture per frame: the GUI's texture map is keyed
@@ -2607,8 +2827,30 @@ impl Effects {
         let _pd = rustudio_core::bench::scope("fx_pdraw");
         emitters.sort_by(|a, b| a.0.total_cmp(&b.0));
         let particle_budget = f.quality.map_or(mech::FX_PARTICLES_MAX, |profile| profile.particle_budget());
-        let mut budget = particle_budget;
-        let mut sorted_particles: Vec<SortedParticle> = Vec::new();
+        let overdraw_budget = if view.check {
+            f32::INFINITY
+        } else {
+            overdraw_budget_override().unwrap_or_else(|| {
+                f.quality.map_or_else(
+                    crate::quality::default_particle_overdraw_budget,
+                    |profile| profile.particle_overdraw_budget(),
+                )
+            })
+        };
+        enum BatchKind {
+            Emitter(Ref),
+            Sparkles(Ref, usize),
+        }
+        struct PreparedBatch {
+            kind: BatchKind,
+            emitter_seq: u32,
+            xf: Xform,
+            tex: (TextureId, bool),
+            prep: PreparedEmitter,
+        }
+        self.cands.clear();
+        let mut batches: Vec<PreparedBatch> = Vec::with_capacity(emitters.len());
+        let mut total_area = 0.0f32;
         for (_, emitter_idx, r, xf, _) in emitters {
             match self.cfg.get(&r) {
                 Some(Cfg::Emitter(c)) => {
@@ -2618,7 +2860,16 @@ impl Effects {
                         continue;
                     }
                     let Some(tex) = particle_texture_id(&c.texture, c.sparkles, &mut texture) else { continue };
-                    particles_collect(c, st, &xf, &view, tex, emitter_idx * 2, &mut budget, &mut sorted_particles);
+                    if let Some(prep) = particles_prepare(c, st, &xf, &view, &mut self.cands) {
+                        total_area += prep.area_sum;
+                        batches.push(PreparedBatch {
+                            kind: BatchKind::Emitter(r),
+                            emitter_seq: emitter_idx * 2,
+                            xf,
+                            tex,
+                            prep,
+                        });
+                    }
                 }
                 Some(Cfg::Sparkles(pair)) => {
                     for (sub_idx, (c, st)) in [
@@ -2634,24 +2885,65 @@ impl Effects {
                         }
                         n_particles += st.particles.len();
                         let Some(tex) = particle_texture_id(&c.texture, c.sparkles, &mut texture) else { continue };
-                        particles_collect(
-                            c,
-                            st,
-                            &xf,
-                            &view,
-                            tex,
-                            emitter_idx * 2 + sub_idx as u32,
-                            &mut budget,
-                            &mut sorted_particles,
-                        );
+                        if let Some(prep) = particles_prepare(c, st, &xf, &view, &mut self.cands) {
+                            total_area += prep.area_sum;
+                            batches.push(PreparedBatch {
+                                kind: BatchKind::Sparkles(r, sub_idx),
+                                emitter_seq: emitter_idx * 2 + sub_idx as u32,
+                                xf,
+                                tex,
+                                prep,
+                            });
+                        }
                     }
                 }
                 _ => continue,
             }
         }
+        let lambda = if total_area > overdraw_budget {
+            solve_overdraw_lambda(&self.cands, overdraw_budget)
+        } else {
+            f32::INFINITY
+        };
+        let mut budget = particle_budget;
+        let mut sorted_particles: Vec<SortedParticle> = Vec::new();
+        for batch in batches {
+            let (c, st) = match batch.kind {
+                BatchKind::Emitter(r) => {
+                    let Some(Cfg::Emitter(c)) = self.cfg.get(&r) else { continue };
+                    let Some(st) = self.emitters.get(&r) else { continue };
+                    (c.as_ref(), st)
+                }
+                BatchKind::Sparkles(r, sub_idx) => {
+                    let Some(Cfg::Sparkles(pair)) = self.cfg.get(&r) else { continue };
+                    let st = if sub_idx == 0 { self.emitters.get(&r) } else { self.sparkles_extra.get(&r) };
+                    let Some(st) = st else { continue };
+                    (&pair[sub_idx], st)
+                }
+            };
+            let slice = &mut self.cands[batch.prep.start..batch.prep.end];
+            particles_collect(
+                c,
+                st,
+                &batch.xf,
+                &view,
+                batch.tex,
+                batch.emitter_seq,
+                slice,
+                batch.prep.lo,
+                batch.prep.hi,
+                lambda,
+                &mut budget,
+                &mut sorted_particles,
+            );
+        }
         rustudio_core::bench::add("fx_particles", 0.0, n_particles as u64);
         if fx_trace() && (now / 5.0).floor() != ((now - dt as f64) / 5.0).floor() {
-            eprintln!("[fx] sim_seconds={now:.2} live={n_particles} submitted={} sim={:.3}", particle_budget - budget, t_sim);
+            eprintln!(
+                "[fx] sim_seconds={now:.2} live={n_particles} submitted={} overdraw={total_area:.1}/{overdraw_budget:.1} sim={:.3}",
+                particle_budget - budget,
+                t_sim
+            );
         }
 
         drop(_pd);

@@ -259,7 +259,7 @@ fn moments(px: vec2<i32>) -> vec4<f32> {
     let hi = i32(u.rect.x) - 1;
     let z = 2.0 * textureLoad(depth_tex, clamp(px, vec2<i32>(0), vec2<i32>(hi)), 0) - 1.0;
     let ep = exp(EVSM_POS_EXP * z);
-    let en = -exp(-EVSM_NEG_EXP * z);
+    let en = -1.0 / ep;
     return vec4<f32>(ep, ep * ep, en, en * en);
 }
 

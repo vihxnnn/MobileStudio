@@ -67,6 +67,9 @@ pub struct Game {
     pub gui: rustudio_engine::gui::Gui,
     /// The game holds the cursor (UserInputService.MouseBehavior while playing).
     pub game_grab: Option<crate::game_view::LookGrab>,
+    /// Active mouse-to-touch emulation state during Playtest Device Emulator.
+    pub(crate) emu_touch_down: bool,
+    pub(crate) emu_touch_pos: Option<egui::Pos2>,
     /// Active right-drag camera look with the cursor grabbed.
     pub look_grab: Option<crate::game_view::LookGrab>,
     /// Frame number on which a right-mouse camera drag ended after moving,
@@ -213,6 +216,8 @@ impl Game {
             local_space: false,
             gui: Default::default(),
             game_grab: None,
+            emu_touch_down: false,
+            emu_touch_pos: None,
             look_grab: None,
             look_ended_frame: 0,
             grab_use_confined: !rustudio_engine::mouse_lock::platform_locks(),

@@ -325,6 +325,8 @@ pub struct AdornPass {
     sphere: GpuMesh,
     cylinder: GpuMesh,
     cone: GpuMesh,
+    cached_bg: Option<(wgpu::TextureView, wgpu::BindGroup)>,
+    inst_scratch: Vec<AdornInst>,
 }
 
 impl AdornPass {
@@ -436,10 +438,12 @@ impl AdornPass {
             sphere: upload_mesh(device, queue, "adorn sphere", &sv, &si),
             cylinder: upload_mesh(device, queue, "adorn cylinder", &cv, &ci),
             cone: upload_mesh(device, queue, "adorn cone", &kv, &ki),
+            cached_bg: None,
+            inst_scratch: Vec::new(),
         }
     }
 
-    pub fn draw(
+    pub fn draw_cmd(
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
@@ -447,9 +451,9 @@ impl AdornPass {
         display_view: &wgpu::TextureView,
         view_proj: Mat4,
         list: &[AdornDraw],
-    ) {
+    ) -> Option<wgpu::CommandBuffer> {
         if list.is_empty() {
-            return;
+            return None;
         }
         if list.len() > self.inst_cap {
             self.inst_cap = list.len().next_power_of_two();
@@ -467,31 +471,42 @@ impl AdornPass {
         };
         queue.write_buffer(&self.params, 0, bytemuck::bytes_of(&params));
 
-        let inst_data: Vec<AdornInst> = list
-            .iter()
-            .map(|d| {
+        self.inst_scratch.clear();
+        let mut counts = [0u32; 3];
+        for shape_idx in 0..3 {
+            let target_shape = match shape_idx {
+                0 => AdornShape::Sphere,
+                1 => AdornShape::Cylinder,
+                _ => AdornShape::Cone,
+            };
+            for d in list.iter().filter(|d| d.shape == target_shape) {
                 let c0 = d.xf.rot.x_axis;
                 let c1 = d.xf.rot.y_axis;
                 let c2 = d.xf.rot.z_axis;
-                AdornInst {
+                self.inst_scratch.push(AdornInst {
                     r0: [c0.x, c0.y, c0.z, d.xf.pos.x],
                     r1: [c1.x, c1.y, c1.z, d.xf.pos.y],
                     r2: [c2.x, c2.y, c2.z, d.xf.pos.z],
                     scale: [d.scale.x, d.scale.y, d.scale.z, 0.0],
                     color: d.color,
-                }
-            })
-            .collect();
-        queue.write_buffer(&self.insts, 0, bytemuck::cast_slice(&inst_data));
+                });
+                counts[shape_idx] += 1;
+            }
+        }
+        queue.write_buffer(&self.insts, 0, bytemuck::cast_slice(&self.inst_scratch));
 
-        let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("adorn3d"),
-            layout: &self.layout,
-            entries: &[
-                wgpu::BindGroupEntry { binding: 0, resource: self.params.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(depth_view) },
-            ],
-        });
+        if self.cached_bg.as_ref().is_none_or(|(v, _)| v != depth_view) {
+            let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("adorn3d"),
+                layout: &self.layout,
+                entries: &[
+                    wgpu::BindGroupEntry { binding: 0, resource: self.params.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(depth_view) },
+                ],
+            });
+            self.cached_bg = Some((depth_view.clone(), bg));
+        }
+        let bg = &self.cached_bg.as_ref().unwrap().1;
 
         let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("adorn3d") });
         {
@@ -509,20 +524,34 @@ impl AdornPass {
                 multiview_mask: None,
             });
             pass.set_pipeline(&self.pipe);
-            pass.set_bind_group(0, &bg, &[]);
+            pass.set_bind_group(0, bg, &[]);
             pass.set_vertex_buffer(1, self.insts.slice(..));
-            for (idx, item) in list.iter().enumerate() {
-                let mesh = match item.shape {
-                    AdornShape::Sphere => &self.sphere,
-                    AdornShape::Cylinder => &self.cylinder,
-                    AdornShape::Cone => &self.cone,
-                };
-                pass.set_vertex_buffer(0, mesh.vb.slice(..));
-                pass.set_index_buffer(mesh.ib.slice(..), wgpu::IndexFormat::Uint32);
-                pass.draw_indexed(0..mesh.indices, 0, idx as u32..(idx as u32 + 1));
+            let meshes = [&self.sphere, &self.cylinder, &self.cone];
+            let mut offset = 0u32;
+            for (mesh, count) in meshes.into_iter().zip(counts) {
+                if count > 0 {
+                    pass.set_vertex_buffer(0, mesh.vb.slice(..));
+                    pass.set_index_buffer(mesh.ib.slice(..), wgpu::IndexFormat::Uint32);
+                    pass.draw_indexed(0..mesh.indices, 0, offset..(offset + count));
+                    offset += count;
+                }
             }
         }
-        queue.submit(Some(enc.finish()));
+        Some(enc.finish())
+    }
+
+    pub fn draw(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        depth_view: &wgpu::TextureView,
+        display_view: &wgpu::TextureView,
+        view_proj: Mat4,
+        list: &[AdornDraw],
+    ) {
+        if let Some(cmd) = self.draw_cmd(device, queue, depth_view, display_view, view_proj, list) {
+            queue.submit(Some(cmd));
+        }
     }
 }
 

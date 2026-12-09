@@ -306,6 +306,15 @@ jobs:
                       f"{{{ANDROID_NS}}}foregroundServiceType": "dataSync",
                   })
 
+              mcp_service_cls = "com.logosforgestudios.rustudio.McpForegroundService"
+              if not any(s.attrib.get(a_name) == mcp_service_cls for s in app_el.findall("service")):
+                  ET.SubElement(app_el, "service", {
+                      a_name: mcp_service_cls,
+                      f"{{{ANDROID_NS}}}exported": "false",
+                      f"{{{ANDROID_NS}}}stopWithTask": "true",
+                      f"{{{ANDROID_NS}}}foregroundServiceType": "dataSync",
+                  })
+
           tree.write(path, encoding="utf-8", xml_declaration=True)
           PYMANIFEST
           java -jar /tmp/apktool.jar b --use-aapt2 /tmp/apk-decoded -o /tmp/apk-manifest-patched.apk
@@ -449,6 +458,8 @@ jobs:
             "android.permission.MANAGE_DOCUMENTS" \
             "android.content.action.DOCUMENTS_PROVIDER" \
             "com.logosforgestudios.rustudio.DiscordPresenceService" \
+            "com.logosforgestudios.rustudio.McpForegroundService" \
+            "android.permission.POST_NOTIFICATIONS" \
             "android.permission.FOREGROUND_SERVICE" \
             "android.permission.FOREGROUND_SERVICE_DATA_SYNC" \
             "extractNativeLibs"; do

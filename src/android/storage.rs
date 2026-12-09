@@ -1964,7 +1964,38 @@ fn import_uri_with(uri: &str, with: &dyn Fn(Fetch<'_>) -> super::jni::Result<(Op
             return None;
         }
     };
-    let name = name.filter(|n| !n.is_empty()).unwrap_or_else(|| "place.rbxl".to_string());
+    let name = name.filter(|n| !n.is_empty()).unwrap_or_else(|| {
+        let mut head = bytes.as_slice();
+        if let Some(rest) = head.strip_prefix(&[0xEF, 0xBB, 0xBF]) {
+            head = rest;
+        }
+        while let Some((&b, rest)) = head.split_first() {
+            if b.is_ascii_whitespace() {
+                head = rest;
+            } else {
+                break;
+            }
+        }
+        if head.starts_with(b"<roblox!") {
+            if rustudio_core::doc::Document::decode(&bytes).is_ok_and(|dom| {
+                dom.root().children().iter().any(|&r| {
+                    dom.get_by_ref(r).is_some_and(|i| i.class.as_str() == "Workspace")
+                })
+            }) {
+                "place.rbxl".to_string()
+            } else {
+                "model.rbxm".to_string()
+            }
+        } else if head.starts_with(b"<roblox") || head.starts_with(b"<?xml") || head.starts_with(b"<!--") {
+            if head.windows(17).any(|w| w == br#"class="Workspace""#) {
+                "place.rbxlx".to_string()
+            } else {
+                "model.rbxmx".to_string()
+            }
+        } else {
+            "place.rbxl".to_string()
+        }
+    });
     let dir = super::data_dir().join("Imported");
     if let Err(e) = std::fs::create_dir_all(&dir) {
         log::error!("{}: {e}", dir.display());

@@ -223,9 +223,7 @@ impl<T: 'static> EventLoop<T> {
                 },
                 MainEvent::WindowResized { .. } => self.pending_resize = true,
                 MainEvent::RedrawNeeded { .. } => pending_redraw = true,
-                MainEvent::ContentRectChanged { .. } => {
-                    self.pending_resize = true;
-                },
+                MainEvent::ContentRectChanged { .. } => {},
                 MainEvent::GainedFocus => {
                     HAS_FOCUS.store(true, Ordering::Relaxed);
                     callback(
@@ -319,9 +317,7 @@ impl<T: 'static> EventLoop<T> {
                     // killed by the OS?
                     warn!("TODO: forward onDestroy notification to application");
                 },
-                MainEvent::InsetsChanged { .. } => {
-                    self.pending_resize = true;
-                },
+                MainEvent::InsetsChanged { .. } => {},
                 unknown => {
                     trace!("Unknown MainEvent {unknown:?} (ignored)");
                 },

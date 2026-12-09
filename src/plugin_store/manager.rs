@@ -1038,17 +1038,39 @@ impl PluginManager {
             .and_then(|e| e.to_str())
             .unwrap_or("")
             .to_ascii_lowercase();
+        let bytes = std::fs::read(src_path).map_err(|e| format!("{}: {e}", src_path.display()))?;
+        let mut head = bytes.as_slice();
+        if let Some(rest) = head.strip_prefix(&[0xEF, 0xBB, 0xBF]) {
+            head = rest;
+        }
+        while let Some((&b, rest)) = head.split_first() {
+            if b.is_ascii_whitespace() {
+                head = rest;
+            } else {
+                break;
+            }
+        }
         let target_ext = match raw_ext.as_str() {
             "rbxm" => "rbxm",
             "rbxmx" => "rbxmx",
             "lua" | "luau" => "lua",
+            "" | "bin" | "xml" | "txt" | "dat" => {
+                if head.starts_with(b"<roblox!") {
+                    "rbxm"
+                } else if head.starts_with(b"<roblox") || head.starts_with(b"<?xml") || head.starts_with(b"<!--") {
+                    "rbxmx"
+                } else {
+                    return Err(format!(
+                        "Unsupported plugin file type '.{raw_ext}' (expected .rbxm, .rbxmx, .lua, or .luau)"
+                    ));
+                }
+            }
             _ => {
                 return Err(format!(
                     "Unsupported plugin file type '.{raw_ext}' (expected .rbxm, .rbxmx, .lua, or .luau)"
                 ));
             }
         };
-        let bytes = std::fs::read(src_path).map_err(|e| format!("{}: {e}", src_path.display()))?;
         if matches!(target_ext, "rbxm" | "rbxmx") {
             super::check_model_bytes(&bytes)?;
         }

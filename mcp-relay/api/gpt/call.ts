@@ -1,5 +1,11 @@
 import type { VercelRequest, VercelResponse } from "@vercel/node";
-import { getTunnel, setCorsHeaders, validateKey } from "../../lib/store";
+import {
+  type TunnelRecord,
+  getTunnel,
+  invalidateCachedTunnel,
+  setCorsHeaders,
+  validateKey,
+} from "../../lib/store";
 
 interface GptCallBody {
   connectCode?: unknown;
@@ -188,7 +194,7 @@ export default async function handler(
     }
   }
 
-  let record;
+  let record: TunnelRecord | null;
   try {
     record = await getTunnel(keyCheck.key);
   } catch (err) {
@@ -206,27 +212,51 @@ export default async function handler(
     return;
   }
 
-  try {
-    // Step 1: Initialize MCP session (captures Mcp-Session-Id if server uses sessions)
-    const initResp = await sendMcpJsonRpc(
-      record.tunnelUrl,
-      record.token,
-      undefined,
-      {
-        jsonrpc: "2.0",
-        id: 1,
-        method: "initialize",
-        params: {
-          protocolVersion: "2025-03-26",
-          capabilities: {},
-          clientInfo: {
-            name: "rustudio-gpt-bridge",
-            version: "1.0.0",
-          },
-        },
+  const initPayload = {
+    jsonrpc: "2.0",
+    id: 1,
+    method: "initialize",
+    params: {
+      protocolVersion: "2025-03-26",
+      capabilities: {},
+      clientInfo: {
+        name: "rustudio-gpt-bridge",
+        version: "1.0.0",
       },
-      1
-    );
+    },
+  };
+
+  try {
+    // Step 1: Initialize MCP session (with stale-cache retry if tunnel reconnected)
+    let initResp: Awaited<ReturnType<typeof sendMcpJsonRpc>> | null = null;
+    let firstErr: unknown = null;
+    try {
+      initResp = await sendMcpJsonRpc(record.tunnelUrl, record.token, undefined, initPayload, 1);
+    } catch (err) {
+      firstErr = err;
+    }
+
+    if (
+      !initResp ||
+      initResp.status === 502 ||
+      initResp.status === 503 ||
+      initResp.status === 504
+    ) {
+      invalidateCachedTunnel(keyCheck.key);
+      const freshRecord = await getTunnel(keyCheck.key, { bypassCache: true }).catch(() => null);
+      if (
+        freshRecord &&
+        (freshRecord.tunnelUrl !== record.tunnelUrl || freshRecord.token !== record.token)
+      ) {
+        record = freshRecord;
+        firstErr = null;
+        initResp = await sendMcpJsonRpc(record.tunnelUrl, record.token, undefined, initPayload, 1);
+      }
+    }
+
+    if (!initResp) {
+      throw firstErr instanceof Error ? firstErr : new Error("Upstream request failed.");
+    }
 
     if (initResp.status >= 400 && !initResp.rpc?.result) {
       res.status(502).json({

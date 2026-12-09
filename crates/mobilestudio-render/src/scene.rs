@@ -833,6 +833,8 @@ impl Scene {
                             retinted.extend(o.iter().copied());
                         } else if (matches!(name.as_str(), "Transform" | "CFrame")
                             && class.is_some_and(|c| c == "Bone"))
+                            || (name.as_str() == "Transform"
+                                && class.is_some_and(|c| c == "Motor6D"))
                             || (name.as_str() == "CFrame"
                                 && class.is_some_and(|c| doc::is_a(&c, "Attachment")))
                             || (name.as_str() != "Name"

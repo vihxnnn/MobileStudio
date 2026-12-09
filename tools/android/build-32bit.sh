@@ -28,7 +28,12 @@ for abi in "$@"; do
     fi
     flag=""
     [ "$profile" = release ] && flag="--release"
+    extra_rf=""
+    if [ "$triple" = "armv7-linux-androideabi" ]; then
+        extra_rf="-C target-feature=+vfp3,+neon"
+    fi
     env \
+        "CARGO_TARGET_${upper}_RUSTFLAGS=$extra_rf" \
         "CC_$lower=$bin/${clang}${api}-clang" \
         "CXX_$lower=$bin/${clang}${api}-clang++" \
         "AR_$lower=$bin/llvm-ar" \

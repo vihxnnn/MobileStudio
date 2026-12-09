@@ -9,8 +9,8 @@ icon: ../../assets/icons/mobilestudio-512.png
 android:
   manifest:
     package: com.vihxnnn.mobilestudio
-    version_name: "1.0.5"
-    version_code: 16842782
+    version_name: "1.0.6"
+    version_code: 16842783
     sdk:
       # API 26: VibrationEffect (HapticService); 28: DisplayCutout
       # (ScreenGui.ScreenInsets); 30: WindowInsets.Type.ime (the keyboard's
@@ -25,6 +25,7 @@ android:
       # 24/7 Discord Rich Presence background keepalive Foreground Service.
       - name: android.permission.FOREGROUND_SERVICE
       - name: android.permission.FOREGROUND_SERVICE_DATA_SYNC
+      - name: android.permission.POST_NOTIFICATIONS
       - name: android.permission.WAKE_LOCK
       # HapticService:SetMotor / HapticEffect:Play through Vibrator.
       - name: android.permission.VIBRATE

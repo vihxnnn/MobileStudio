@@ -831,8 +831,7 @@ unsafe fn cf_method_fast(l: *mut ffi::lua_State, name: &[u8], n: c_int) -> Optio
             (b"Lerp" | b"lerp", 3) => {
                 let o = other(2)?;
                 let t = num_at(l, 3)?;
-                let q = Quat::from_mat3(&a.rot).slerp(Quat::from_mat3(&o.rot), t);
-                Xform { pos: a.pos.lerp(o.pos, t), rot: glam::Mat3::from_quat(q) }
+                Xform { pos: a.pos.lerp(o.pos, t), rot: crate::ltypes::cframe_slerp(&a.rot, &o.rot, t) }
             }
             _ => return None,
         };

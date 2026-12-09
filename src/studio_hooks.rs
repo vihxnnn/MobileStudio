@@ -192,6 +192,8 @@ impl Editor {
         self.editor_joystick.reset();
         self.touch_look.reset();
         self.plugins.stop_edit_audio_vm_state();
+        self.ui.multi_client_split_view = false;
+        self.ui.multi_client_bar_rect = None;
         self.finish_stopped_plugin_playtest();
         self.restore_place_context();
     }
@@ -220,6 +222,17 @@ impl Editor {
 
     pub fn show_play_target(&mut self, target: rustudio_player::PlayViewTarget) {
         self.with_game_host(|game, host| game.show_play_target(target, host));
+    }
+
+    pub fn add_play_client(&mut self) -> bool {
+        let mut added = false;
+        self.with_game_host(|game, host| {
+            added = game.add_play_client(host);
+        });
+        if added {
+            self.ui.multi_client_split_view = true;
+        }
+        added
     }
 
     pub fn poll_pending_play_start(&mut self, ctx: &egui::Context) {

@@ -300,19 +300,35 @@ impl Editor {
     /// The top bar's File Sync button (drawn right to left: it lands left
     /// of the MCP button). A click opens the popover.
     pub fn file_sync_top_button(&mut self, ui: &mut egui::Ui) {
+        let pal = crate::studio_ui::theme::current();
         let (col, text) = self.file_sync_status_text();
         let waiting = self.file_sync.pending.as_ref().map(|p| p.lines.len()).unwrap_or(0);
-        let label = if waiting > 0 { format!("File Sync {waiting}") } else { "File Sync".into() };
-        let galley = ui.painter().layout_no_wrap(label, FontId::proportional(13.0), crate::studio_ui::theme::current().text);
-        let size = Vec2::new(galley.size().x + 26.0, 24.0);
-        let (r, resp) = ui.allocate_exact_size(size, Sense::click());
-        let bg = if self.file_sync.popover { crate::studio_ui::theme::current().tab_active } else if resp.hovered() { crate::studio_ui::theme::current().hover } else { Color32::TRANSPARENT };
-        ui.painter().rect_filled(r, 4.0, bg);
-        ui.painter().rect_stroke(r, 4.0, Stroke::new(1.0, crate::studio_ui::theme::current().divider), egui::StrokeKind::Inside);
-        ui.painter().circle_filled(egui::pos2(r.min.x + 10.0, r.center().y), 4.0, col);
-        ui.painter().galley(egui::pos2(r.min.x + 18.0, r.center().y - galley.size().y / 2.0), galley, crate::studio_ui::theme::current().text);
+        let (r, resp) = ui.allocate_exact_size(Vec2::new(28.0, 24.0), Sense::click());
+        let bg = if self.file_sync.popover {
+            pal.tab_active
+        } else if resp.hovered() {
+            pal.hover
+        } else {
+            Color32::TRANSPARENT
+        };
+        ui.painter().rect_filled(r, 6.0, bg);
+        let icon_r = egui::Rect::from_center_size(r.center(), Vec2::splat(16.0));
+        rustudio_engine::ti::paint(ui.painter(), icon_r, "refresh", pal.text);
+        let dot_pos = egui::pos2(r.max.x - 5.5, r.min.y + 5.5);
+        ui.painter().circle_filled(dot_pos, 3.5, col);
+        if waiting > 0 {
+            let badge = if waiting > 9 { "9+".to_string() } else { waiting.to_string() };
+            let bg_pos = egui::pos2(r.max.x - 5.5, r.max.y - 5.5);
+            ui.painter().circle_filled(bg_pos, 5.5, pal.accent);
+            ui.painter().text(bg_pos, egui::Align2::CENTER_CENTER, badge, FontId::proportional(8.5), pal.text_on_accent);
+        }
         self.ui_rects.insert("filesync.button", r);
-        let resp = if self.file_sync.popover { resp } else { resp.on_hover_text(format!("File Sync: {text}")) };
+        let tip = if waiting > 0 {
+            format!("File Sync ({waiting} pending): {text}")
+        } else {
+            format!("File Sync: {text}")
+        };
+        let resp = if self.file_sync.popover { resp } else { resp.on_hover_text(tip) };
         if resp.clicked() {
             self.file_sync.popover = !self.file_sync.popover;
         }

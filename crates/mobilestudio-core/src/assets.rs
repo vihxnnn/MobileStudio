@@ -414,15 +414,18 @@ pub fn asset_ref(content: &str) -> Option<AssetRef> {
             .parse()
             .ok()
     };
-    let version = |t: &str| t.find("version=").and_then(|i| num(&t[i + 8..]));
-    if let Some(rest) = s.strip_prefix("rbxassetid://") {
+    let lower = s.to_ascii_lowercase();
+    let version = |t: &str| {
+        let tl = t.to_ascii_lowercase();
+        tl.find("version=").and_then(|i| num(&t[i + 8..]))
+    };
+    if lower.starts_with("rbxassetid://") {
+        let rest = &s[13..];
         return num(rest).map(|id| AssetRef {
             id,
             version: version(rest),
         });
     }
-    // `?ID=` counts too (old models: `http://www.roblox.com/asset/?ID=94746105`).
-    let lower = s.to_ascii_lowercase();
     if let Some(i) = lower.find("?id=").or_else(|| lower.find("&id=")) {
         if lower.contains("roblox.com") {
             return num(s[i + 4..].trim_ascii_start()).map(|id| AssetRef {
@@ -434,7 +437,8 @@ pub fn asset_ref(content: &str) -> Option<AssetRef> {
     if !s.is_empty() && s.chars().all(|c| c.is_ascii_digit()) {
         return s.parse().ok().map(|id| AssetRef { id, version: None });
     }
-    if let Some(rest) = s.strip_prefix("rbxasset://") {
+    if lower.starts_with("rbxasset://") {
+        let rest = &s[11..];
         let rest_norm = normalize_rbxasset(rest);
         if find_in_user_content_dirs(&rest_norm, &user_content_dirs()).is_some() {
             return None;
@@ -1643,9 +1647,11 @@ fn rbxthumb_insert(map: &mut HashMap<String, RbxThumbState>, key: String, state:
 /// Fetches a `rbxthumb://type=...&id=...&w=...&h=...` image via Roblox's
 /// public thumbnails v1 API, cached on disk under `cache_dir()/thumbs/`.
 fn fetch_rbxthumb(uri: &str) -> Fetch {
-    let Some(rest) = uri.strip_prefix("rbxthumb://") else {
+    let trimmed = uri.trim();
+    if !trimmed.as_bytes().get(..11).is_some_and(|b| b.eq_ignore_ascii_case(b"rbxthumb://")) {
         return Fetch::Unavailable("not an rbxthumb uri".into());
-    };
+    }
+    let rest = &trimmed[11..];
     let (mut kind, mut id, mut w, mut h) = ("", 0u64, 150u32, 150u32);
     for pair in rest.split('&') {
         let Some((k, v)) = pair.split_once('=') else { continue };
@@ -1671,6 +1677,33 @@ fn fetch_rbxthumb(uri: &str) -> Fetch {
         .iter()
         .find(|&&v| v >= req_sz)
         .unwrap_or(valid.last().unwrap_or(&150));
+    let api_url = match kind {
+        "AvatarHeadShot" => format!(
+            "https://thumbnails.roblox.com/v1/users/avatar-headshot?userIds={id}&size={sz}x{sz}&format=Png&isCircular=false"
+        ),
+        "AvatarBust" => format!(
+            "https://thumbnails.roblox.com/v1/users/avatar-bust?userIds={id}&size={sz}x{sz}&format=Png&isCircular=false"
+        ),
+        "Avatar" => format!(
+            "https://thumbnails.roblox.com/v1/users/avatar?userIds={id}&size={sz}x{sz}&format=Png&isCircular=false"
+        ),
+        "Asset" => format!(
+            "https://thumbnails.roblox.com/v1/assets?assetIds={id}&size={sz}x{sz}&format=Png&isCircular=false"
+        ),
+        "GameIcon" => format!(
+            "https://thumbnails.roblox.com/v1/games/icons?universeIds={id}&size={sz}x{sz}&format=Png&isCircular=false"
+        ),
+        "BadgeIcon" => format!(
+            "https://thumbnails.roblox.com/v1/badges/icons?badgeIds={id}&size={sz}x{sz}&format=Png&isCircular=false"
+        ),
+        "GroupIcon" => format!(
+            "https://thumbnails.roblox.com/v1/groups/icons?groupIds={id}&size={sz}x{sz}&format=Png&isCircular=false"
+        ),
+        "Outfit" => format!(
+            "https://thumbnails.roblox.com/v1/users/outfits?userOutfitIds={id}&size={sz}x{sz}&format=Png&isCircular=false"
+        ),
+        _ => return Fetch::Unavailable(format!("unsupported rbxthumb type '{kind}'")),
+    };
     let key = format!("{kind}_{id}_{sz}x{sz}");
     let disk = cache_dir().join("thumbs").join(format!("{key}.png"));
     {
@@ -1696,33 +1729,6 @@ fn fetch_rbxthumb(uri: &str) -> Fetch {
                 return Fetch::Ready(Arc::new(b));
             }
         }
-        let api_url = match kind {
-            "AvatarHeadShot" => format!(
-                "https://thumbnails.roblox.com/v1/users/avatar-headshot?userIds={id}&size={sz}x{sz}&format=Png&isCircular=false"
-            ),
-            "AvatarBust" => format!(
-                "https://thumbnails.roblox.com/v1/users/avatar-bust?userIds={id}&size={sz}x{sz}&format=Png&isCircular=false"
-            ),
-            "Avatar" => format!(
-                "https://thumbnails.roblox.com/v1/users/avatar?userIds={id}&size={sz}x{sz}&format=Png&isCircular=false"
-            ),
-            "Asset" => format!(
-                "https://thumbnails.roblox.com/v1/assets?assetIds={id}&size={sz}x{sz}&format=Png&isCircular=false"
-            ),
-            "GameIcon" => format!(
-                "https://thumbnails.roblox.com/v1/games/icons?universeIds={id}&size={sz}x{sz}&format=Png&isCircular=false"
-            ),
-            "BadgeIcon" => format!(
-                "https://thumbnails.roblox.com/v1/badges/icons?badgeIds={id}&size={sz}x{sz}&format=Png&isCircular=false"
-            ),
-            "GroupIcon" => format!(
-                "https://thumbnails.roblox.com/v1/groups/icons?groupIds={id}&size={sz}x{sz}&format=Png&isCircular=false"
-            ),
-            "Outfit" => format!(
-                "https://thumbnails.roblox.com/v1/users/outfits?userOutfitIds={id}&size={sz}x{sz}&format=Png&isCircular=false"
-            ),
-            _ => return Fetch::Unavailable(format!("unsupported rbxthumb type '{kind}'")),
-        };
         let Some(bg_guard) = BgFetchGuard::try_acquire() else {
             return Fetch::Pending;
         };

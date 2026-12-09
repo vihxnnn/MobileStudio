@@ -34,6 +34,8 @@ pub fn set_place_context(place_id: u64) {
 
 pub const ASSET_V2_URL: &str = "https://assetdelivery.roblox.com/v2/assetId";
 pub const ASSET_V1_URL: &str = "https://assetdelivery.roblox.com/v1/asset/";
+pub const ASSET_BATCH_URL: &str = "https://assetdelivery.roblox.com/v1/assets/batch";
+const STUDIO_ASSET_USER_AGENT: &str = "RobloxStudio/WinInet RobloxApp/0.744.0.7441077 (GlobalDist; RobloxDirectDownload)";
 
 const KEYRING_SERVICE: &str = "rustudio";
 const KEYRING_KEY: &str = "roblox-cookie";
@@ -1352,19 +1354,78 @@ impl Session {
     /// Authenticated v1 asset delivery fallback (`v1/asset/?id=...` with Cookie
     /// and `Roblox-Place-Id`): handles v2 rate limits (HTTP 429) and regional
     /// delivery differences while keeping cookies off the redirected CDN request.
+    fn download_asset_batch(
+        &self,
+        asset_id: u64,
+    ) -> std::result::Result<Vec<u8>, AssetDownloadError> {
+        let place = PLACE_CONTEXT.load(std::sync::atomic::Ordering::Relaxed);
+        let place_hdr = place.to_string();
+        let payload = serde_json::json!([{
+            "requestId": "0",
+            "assetId": asset_id
+        }]);
+        let r = crate::http::retry_idempotent(
+            None,
+            |_| {
+                let req = self
+                    .agent
+                    .post(ASSET_BATCH_URL)
+                    .header("Cookie", &self.held().header())
+                    .header("User-Agent", STUDIO_ASSET_USER_AGENT)
+                    .header("Roblox-Place-Id", &place_hdr)
+                    .header("Content-Type", "application/json");
+                let resp = req.send_json(&payload)?;
+                self.apply_rotation(&resp);
+                Ok(resp)
+            },
+            |_| None,
+        )
+        .map_err(|e| AssetDownloadError::from_ureq(asset_id, "asset delivery batch", e))?;
+        if let Some(error) = AssetDownloadError::transient_response(asset_id, "asset delivery batch", &r) {
+            return Err(error);
+        }
+        let (_, text) = text_of_ureq(r)
+            .map_err(|e| AssetDownloadError::from_ureq(asset_id, "asset delivery batch", e))?;
+        let v: serde_json::Value = serde_json::from_str(&text)
+            .map_err(|_| Error(format!("asset {asset_id}: asset delivery batch invalid JSON")))?;
+        let locations: Vec<&str> = v
+            .as_array()
+            .into_iter()
+            .flatten()
+            .flat_map(|item| {
+                item.get("locations")
+                    .and_then(|l| l.as_array())
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|e| e.get("location").and_then(|l| l.as_str()))
+                    .chain(item.get("location").and_then(|l| l.as_str()))
+            })
+            .filter(|l| !l.is_empty())
+            .collect();
+        for location in locations {
+            if let Ok(bytes) = self.download_cdn_location(asset_id, location) {
+                return Ok(bytes);
+            }
+        }
+        Err(Error(format!("asset {asset_id}: asset delivery batch returned no location")).into())
+    }
+
     fn download_asset_v1(
         &self,
         asset_id: u64,
     ) -> std::result::Result<Vec<u8>, AssetDownloadError> {
         let url = format!("{ASSET_V1_URL}?id={asset_id}");
         let place = PLACE_CONTEXT.load(std::sync::atomic::Ordering::Relaxed);
+        let place_hdr = place.to_string();
         let r = crate::http::retry_idempotent(
             None,
             |_| {
-                let mut req = self.agent.get(&url).header("Cookie", &self.held().header());
-                if place != 0 {
-                    req = req.header("Roblox-Place-Id", &place.to_string());
-                }
+                let req = self
+                    .agent
+                    .get(&url)
+                    .header("Cookie", &self.held().header())
+                    .header("User-Agent", STUDIO_ASSET_USER_AGENT)
+                    .header("Roblox-Place-Id", &place_hdr);
                 let resp = req.call()?;
                 self.apply_rotation(&resp);
                 Ok(resp)
@@ -1417,10 +1478,13 @@ impl Session {
         let v2_res = crate::http::retry_idempotent(
             None,
             |_| {
-                let mut req = self.agent.get(&url).header("Cookie", &self.held().header());
-                if place != 0 {
-                    req = req.header("Roblox-Place-Id", &place.to_string());
-                }
+                let place_hdr = place.to_string();
+                let req = self
+                    .agent
+                    .get(&url)
+                    .header("Cookie", &self.held().header())
+                    .header("User-Agent", STUDIO_ASSET_USER_AGENT)
+                    .header("Roblox-Place-Id", &place_hdr);
                 let r = req.call()?;
                 self.apply_rotation(&r);
                 if let Some(error) = AssetDownloadError::transient_response(asset_id, "asset delivery", &r) {
@@ -1466,7 +1530,10 @@ impl Session {
             .collect();
         if locations.is_empty() {
             let why = v.pointer("/errors/0/message").and_then(|m| m.as_str());
-            if why.is_none() && version.is_none() {
+            if version.is_none() {
+                if let Ok(bytes) = self.download_asset_batch(asset_id) {
+                    return Ok(bytes);
+                }
                 if let Ok(bytes) = self.download_asset_v1(asset_id) {
                     return Ok(bytes);
                 }

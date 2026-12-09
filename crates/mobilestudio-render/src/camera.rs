@@ -68,11 +68,9 @@ pub struct Camera {
     pub ortho: Option<(f32, u32)>,
     pub stretch: f32,
     pub view_transition: Option<(glam::Quat, glam::Quat, f32, f32)>,
-    /// Optional NDC principal-point shift (`(0, 0)` = viewport center).
-    /// Used by floating Split View panels so the camera stays centered on the
-    /// unobstructed half of the full-bleed viewport while picking, gizmos, and
-    /// GPU rendering remain pixel-perfectly aligned.
     pub ndc_offset: glam::Vec2,
+    pub target_ndc_offset: glam::Vec2,
+    pub focus_transition: Option<(Vec3, Vec3, Vec3, Vec3, f32)>,
 }
 
 impl Default for Camera {
@@ -91,6 +89,8 @@ impl Default for Camera {
             stretch: 1.0,
             view_transition: None,
             ndc_offset: glam::Vec2::ZERO,
+            target_ndc_offset: glam::Vec2::ZERO,
+            focus_transition: None,
         };
         c.focus = c.pos + c.forward() * pos.length();
         c
@@ -117,15 +117,47 @@ impl Camera {
         self.view_transition = Some((start, end, 0.0, self.pos.distance(self.focus)));
     }
 
+    pub fn animate_focus(&mut self, center: Vec3, radius: f32) {
+        let dist = (radius.max(1.0) * mech::FOCUS_DISTANCE_FACTOR)
+            / (self.fov_deg.to_radians() * 0.5).tan();
+        let end_focus = center;
+        let end_pos = center - self.forward() * dist;
+        self.focus_transition = Some((self.pos, end_pos, self.focus, end_focus, 0.0));
+    }
+
+    pub fn tick(&mut self, dt: f32) -> bool {
+        self.advance_view(dt)
+    }
+
     pub fn advance_view(&mut self, dt: f32) -> bool {
-        let Some((start,end,time,distance)) = self.view_transition else {return false};
-        let time = (time + dt / 0.2).min(1.0);
-        let t = time*time*(3.0-2.0*time);
-        let rot = Mat3::from_quat(start.slerp(end,t));
-        self.set_rotation(rot);
-        self.pos = self.focus + rot.z_axis*distance;
-        self.view_transition = (time < 1.0).then_some((start,end,time,distance));
-        true
+        let mut moved = false;
+        if let Some((start, end, time, distance)) = self.view_transition {
+            let time = (time + dt / 0.2).min(1.0);
+            let t = time * time * (3.0 - 2.0 * time);
+            let rot = Mat3::from_quat(start.slerp(end, t));
+            self.set_rotation(rot);
+            self.pos = self.focus + rot.z_axis * distance;
+            self.view_transition = (time < 1.0).then_some((start, end, time, distance));
+            moved = true;
+        }
+        if let Some((start_pos, end_pos, start_focus, end_focus, time)) = self.focus_transition {
+            let time = (time + dt / 0.24).min(1.0);
+            let t = time * time * (3.0 - 2.0 * time);
+            self.pos = start_pos.lerp(end_pos, t);
+            self.focus = start_focus.lerp(end_focus, t);
+            self.focus_transition = (time < 1.0).then_some((start_pos, end_pos, start_focus, end_focus, time));
+            moved = true;
+        }
+        let diff = self.target_ndc_offset - self.ndc_offset;
+        if diff.length_squared() > 1e-6 {
+            let alpha = (1.0 - (-dt.max(0.0) * 14.0).exp()).clamp(0.0, 1.0);
+            self.ndc_offset = self.ndc_offset.lerp(self.target_ndc_offset, alpha);
+            if (self.target_ndc_offset - self.ndc_offset).length_squared() <= 1e-6 {
+                self.ndc_offset = self.target_ndc_offset;
+            }
+            moved = true;
+        }
+        moved
     }
 
     fn forward_yp(&self) -> Vec3 {
@@ -255,6 +287,7 @@ impl Camera {
     /// Mouse look (fly) or orbit around the focus point. Dragging right turns
     /// the view right; dragging down tilts it down (or up when `invert_y`).
     pub fn rotate(&mut self, dx: f32, dy: f32, prefs: &CameraPrefs) {
+        self.focus_transition = None;
         let d = mech::LOOK_DEG_PER_PX.to_radians() * prefs.look_sensitivity.max(0.0);
         let y_sign = if prefs.invert_y { -1.0 } else { 1.0 };
         let dist = self.focus_distance();
@@ -286,7 +319,7 @@ impl Camera {
     }
 
     pub fn pan(&mut self, dx: f32, dy: f32, prefs: &CameraPrefs) {
-        // Studio Settings > Camera > Pan Speed scales it (default 1).
+        self.focus_transition = None;
         let k = self.focus_distance() * mech::PAN_FRACTION_PER_PX * prefs.pan_speed;
         let delta = -self.right() * dx * k + self.up() * dy * k;
         self.pos += delta;
@@ -336,6 +369,7 @@ impl Camera {
 
     /// Frames a bounding sphere.
     pub fn frame(&mut self, center: Vec3, radius: f32) {
+        self.focus_transition = None;
         let dist = (radius.max(1.0) * mech::FOCUS_DISTANCE_FACTOR)
             / (self.fov_deg.to_radians() * 0.5).tan();
         self.focus = center;

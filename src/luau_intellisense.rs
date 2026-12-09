@@ -78,8 +78,10 @@ pub struct AcItem {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TriggerKind {
     Identifier,
+    Directive,
+    Attribute,
     Member {
-        sep: char, // '.' or ':'
+        sep: char,
         chain: Vec<String>,
     },
     StringArg {
@@ -711,10 +713,54 @@ pub fn autocomplete_context(src: &str, cursor: usize) -> Option<AcContext> {
     if cursor > chars.len() {
         return None;
     }
-    // Skip autocomplete inside `--` line comments.
     let mut line_start = cursor;
     while line_start > 0 && chars[line_start - 1] != '\n' {
         line_start -= 1;
+    }
+    let mut ls_ws = line_start;
+    while ls_ws < cursor && (chars[ls_ws] == ' ' || chars[ls_ws] == '\t') {
+        ls_ws += 1;
+    }
+    if ls_ws + 3 <= cursor && chars[ls_ws] == '-' && chars[ls_ws + 1] == '-' && chars[ls_ws + 2] == '!' {
+        let mut at_top = true;
+        let mut scan = 0usize;
+        while scan < line_start {
+            let mut end = scan;
+            while end < line_start && chars[end] != '\n' {
+                end += 1;
+            }
+            let mut p = scan;
+            while p < end && (chars[p] == ' ' || chars[p] == '\t' || chars[p] == '\r') {
+                p += 1;
+            }
+            if p < end && !(p + 1 < end && chars[p] == '-' && chars[p + 1] == '-') {
+                at_top = false;
+                break;
+            }
+            scan = end + 1;
+        }
+        if at_top {
+            let dir_start = ls_ws + 3;
+            let prefix: String = chars[dir_start..cursor].iter().collect();
+            if !prefix.contains('\n') {
+                return Some(AcContext {
+                    replace_start: dir_start,
+                    prefix,
+                    trigger: TriggerKind::Directive,
+                });
+            }
+        }
+    }
+    if ls_ws < cursor && chars[ls_ws] == '@' {
+        let attr_start = ls_ws + 1;
+        if chars[attr_start..cursor].iter().all(|&c| is_ident_char(c)) {
+            let prefix: String = chars[attr_start..cursor].iter().collect();
+            return Some(AcContext {
+                replace_start: attr_start,
+                prefix,
+                trigger: TriggerKind::Attribute,
+            });
+        }
     }
     let mut in_str: Option<char> = None;
     let mut i = line_start;
@@ -1679,6 +1725,32 @@ pub fn build_completions(
     let locals = infer_locals(src, cursor, doc, script_ref);
 
     match &ctx.trigger {
+        TriggerKind::Directive => {
+            for (name, desc) in [
+                ("strict", "Luau strict type checking"),
+                ("nonstrict", "Luau nonstrict type checking"),
+                ("nocheck", "Disable Luau type checking"),
+                ("native", "Enable Luau native code generation"),
+                ("nolint", "Suppress all or specific Luau lints"),
+                ("nolint LocalUnused", "Suppress unused local variable warnings"),
+                ("nolint LocalShadow", "Suppress shadowed local variable warnings"),
+                ("nolint DeprecatedApi", "Suppress deprecated API warnings"),
+                ("optimize 2", "Luau optimization level 2"),
+            ] {
+                add(name, name, AcKind::Keyword, desc.to_string());
+            }
+        }
+
+        TriggerKind::Attribute => {
+            for (name, desc) in [
+                ("native", "Compile function with Luau native codegen"),
+                ("deprecated", "Mark function as deprecated"),
+                ("checked", "Enable runtime type checks on parameters"),
+            ] {
+                add(name, name, AcKind::Keyword, desc.to_string());
+            }
+        }
+
         TriggerKind::StringArg { func, receiver_chain } => {
             if matches!(func.as_str(), "GetService" | "FindService") {
                 if let Some(api) = rustudio_core::api::get() {
@@ -2091,7 +2163,271 @@ fn resolve_require_path(doc: &Document, script_ref: Ref, expr: &str) -> Option<R
 /// - `W002`: Deprecated API members (`:remove()`, `:children()`, `:findFirstChild()`, `.className`)
 /// - `W003`: Shadowed local variable in the same script
 /// - `W004`: Unused local variable (non-`_` prefixed)
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LuauTypeMode {
+    Nonstrict,
+    Strict,
+    Nocheck,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AnalysisOptions {
+    pub default_mode: LuauTypeMode,
+    pub enable_type_checking: bool,
+    pub enable_unused_local_lint: bool,
+    pub enable_deprecated_api_lint: bool,
+    pub enable_local_shadow_lint: bool,
+}
+
+impl Default for AnalysisOptions {
+    fn default() -> Self {
+        Self {
+            default_mode: LuauTypeMode::Nonstrict,
+            enable_type_checking: true,
+            enable_unused_local_lint: true,
+            enable_deprecated_api_lint: true,
+            enable_local_shadow_lint: true,
+        }
+    }
+}
+
+struct FileDirectives {
+    mode: Option<LuauTypeMode>,
+    native: bool,
+    nolint_all: bool,
+    suppressed_lints: HashSet<String>,
+}
+
+fn parse_file_directives(src: &str) -> FileDirectives {
+    let mut dirs = FileDirectives {
+        mode: None,
+        native: false,
+        nolint_all: false,
+        suppressed_lints: HashSet::new(),
+    };
+    for raw_line in src.lines() {
+        let trimmed = raw_line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Some(rest) = trimmed.strip_prefix("--!") {
+            let rest = rest.trim();
+            let mut parts = rest.split_whitespace();
+            let Some(head) = parts.next() else { continue };
+            match head {
+                "strict" => dirs.mode = Some(LuauTypeMode::Strict),
+                "nonstrict" => dirs.mode = Some(LuauTypeMode::Nonstrict),
+                "nocheck" => dirs.mode = Some(LuauTypeMode::Nocheck),
+                "native" => dirs.native = true,
+                "nolint" => {
+                    if let Some(lint) = parts.next() {
+                        dirs.suppressed_lints.insert(lint.to_ascii_lowercase());
+                    } else {
+                        dirs.nolint_all = true;
+                    }
+                }
+                _ => {}
+            }
+            continue;
+        }
+        if trimmed.starts_with("--") {
+            continue;
+        }
+        break;
+    }
+    dirs
+}
+
+fn strip_inline_comment(line: &str) -> &str {
+    let bytes = line.as_bytes();
+    let mut in_quote: Option<u8> = None;
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some(q) = in_quote {
+            if b == b'\\' {
+                i += 2;
+                continue;
+            }
+            if b == q {
+                in_quote = None;
+            }
+        } else if b == b'"' || b == b'\'' || b == b'`' {
+            in_quote = Some(b);
+        } else if b == b'-' && i + 1 < bytes.len() && bytes[i + 1] == b'-' {
+            return &line[..i];
+        }
+        i += 1;
+    }
+    line
+}
+
+fn normalize_luau_type(raw: &str) -> Option<String> {
+    let t = raw.trim();
+    if t.is_empty() {
+        return None;
+    }
+    let (base, opt) = if let Some(stripped) = t.strip_suffix('?') {
+        (stripped.trim(), true)
+    } else {
+        (t, false)
+    };
+    let canonical = match base {
+        "number" | "string" | "boolean" | "nil" | "table" | "Vector3" | "CFrame" | "Color3"
+        | "UDim2" | "Instance" | "any" => base,
+        _ if base.starts_with('{') && base.ends_with('}') => "table",
+        _ => return None,
+    };
+    if opt && canonical != "any" && canonical != "nil" {
+        Some(format!("{canonical}?"))
+    } else {
+        Some(canonical.to_string())
+    }
+}
+
+fn is_type_compatible(expected: &str, actual: &str) -> bool {
+    if expected == "any" || actual == "any" || expected == actual {
+        return true;
+    }
+    if let Some(inner) = expected.strip_suffix('?') {
+        return actual == "nil" || actual == inner;
+    }
+    if let Some(inner) = actual.strip_suffix('?') {
+        return inner == expected;
+    }
+    false
+}
+
+fn infer_static_expr_type(
+    expr: &str,
+    var_types: &HashMap<String, String>,
+    fn_returns: &HashMap<String, String>,
+) -> Option<String> {
+    let e = expr.trim().trim_end_matches(';').trim();
+    if e.is_empty() {
+        return None;
+    }
+    if e == "nil" {
+        return Some("nil".to_string());
+    }
+    if e == "true" || e == "false" {
+        return Some("boolean".to_string());
+    }
+    if (e.starts_with('"') && e.ends_with('"') && e.len() >= 2)
+        || (e.starts_with('\'') && e.ends_with('\'') && e.len() >= 2)
+        || (e.starts_with('`') && e.ends_with('`') && e.len() >= 2)
+    {
+        return Some("string".to_string());
+    }
+    if e.starts_with('{') && e.ends_with('}') {
+        return Some("table".to_string());
+    }
+    let num_candidate = e.strip_prefix('-').map(str::trim).unwrap_or(e);
+    if !num_candidate.is_empty()
+        && (num_candidate.parse::<f64>().is_ok()
+            || num_candidate.starts_with("0x")
+            || num_candidate.starts_with("0X")
+            || num_candidate.starts_with("0b")
+            || num_candidate.starts_with("0B"))
+    {
+        return Some("number".to_string());
+    }
+    if e.starts_with("Vector3.new(") || e == "Vector3.zero" || e == "Vector3.one" {
+        return Some("Vector3".to_string());
+    }
+    if e.starts_with("CFrame.new(")
+        || e.starts_with("CFrame.Angles(")
+        || e.starts_with("CFrame.lookAt(")
+        || e == "CFrame.identity"
+    {
+        return Some("CFrame".to_string());
+    }
+    if e.starts_with("Color3.new(")
+        || e.starts_with("Color3.fromRGB(")
+        || e.starts_with("Color3.fromHSV(")
+        || e.starts_with("Color3.fromHex(")
+    {
+        return Some("Color3".to_string());
+    }
+    if e.starts_with("UDim2.new(")
+        || e.starts_with("UDim2.fromScale(")
+        || e.starts_with("UDim2.fromOffset(")
+    {
+        return Some("UDim2".to_string());
+    }
+    if e.starts_with("Instance.new(") {
+        return Some("Instance".to_string());
+    }
+    if e.chars().all(is_ident_char) && e.chars().next().is_some_and(is_ident_start) {
+        return var_types.get(e).cloned();
+    }
+    if let Some(open) = e.find('(') {
+        if e.ends_with(')') {
+            let callee = e[..open].trim();
+            if callee.chars().all(is_ident_char) {
+                if let Some(ret) = fn_returns.get(callee) {
+                    return Some(ret.clone());
+                }
+            }
+        }
+    }
+    None
+}
+
+fn split_top_level_args(s: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    let mut depth = 0i32;
+    let mut in_quote: Option<u8> = None;
+    let bytes = s.as_bytes();
+    let mut start = 0usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some(q) = in_quote {
+            if b == b'\\' {
+                i += 2;
+                continue;
+            }
+            if b == q {
+                in_quote = None;
+            }
+        } else {
+            match b {
+                b'"' | b'\'' | b'`' => in_quote = Some(b),
+                b'(' | b'[' | b'{' => depth += 1,
+                b')' | b']' | b'}' => depth -= 1,
+                b',' if depth == 0 => {
+                    out.push(s[start..i].trim());
+                    start = i + 1;
+                }
+                _ => {}
+            }
+        }
+        i += 1;
+    }
+    let tail = s[start..].trim();
+    if !tail.is_empty() {
+        out.push(tail);
+    }
+    out
+}
+
 pub fn analyze_script(src: &str, path: &str, include_warnings: bool) -> Vec<ScriptDiagnostic> {
+    let opts = AnalysisOptions {
+        default_mode: LuauTypeMode::Nonstrict,
+        enable_type_checking: include_warnings,
+        enable_unused_local_lint: include_warnings,
+        enable_deprecated_api_lint: include_warnings,
+        enable_local_shadow_lint: include_warnings,
+    };
+    analyze_script_with_options(src, path, opts)
+}
+
+pub fn analyze_script_with_options(
+    src: &str,
+    path: &str,
+    opts: AnalysisOptions,
+) -> Vec<ScriptDiagnostic> {
     let mut out = Vec::new();
     if let Some((line, msg)) = rustudio_engine::runtime::check_syntax(src, path) {
         out.push(ScriptDiagnostic {
@@ -2102,98 +2438,323 @@ pub fn analyze_script(src: &str, path: &str, include_warnings: bool) -> Vec<Scri
         });
         return out;
     }
-    if !include_warnings {
-        return out;
-    }
+
+    let dirs = parse_file_directives(src);
+    let _is_native = dirs.native;
+    let effective_mode = dirs.mode.unwrap_or(opts.default_mode);
+    let lint_allowed = |name: &str| -> bool {
+        !dirs.nolint_all && !dirs.suppressed_lints.contains(&name.to_ascii_lowercase())
+    };
+    let check_deprecated = opts.enable_deprecated_api_lint && lint_allowed("DeprecatedApi");
+    let check_shadow = opts.enable_local_shadow_lint && lint_allowed("LocalShadow");
+    let check_unused = opts.enable_unused_local_lint && lint_allowed("LocalUnused");
+    let check_types = opts.enable_type_checking && effective_mode != LuauTypeMode::Nocheck;
+    let type_severity = match effective_mode {
+        LuauTypeMode::Strict => ScriptDiagSeverity::Error,
+        LuauTypeMode::Nonstrict | LuauTypeMode::Nocheck => ScriptDiagSeverity::Warning,
+    };
 
     let mut declared_locals: Vec<(String, usize)> = Vec::new();
-    let mut seen_names: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut seen_names: HashSet<String> = HashSet::new();
+    let mut deprecated_funcs: HashSet<String> = HashSet::new();
+    let mut var_types: HashMap<String, String> = HashMap::new();
+    let mut fn_params: HashMap<String, Vec<(String, Option<String>)>> = HashMap::new();
+    let mut fn_returns: HashMap<String, String> = HashMap::new();
+    let mut pending_deprecated = false;
+    let mut current_fn_ret: Option<String> = None;
+    let mut fn_block_depth: i32 = 0;
 
     for (idx, raw_line) in src.lines().enumerate() {
         let line_no = idx + 1;
-        // Strip single-line comment outside strings (lightweight)
-        let code = raw_line.split("--").next().unwrap_or("");
+        let code = strip_inline_comment(raw_line);
         let trimmed = code.trim();
         if trimmed.is_empty() {
             continue;
         }
 
-        // W001: Deprecated Roblox globals
-        for (legacy, modern) in [
-            ("wait(", "task.wait("),
-            ("spawn(", "task.spawn("),
-            ("delay(", "task.delay("),
-            ("ypcall(", "pcall("),
-        ] {
-            if let Some(pos) = trimmed.find(legacy) {
-                let prev = pos.checked_sub(1).and_then(|p| trimmed.as_bytes().get(p)).copied();
-                let boundary = prev.is_none_or(|b| !b.is_ascii_alphanumeric() && b != b'_' && b != b'.' && b != b':');
-                if boundary {
+        if trimmed.starts_with('@') {
+            let attr_word: String = trimmed[1..]
+                .chars()
+                .take_while(|c| is_ident_char(*c))
+                .collect();
+            if attr_word == "deprecated" {
+                pending_deprecated = true;
+            }
+            continue;
+        }
+
+        if check_deprecated {
+            for (legacy, modern) in [
+                ("wait(", "task.wait("),
+                ("spawn(", "task.spawn("),
+                ("delay(", "task.delay("),
+                ("ypcall(", "pcall("),
+                ("LoadLibrary(", "require("),
+            ] {
+                if let Some(pos) = trimmed.find(legacy) {
+                    let prev = pos.checked_sub(1).and_then(|p| trimmed.as_bytes().get(p)).copied();
+                    let boundary = prev.is_none_or(|b| !b.is_ascii_alphanumeric() && b != b'_' && b != b'.' && b != b':');
+                    if boundary {
+                        out.push(ScriptDiagnostic {
+                            line: line_no,
+                            code: "W001",
+                            severity: ScriptDiagSeverity::Warning,
+                            message: format!("DeprecatedApi: `{legacy})` is deprecated — use `{modern})`"),
+                        });
+                        break;
+                    }
+                }
+            }
+
+            for (legacy, modern) in [
+                (":remove(", ":Destroy("),
+                (":Remove(", ":Destroy("),
+                (":children(", ":GetChildren("),
+                (":findFirstChild(", ":FindFirstChild("),
+                (".className", ".ClassName"),
+                (":connect(", ":Connect("),
+            ] {
+                if trimmed.contains(legacy) {
                     out.push(ScriptDiagnostic {
                         line: line_no,
-                        code: "W001",
+                        code: "W002",
                         severity: ScriptDiagSeverity::Warning,
-                        message: format!("Deprecated global `{legacy})` — use `{modern})`"),
+                        message: format!("DeprecatedApi: `{legacy}` is deprecated — use `{modern}`"),
                     });
                     break;
                 }
             }
         }
 
-        // W002: Deprecated Instance methods/properties
-        for (legacy, modern) in [
-            (":remove(", ":Destroy("),
-            (":Remove(", ":Destroy("),
-            (":children(", ":GetChildren("),
-            (":findFirstChild(", ":FindFirstChild("),
-            (".className", ".ClassName"),
-            (":connect(", ":Connect("),
-        ] {
-            if trimmed.contains(legacy) {
-                out.push(ScriptDiagnostic {
-                    line: line_no,
-                    code: "W002",
-                    severity: ScriptDiagSeverity::Warning,
-                    message: format!("Deprecated member `{legacy}` — use `{modern}`"),
-                });
-                break;
+        let fn_decl_rest = trimmed
+            .strip_prefix("export function ")
+            .or_else(|| trimmed.strip_prefix("local function "))
+            .or_else(|| trimmed.strip_prefix("function "));
+
+        if let Some(rest) = fn_decl_rest {
+            let name_end = rest.find('(').unwrap_or(rest.len());
+            let fn_name = rest[..name_end].trim().to_string();
+            if pending_deprecated && !fn_name.is_empty() {
+                deprecated_funcs.insert(fn_name.clone());
+            }
+            pending_deprecated = false;
+
+            if let (Some(open), Some(close)) = (rest.find('('), rest.rfind(')')) {
+                if close > open {
+                    let params_str = &rest[open + 1..close];
+                    let mut parsed_params = Vec::new();
+                    for p in split_top_level_args(params_str) {
+                        if let Some((pname, pty)) = p.split_once(':') {
+                            let pn = pname.trim().to_string();
+                            let norm = normalize_luau_type(pty);
+                            if let Some(ref nt) = norm {
+                                var_types.insert(pn.clone(), nt.clone());
+                            }
+                            parsed_params.push((pn, norm));
+                        } else if !p.is_empty() {
+                            parsed_params.push((p.trim().to_string(), None));
+                        }
+                    }
+                    if !fn_name.is_empty() {
+                        fn_params.insert(fn_name.clone(), parsed_params);
+                    }
+                    let after_close = rest[close + 1..].trim();
+                    if let Some(ret_raw) = after_close.strip_prefix(':') {
+                        let ret_token = ret_raw.split_whitespace().next().unwrap_or("");
+                        if let Some(norm_ret) = normalize_luau_type(ret_token) {
+                            if !fn_name.is_empty() {
+                                fn_returns.insert(fn_name.clone(), norm_ret.clone());
+                            }
+                            current_fn_ret = Some(norm_ret);
+                            fn_block_depth = 1;
+                        }
+                    }
+                }
+            }
+            if trimmed.ends_with(" end") || trimmed == "end" {
+                current_fn_ret = None;
+                fn_block_depth = 0;
+            }
+            continue;
+        }
+        pending_deprecated = false;
+
+        if current_fn_ret.is_some() {
+            if trimmed.starts_with("if ")
+                || trimmed.starts_with("for ")
+                || trimmed.starts_with("while ")
+                || trimmed.starts_with("do")
+                || trimmed.contains(" function(")
+            {
+                if !trimmed.ends_with(" end") {
+                    fn_block_depth += 1;
+                }
+            }
+            if check_types {
+                if let Some(ret_expr) = trimmed.strip_prefix("return ") {
+                    if let Some(ref expected_ret) = current_fn_ret {
+                        if let Some(actual_ret) = infer_static_expr_type(ret_expr, &var_types, &fn_returns) {
+                            if !is_type_compatible(expected_ret, &actual_ret) {
+                                out.push(ScriptDiagnostic {
+                                    line: line_no,
+                                    code: "T003",
+                                    severity: type_severity,
+                                    message: format!(
+                                        "Type mismatch in return: expected `{expected_ret}`, got `{actual_ret}`"
+                                    ),
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+            if trimmed == "end" || trimmed.starts_with("end ") || trimmed.starts_with("end)") {
+                fn_block_depth -= 1;
+                if fn_block_depth <= 0 {
+                    current_fn_ret = None;
+                    fn_block_depth = 0;
+                }
             }
         }
 
-        // Track simple `local <name> = ...` declarations for W003 (shadowed) & W004 (unused)
-        if let Some(rest) = trimmed.strip_prefix("local ") {
+        if check_deprecated && !deprecated_funcs.is_empty() {
+            for dep_name in &deprecated_funcs {
+                let call_pat = format!("{dep_name}(");
+                if let Some(pos) = trimmed.find(&call_pat) {
+                    let prev = pos.checked_sub(1).and_then(|p| trimmed.as_bytes().get(p)).copied();
+                    let boundary = prev.is_none_or(|b| !b.is_ascii_alphanumeric() && b != b'_');
+                    if boundary {
+                        out.push(ScriptDiagnostic {
+                            line: line_no,
+                            code: "W001",
+                            severity: ScriptDiagSeverity::Warning,
+                            message: format!("DeprecatedApi: `{dep_name}` is marked @deprecated"),
+                        });
+                    }
+                }
+            }
+        }
+
+        if let Some(rest) = trimmed
+            .strip_prefix("local ")
+            .or_else(|| trimmed.strip_prefix("const "))
+        {
             let rest = rest.trim_start();
             if !rest.starts_with("function ") {
                 let name: String = rest
                     .chars()
-                    .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+                    .take_while(|c| is_ident_char(*c))
                     .collect();
                 if !name.is_empty() && !name.starts_with('_') {
                     if seen_names.contains(&name) {
-                        out.push(ScriptDiagnostic {
-                            line: line_no,
-                            code: "W003",
-                            severity: ScriptDiagSeverity::Warning,
-                            message: format!("Local `{name}` shadows an earlier local declaration"),
-                        });
+                        if check_shadow {
+                            out.push(ScriptDiagnostic {
+                                line: line_no,
+                                code: "W003",
+                                severity: ScriptDiagSeverity::Warning,
+                                message: format!("LocalShadow: local `{name}` shadows an earlier declaration"),
+                            });
+                        }
                     } else {
                         seen_names.insert(name.clone());
-                        declared_locals.push((name, line_no));
+                        declared_locals.push((name.clone(), line_no));
+                    }
+                }
+                if check_types && !name.is_empty() {
+                    let after_name = rest[name.len()..].trim_start();
+                    if let Some(after_colon) = after_name.strip_prefix(':') {
+                        let (ty_part, rhs_opt) = match after_colon.split_once('=') {
+                            Some((t, r)) => (t.trim(), Some(r.trim())),
+                            None => (after_colon.trim(), None),
+                        };
+                        if let Some(expected) = normalize_luau_type(ty_part) {
+                            var_types.insert(name.clone(), expected.clone());
+                            if let Some(rhs) = rhs_opt {
+                                if let Some(actual) = infer_static_expr_type(rhs, &var_types, &fn_returns) {
+                                    if !is_type_compatible(&expected, &actual) {
+                                        out.push(ScriptDiagnostic {
+                                            line: line_no,
+                                            code: "T001",
+                                            severity: type_severity,
+                                            message: format!(
+                                                "Type mismatch for `{name}`: expected `{expected}`, got `{actual}`"
+                                            ),
+                                        });
+                                    }
+                                }
+                            }
+                        }
+                    } else if let Some(rhs) = after_name.strip_prefix('=') {
+                        if let Some(inferred) = infer_static_expr_type(rhs, &var_types, &fn_returns) {
+                            var_types.entry(name).or_insert(inferred);
+                        }
+                    }
+                }
+            }
+        } else if check_types {
+            if let Some((lhs_raw, rhs_raw)) = trimmed.split_once('=') {
+                if !rhs_raw.starts_with('=') && !lhs_raw.ends_with(['~', '<', '>', '!']) {
+                    let lhs = lhs_raw.trim();
+                    if lhs.chars().all(is_ident_char) && lhs.chars().next().is_some_and(is_ident_start) {
+                        if let Some(expected) = var_types.get(lhs).cloned() {
+                            if let Some(actual) = infer_static_expr_type(rhs_raw, &var_types, &fn_returns) {
+                                if !is_type_compatible(&expected, &actual) {
+                                    out.push(ScriptDiagnostic {
+                                        line: line_no,
+                                        code: "T002",
+                                        severity: type_severity,
+                                        message: format!(
+                                            "Type mismatch assigning `{lhs}`: expected `{expected}`, got `{actual}`"
+                                        ),
+                                    });
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            for (callee, params) in &fn_params {
+                let pat = format!("{callee}(");
+                if let Some(pos) = trimmed.find(&pat) {
+                    let prev = pos.checked_sub(1).and_then(|p| trimmed.as_bytes().get(p)).copied();
+                    let boundary = prev.is_none_or(|b| !b.is_ascii_alphanumeric() && b != b'_' && b != b'.' && b != b':');
+                    if boundary {
+                        let args_start = pos + pat.len();
+                        if let Some(rel_end) = trimmed[args_start..].rfind(')') {
+                            let args = split_top_level_args(&trimmed[args_start..args_start + rel_end]);
+                            for (arg_idx, (param_name, expected_opt)) in params.iter().enumerate() {
+                                if let (Some(expected), Some(arg_expr)) = (expected_opt, args.get(arg_idx)) {
+                                    if let Some(actual) = infer_static_expr_type(arg_expr, &var_types, &fn_returns) {
+                                        if !is_type_compatible(expected, &actual) {
+                                            out.push(ScriptDiagnostic {
+                                                line: line_no,
+                                                code: "T004",
+                                                severity: type_severity,
+                                                message: format!(
+                                                    "Type mismatch for parameter `{param_name}` of `{callee}`: expected `{expected}`, got `{actual}`"
+                                                ),
+                                            });
+                                        }
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
             }
         }
     }
 
-    // W004: Unused local variables (appears only once as a whole-word token in the script)
-    for (name, decl_line) in declared_locals {
-        if count_ident_occurrences(src, &name) <= 1 {
-            out.push(ScriptDiagnostic {
-                line: decl_line,
-                code: "W004",
-                severity: ScriptDiagSeverity::Warning,
-                message: format!("Unused local variable `{name}`"),
-            });
+    if check_unused {
+        for (name, decl_line) in declared_locals {
+            if count_ident_occurrences(src, &name) <= 1 {
+                out.push(ScriptDiagnostic {
+                    line: decl_line,
+                    code: "W004",
+                    severity: ScriptDiagSeverity::Warning,
+                    message: format!("LocalUnused: unused local variable `{name}`"),
+                });
+            }
         }
     }
 

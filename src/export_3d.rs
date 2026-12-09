@@ -1259,8 +1259,8 @@ pub fn parse_zip_gltf(bytes: &[u8]) -> Result<Vec<ImportedMesh>, String> {
                     texture: p.diffuse_texture,
                     normal_texture: p.normal_texture,
                     metallic_roughness_texture: None,
+                    emissive_factor: if p.emissive_texture.is_some() { [1.0, 1.0, 1.0] } else { [0.0, 0.0, 0.0] },
                     emissive_texture: p.emissive_texture,
-                    emissive_factor: [0.0, 0.0, 0.0],
                     emissive_strength: 1.0,
                     alpha_mode: if alpha < 0.999 {
                         GltfAlphaMode::Blend
@@ -1308,8 +1308,8 @@ pub fn parse_zip_gltf(bytes: &[u8]) -> Result<Vec<ImportedMesh>, String> {
                     texture: n.texture.map(|(_, b)| b),
                     normal_texture: n.normal_texture.map(|(_, b)| b),
                     metallic_roughness_texture: None,
+                    emissive_factor: if n.emissive_texture.is_some() { [1.0, 1.0, 1.0] } else { [0.0, 0.0, 0.0] },
                     emissive_texture: n.emissive_texture.map(|(_, b)| b),
-                    emissive_factor: [0.0, 0.0, 0.0],
                     emissive_strength: 1.0,
                     alpha_mode: GltfAlphaMode::Opaque,
                     metallic_factor: 0.0,
@@ -3434,10 +3434,18 @@ fn read_accessor_bytes(
         .ok_or_else(|| format!("glTF missing accessor {acc_idx}"))?;
     let count = acc.get("count").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
     let comp = acc.get("componentType").and_then(|v| v.as_u64()).unwrap_or(0);
+    const MAX_GLTF_ACCESSOR_BYTES: usize = 256 * 1024 * 1024;
     let total_bytes = count
         .checked_mul(elem_bytes)
         .ok_or("glTF accessor size overflow")?;
-    let mut out = vec![0u8; total_bytes];
+    if total_bytes > MAX_GLTF_ACCESSOR_BYTES {
+        return Err("glTF accessor exceeds maximum size".into());
+    }
+    let mut out = if acc.get("bufferView").is_some() {
+        Vec::new()
+    } else {
+        vec![0u8; total_bytes]
+    };
 
     if let Some(bv_idx) = acc.get("bufferView").and_then(|v| v.as_u64()).map(|v| v as usize) {
         let bv = json
@@ -3481,6 +3489,7 @@ fn read_accessor_bytes(
             if last_end > buf.len() {
                 return Err("glTF accessor out of buffer bounds".into());
             }
+            out.resize(total_bytes, 0u8);
             if stride == elem_bytes {
                 out.copy_from_slice(&buf[start..start + total_bytes]);
             } else {
@@ -5108,7 +5117,7 @@ pub fn parse_stl(path: &Path, bytes: &[u8]) -> Result<Vec<ImportedMesh>, String>
     if !has_nul {
         if let Ok(text) = std::str::from_utf8(bytes) {
             let trimmed = text.trim_start_matches('\u{feff}').trim_start();
-            let starts_solid = trimmed.len() >= 5 && trimmed[..5].eq_ignore_ascii_case("solid");
+            let starts_solid = trimmed.as_bytes().get(..5).is_some_and(|b| b.eq_ignore_ascii_case(b"solid"));
             if starts_solid {
                 if let Ok(meshes) = parse_stl_ascii(default_name, trimmed) {
                     return Ok(meshes);

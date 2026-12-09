@@ -189,6 +189,7 @@ pub fn wire_name_for<'a>(class: &str, name: &'a str) -> &'a str {
         ("WeldConstraint", "Part1") => "Part1Internal",
         ("WeldConstraint", "Enabled") => "State",
         ("Model", "WorldPivot") => "WorldPivotData",
+        ("Sound", "Pitch") => "PlaybackSpeed",
         _ => wire_name(name),
     }
 }

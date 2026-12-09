@@ -55,7 +55,7 @@ const CACHE_VERSION: &str = "hacd-c0.01-v4";
 fn store() -> &'static Store {
     static S: OnceLock<Store> = OnceLock::new();
     S.get_or_init(|| {
-        let max_workers = if cfg!(target_os = "android") { 2 } else { 8 };
+        let max_workers = if cfg!(target_os = "android") { 1 } else { 8 };
         let workers = std::thread::available_parallelism()
             .map(|n| n.get())
             .unwrap_or(4)
@@ -103,11 +103,12 @@ fn store() -> &'static Store {
 /// trimesh directly).
 pub fn params(fidelity: u32) -> VHACDParameters {
     use rapier3d::parry::transformation::voxelization::FillMode;
+    let android = cfg!(target_os = "android");
     if fidelity == FIDELITY_PRECISE {
         VHACDParameters {
             concavity: 0.005,
-            resolution: 64,
-            max_convex_hulls: 128,
+            resolution: if android { 32 } else { 64 },
+            max_convex_hulls: if android { 64 } else { 128 },
             fill_mode: FillMode::FloodFill {
                 detect_cavities: false,
             },
@@ -116,8 +117,8 @@ pub fn params(fidelity: u32) -> VHACDParameters {
     } else {
         VHACDParameters {
             concavity: 0.01,
-            resolution: 32,
-            max_convex_hulls: 64,
+            resolution: if android { 24 } else { 32 },
+            max_convex_hulls: if android { 32 } else { 64 },
             fill_mode: FillMode::FloodFill {
                 detect_cavities: false,
             },

@@ -425,7 +425,8 @@ impl Walk<'_, '_> {
             if inset {
                 // Inner shadow: fades inward from rect's perimeter toward an offset/spread inner cutout.
                 let depth = (blur + spread.x.max(spread.y).max(0.0)).max(1.0);
-                let steps = 6usize;
+                let steps = if cfg!(target_os = "android") { 3usize } else { 6usize };
+                let segs = if cfg!(target_os = "android") { 4usize } else { 6usize };
                 let polys: Vec<(Vec<Pos2>, f32)> = (0..=steps)
                     .map(|k| {
                         let t = k as f32 / steps as f32;
@@ -435,7 +436,7 @@ impl Walk<'_, '_> {
                             .translate(offset * t)
                             .intersect(rect);
                         let alpha = a * (1.0 - t) * (1.0 - t);
-                        (rounded_n(r_in, corner.map(|cv| (cv - inset_d).max(0.0)), 6), alpha)
+                        (rounded_n(r_in, corner.map(|cv| (cv - inset_d).max(0.0)), segs), alpha)
                     })
                     .collect();
                 let n = polys[0].0.len() as u32;
@@ -473,13 +474,14 @@ impl Walk<'_, '_> {
                     (-spread.x.min(spread.y)).max(-half).max(min_shrink)
                 };
                 let end = half.max(start);
-                let ring = |e: f32| rounded_n(base.expand(e), corner.map(|cv| (cv + spread.x.min(spread.y) + e).max(0.0)), 6);
+                let segs = if cfg!(target_os = "android") { 4usize } else { 6usize };
+                let ring = |e: f32| rounded_n(base.expand(e), corner.map(|cv| (cv + spread.x.min(spread.y) + e).max(0.0)), segs);
                 if show_behind {
                     let alpha_s = a * fade(start);
                     mesh.append(fill_mesh(&ring(start), &|p| color_at(p, alpha_s)));
                 }
                 if end > start {
-                    let steps = 6;
+                    let steps = if cfg!(target_os = "android") { 3 } else { 6 };
                     let polys: Vec<(Vec<Pos2>, f32)> = (0..=steps)
                         .map(|k| {
                             let e = start + (end - start) * k as f32 / steps as f32;
@@ -524,7 +526,32 @@ impl Walk<'_, '_> {
         if !boolp(d, b, "Enabled", true) || rect.width() <= 0.0 || rect.height() <= 0.0 {
             return;
         }
-        // (it shows the 3D view behind it, which changes every frame)
+        let raw_tint = color(d, b, "Color", [1.0, 1.0, 1.0]);
+        let tint = [raw_tint[0] * me.tint[0], raw_tint[1] * me.tint[1], raw_tint[2] * me.tint[2]];
+        let keep = (1.0 - num(d, b, "Transparency", 0.0)).clamp(0.0, 1.0) * me.alpha;
+        if keep <= 0.0 {
+            return;
+        }
+        if cfg!(target_os = "android") {
+            let c = Color32::from_rgba_unmultiplied(
+                (tint[0] * 255.0) as u8,
+                (tint[1] * 255.0) as u8,
+                (tint[2] * 255.0) as u8,
+                (keep * 0.45 * 255.0).clamp(0.0, 255.0) as u8,
+            );
+            let m = match corner.filter(|r| r.iter().any(|v| *v >= 0.5)) {
+                Some(r) => fill_rounded_aa_mesh(rect, r, 1.0, None, egui::TextureId::default(), &|_| c, false),
+                None => quad_mesh(
+                    rect,
+                    Rect::from_min_max(egui::epaint::WHITE_UV, egui::epaint::WHITE_UV),
+                    egui::TextureId::default(),
+                    &|_| c,
+                    1,
+                ),
+            };
+            self.push_item(Shape::Mesh(m.into()), me);
+            return;
+        }
         self.gui.no_cache = Some("uiblur");
         let Some(origin) = self.screen else { return };
         let radius = match enum_u32(d.prop(b, "Strength")).unwrap_or(2) {
@@ -532,12 +559,6 @@ impl Walk<'_, '_> {
             1 => 8.0,
             _ => 16.0,
         } * me.scale;
-        let raw_tint = color(d, b, "Color", [1.0, 1.0, 1.0]);
-        let tint = [raw_tint[0] * me.tint[0], raw_tint[1] * me.tint[1], raw_tint[2] * me.tint[2]];
-        let keep = (1.0 - num(d, b, "Transparency", 0.0)).clamp(0.0, 1.0) * me.alpha;
-        if keep <= 0.0 {
-            return;
-        }
         let scene = super::share().scene;
         // What was drawn behind it so far in this GUI.
         let behind: Vec<(Shape, Rect, super::walk::Aff, i32)> = self

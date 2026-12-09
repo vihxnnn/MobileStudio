@@ -168,6 +168,11 @@ struct EditVm {
     doc_id: u64,
     bound: bool,
     gc_t: f64,
+    has_frame_listeners: bool,
+    has_active_tweens: bool,
+    has_pending_work: bool,
+    next_timer: Option<std::time::Duration>,
+    mutated_since_gc: bool,
 }
 
 pub struct PluginHost {
@@ -262,6 +267,26 @@ impl PluginHost {
 
     pub fn needs_idle_tick(&self) -> bool {
         !self.cmds.is_empty() || !self.pending_triggers.is_empty() || self.specs.iter().any(|s| s.running)
+    }
+
+    pub fn wants_active_frame(&self) -> bool {
+        if !self.cmds.is_empty() || !self.pending_triggers.is_empty() {
+            return true;
+        }
+        self.edit.as_ref().is_some_and(|e| {
+            e.has_frame_listeners || e.has_active_tweens || e.has_pending_work
+        })
+    }
+
+    pub fn next_idle_wake(&self) -> Option<std::time::Duration> {
+        if !self.cmds.is_empty() || !self.pending_triggers.is_empty() {
+            return Some(std::time::Duration::ZERO);
+        }
+        let e = self.edit.as_ref()?;
+        if e.has_frame_listeners || e.has_active_tweens || e.has_pending_work {
+            return Some(std::time::Duration::ZERO);
+        }
+        e.next_timer
     }
 
     pub fn deferred_rev(&self) -> u64 {
@@ -989,7 +1014,18 @@ impl PluginHost {
             if let Some(ctx) = &self.repaint_context {
                 rt.lua.set_app_data(ctx.clone());
             }
-            self.edit = Some(EditVm { rt, world: Some(world), doc_id: doc.id, bound: false, gc_t: 0.0 });
+            self.edit = Some(EditVm {
+                rt,
+                world: Some(world),
+                doc_id: doc.id,
+                bound: false,
+                gc_t: 0.0,
+                has_frame_listeners: false,
+                has_active_tweens: false,
+                has_pending_work: false,
+                next_timer: None,
+                mutated_since_gc: true,
+            });
         }
         if self.edit.as_ref().is_some_and(|e| !e.bound) {
             studio_place_name(doc);
@@ -1103,7 +1139,18 @@ impl PluginHost {
                     if let Some(ctx) = &self.repaint_context {
                         rt.lua.set_app_data(ctx.clone());
                     }
-                    self.edit = Some(EditVm { rt, world: Some(world), doc_id: doc.id, bound: false, gc_t: 0.0 })
+                    self.edit = Some(EditVm {
+                        rt,
+                        world: Some(world),
+                        doc_id: doc.id,
+                        bound: false,
+                        gc_t: 0.0,
+                        has_frame_listeners: false,
+                        has_active_tweens: false,
+                        has_pending_work: false,
+                        next_timer: None,
+                        mutated_since_gc: true,
+                    })
                 }
                 Err(e) => {
                     self.vm_failed_doc_id = Some(doc.id);
@@ -1228,14 +1275,29 @@ impl PluginHost {
                 let rs = d.find_child(d.dom.root_ref(), "RunService")?;
                 w.listening.contains(&rs).then_some(rs)
             });
+        let mut frame_listeners = false;
         if let Some(rs) = rs_listening {
-            e.rt.fire_bare(rs, "Heartbeat", vec![Value::Number(dt)]);
+            if e.rt.has_signal_listener(rs, "Heartbeat") {
+                frame_listeners = true;
+                e.rt.fire_bare(rs, "Heartbeat", vec![Value::Number(dt)]);
+            }
             if rendering {
-                e.rt.fire_bare(rs, "RenderStepped", vec![Value::Number(dt)]);
-                e.rt.fire_bare(rs, "PreRender", vec![Value::Number(dt)]);
+                if e.rt.has_signal_listener(rs, "RenderStepped") {
+                    frame_listeners = true;
+                    e.rt.fire_bare(rs, "RenderStepped", vec![Value::Number(dt)]);
+                }
+                if e.rt.has_signal_listener(rs, "PreRender") {
+                    frame_listeners = true;
+                    e.rt.fire_bare(rs, "PreRender", vec![Value::Number(dt)]);
+                }
             }
         }
         e.rt.step(dt);
+        e.has_frame_listeners = frame_listeners;
+        e.has_active_tweens = rustudio_engine::runtime::domains::anim::anim_tween::has_active(&e.rt.lua);
+        e.has_pending_work = e.rt.has_pending_work();
+        let sim_now = rustudio_engine::runtime::world(&e.rt.lua).map(|w| w.time).unwrap_or(0.0);
+        e.next_timer = e.rt.next_timer_wait(sim_now);
         if !pending_triggers.is_empty() {
             flush_pending_triggers(&e.rt, pending_triggers, log);
         }
@@ -1306,12 +1368,15 @@ impl PluginHost {
                 w.orphans.remove(&r);
             }
         }
+        if loaded_any || e.has_active_tweens || e.has_pending_work || e.has_frame_listeners {
+            e.mutated_since_gc = true;
+        }
         e.gc_t += dt;
-        let gc_due = e.gc_t > 2.0;
+        let gc_due = e.gc_t > 2.0 && e.mutated_since_gc;
         if gc_due {
             e.gc_t = 0.0;
+            e.mutated_since_gc = false;
             let mut pins = vm::pinned(&e.rt.lua);
-            // (What the change history can still bring back stays.)
             if let Ok(w) = rustudio_engine::runtime::world(&e.rt.lua) {
                 pins.extend(w.d().history_refs());
             }

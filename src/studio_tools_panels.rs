@@ -53,6 +53,9 @@ pub enum ToolPanel {
     CollisionGroups,
     AlignmentTool,
     StyleEditor,
+    Breakpoints,
+    CallStack,
+    Watch,
 }
 
 impl ToolPanel {
@@ -72,6 +75,9 @@ impl ToolPanel {
             ToolPanel::CollisionGroups => "Collision Groups",
             ToolPanel::AlignmentTool => "Alignment Tool",
             ToolPanel::StyleEditor => "Style Editor",
+            ToolPanel::Breakpoints => "Breakpoints",
+            ToolPanel::CallStack => "Call Stack",
+            ToolPanel::Watch => "Watch",
         }
     }
 
@@ -91,6 +97,9 @@ impl ToolPanel {
             ToolPanel::CollisionGroups => "collision_groups",
             ToolPanel::AlignmentTool => "align_tool",
             ToolPanel::StyleEditor => "style_editor",
+            ToolPanel::Breakpoints => "breakpoints",
+            ToolPanel::CallStack => "call_stack",
+            ToolPanel::Watch => "watch",
         }
     }
 
@@ -110,6 +119,9 @@ impl ToolPanel {
             ToolPanel::CollisionGroups => Vec2::new(540.0, 420.0),
             ToolPanel::AlignmentTool => Vec2::new(280.0, 300.0),
             ToolPanel::StyleEditor => Vec2::new(360.0, 440.0),
+            ToolPanel::Breakpoints => Vec2::new(420.0, 280.0),
+            ToolPanel::CallStack => Vec2::new(440.0, 280.0),
+            ToolPanel::Watch => Vec2::new(440.0, 320.0),
         }
     }
 }
@@ -215,6 +227,9 @@ pub struct StudioToolsState {
     pub collision_groups_open: bool,
     pub align_tool_open: bool,
     pub style_editor_open: bool,
+    pub breakpoints_open: bool,
+    pub call_stack_open: bool,
+    pub watch_open: bool,
     pub style_new_selector: String,
     focus_next: Option<ToolPanel>,
 
@@ -311,6 +326,11 @@ pub struct StudioToolsState {
     align_axis_z: bool,
     align_relative_to: AlignRelativeTo,
     align_status: Option<String>,
+
+    // Debugger panels (Breakpoints, Watch)
+    bp_filter: String,
+    watch_expressions: Vec<String>,
+    watch_new_expr: String,
 }
 
 impl Default for StudioToolsState {
@@ -330,6 +350,9 @@ impl Default for StudioToolsState {
             collision_groups_open: false,
             align_tool_open: false,
             style_editor_open: false,
+            breakpoints_open: false,
+            call_stack_open: false,
+            watch_open: false,
             style_new_selector: String::new(),
             focus_next: None,
 
@@ -414,6 +437,10 @@ impl Default for StudioToolsState {
             align_axis_z: false,
             align_relative_to: AlignRelativeTo::SelectionBoundingBox,
             align_status: None,
+
+            bp_filter: String::new(),
+            watch_expressions: Vec::new(),
+            watch_new_expr: String::new(),
         }
     }
 }
@@ -435,6 +462,9 @@ impl StudioToolsState {
             ToolPanel::CollisionGroups => self.collision_groups_open,
             ToolPanel::AlignmentTool => self.align_tool_open,
             ToolPanel::StyleEditor => self.style_editor_open,
+            ToolPanel::Breakpoints => self.breakpoints_open,
+            ToolPanel::CallStack => self.call_stack_open,
+            ToolPanel::Watch => self.watch_open,
         }
     }
 
@@ -454,6 +484,9 @@ impl StudioToolsState {
             ToolPanel::CollisionGroups => &mut self.collision_groups_open,
             ToolPanel::AlignmentTool => &mut self.align_tool_open,
             ToolPanel::StyleEditor => &mut self.style_editor_open,
+            ToolPanel::Breakpoints => &mut self.breakpoints_open,
+            ToolPanel::CallStack => &mut self.call_stack_open,
+            ToolPanel::Watch => &mut self.watch_open,
         }
     }
 
@@ -548,7 +581,7 @@ impl Editor {
         self.poll_tool_evals();
         self.poll_run_script_picker();
 
-        const ALL: [ToolPanel; 14] = [
+        const ALL: [ToolPanel; 17] = [
             ToolPanel::CommandBar,
             ToolPanel::InsertObject,
             ToolPanel::ActivityHistory,
@@ -563,6 +596,9 @@ impl Editor {
             ToolPanel::CollisionGroups,
             ToolPanel::AlignmentTool,
             ToolPanel::StyleEditor,
+            ToolPanel::Breakpoints,
+            ToolPanel::CallStack,
+            ToolPanel::Watch,
         ];
 
         for panel in ALL {
@@ -610,6 +646,9 @@ impl Editor {
                 ToolPanel::CollisionGroups => self.collision_groups_panel_ui(ui),
                 ToolPanel::AlignmentTool => self.align_tool_panel_ui(ui),
                 ToolPanel::StyleEditor => self.style_editor_panel_ui(ui),
+                ToolPanel::Breakpoints => self.breakpoints_panel_ui(ui),
+                ToolPanel::CallStack => self.call_stack_panel_ui(ui),
+                ToolPanel::Watch => self.watch_panel_ui(ui),
             });
             if let Some(r) = resp {
                 self.mobile_window_rects.push(r.response.rect);
@@ -3585,4 +3624,546 @@ impl Editor {
             }
         });
     }
+
+    // =========================================================================
+    // Debugger Panels: Breakpoints, Call Stack, Watch & Locals
+    // =========================================================================
+
+    pub fn breakpoints_panel_ui(&mut self, ui: &mut egui::Ui) {
+        let p = pal();
+        let bps = rustudio_engine::debugger::all_breakpoints();
+        let snap = rustudio_engine::debugger::pause_snapshot();
+        let enabled_count = bps.iter().filter(|bp| bp.enabled).count();
+
+        ui.horizontal_wrapped(|ui| {
+            ui.label(
+                RichText::new(format!(
+                    "{} breakpoint{} ({} enabled)",
+                    bps.len(),
+                    if bps.len() == 1 { "" } else { "s" },
+                    enabled_count
+                ))
+                .small()
+                .color(p.text_muted),
+            );
+            if !bps.is_empty() {
+                let all_enabled = enabled_count == bps.len();
+                let toggle_label = if all_enabled { "Disable All" } else { "Enable All" };
+                if ui.small_button(toggle_label).clicked() {
+                    rustudio_engine::debugger::set_all_breakpoints_enabled(!all_enabled);
+                }
+                if ui.small_button("Clear All").clicked() {
+                    rustudio_engine::debugger::clear_all_breakpoints();
+                }
+            }
+        });
+
+        if !bps.is_empty() {
+            ui.horizontal(|ui| {
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.ui.tools.bp_filter)
+                        .hint_text("Filter by script path…")
+                        .desired_width((ui.available_width() - 48.0).max(80.0)),
+                );
+                if !self.ui.tools.bp_filter.is_empty() && ui.small_button("×").clicked() {
+                    self.ui.tools.bp_filter.clear();
+                }
+            });
+        }
+
+        ui.separator();
+
+        if bps.is_empty() {
+            ui.add_space(6.0);
+            ui.label(
+                RichText::new(
+                    "No breakpoints set. Click the line-number gutter in any Script Editor to toggle a breakpoint.",
+                )
+                .small()
+                .color(p.text_dim),
+            );
+            return;
+        }
+
+        let filter_lower = self.ui.tools.bp_filter.trim().to_ascii_lowercase();
+        let mut jump: Option<(String, usize)> = None;
+
+        egui::ScrollArea::vertical()
+            .id_salt("debugger_breakpoints_scroll")
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                let mut shown = 0usize;
+                for bp in &bps {
+                    if !filter_lower.is_empty()
+                        && !bp.source.to_ascii_lowercase().contains(&filter_lower)
+                    {
+                        continue;
+                    }
+                    shown += 1;
+                    let is_paused_here = snap.as_ref().is_some_and(|s| {
+                        s.line == bp.line
+                            && rustudio_engine::debugger::source_matches(&s.source, &bp.source)
+                    });
+
+                    let row_bg = if is_paused_here {
+                        p.accent_soft
+                    } else {
+                        egui::Color32::TRANSPARENT
+                    };
+                    egui::Frame::new()
+                        .fill(row_bg)
+                        .corner_radius(3.0)
+                        .inner_margin(egui::Margin::symmetric(4, 2))
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                let mut enabled = bp.enabled;
+                                if ui.checkbox(&mut enabled, "").changed() {
+                                    rustudio_engine::debugger::set_breakpoint_enabled(
+                                        &bp.source,
+                                        bp.line,
+                                        enabled,
+                                    );
+                                }
+
+                                let (dot, dot_col) = if is_paused_here {
+                                    ("▶", p.warning)
+                                } else if bp.enabled {
+                                    ("●", p.danger)
+                                } else {
+                                    ("○", p.text_dim)
+                                };
+                                ui.label(RichText::new(dot).small().color(dot_col));
+
+                                let loc_text = format!("{}:{}", bp.source, bp.line);
+                                let text_col = if bp.enabled { p.text } else { p.text_dim };
+                                let label_w = (ui.available_width() - 28.0).max(60.0);
+                                let resp = ui
+                                    .add_sized(
+                                        [label_w, 20.0],
+                                        egui::Button::selectable(
+                                            is_paused_here,
+                                            RichText::new(&loc_text).monospace().small().color(text_col),
+                                        ),
+                                    )
+                                    .on_hover_text(format!("Jump to {loc_text}"));
+                                if resp.clicked() {
+                                    jump = Some((bp.source.clone(), bp.line));
+                                }
+
+                                if ui
+                                    .small_button("×")
+                                    .on_hover_text("Remove breakpoint")
+                                    .clicked()
+                                {
+                                    rustudio_engine::debugger::remove_breakpoint(
+                                        &bp.source,
+                                        bp.line,
+                                    );
+                                }
+                            });
+                        });
+                }
+
+                if shown == 0 {
+                    ui.label(
+                        RichText::new("No breakpoints match the current filter.")
+                            .small()
+                            .color(p.text_dim),
+                    );
+                }
+            });
+
+        if let Some((src, line)) = jump {
+            self.open_debugger_source(&src, Some(line));
+        }
+        if snap.is_some() {
+            ui.ctx().request_repaint_after(Duration::from_millis(60));
+        }
+    }
+
+    pub fn call_stack_panel_ui(&mut self, ui: &mut egui::Ui) {
+        let p = pal();
+        let snap = rustudio_engine::debugger::pause_snapshot();
+        let is_playing = self.game.is_playing();
+        let is_paused = snap.is_some();
+
+        ui.horizontal_wrapped(|ui| {
+            if is_paused {
+                if ui.small_button("▶ Continue").clicked() {
+                    rustudio_engine::debugger::resume(
+                        rustudio_engine::debugger::StepAction::Continue,
+                    );
+                }
+                if ui.small_button("⤵ Step Over").clicked() {
+                    rustudio_engine::debugger::resume(
+                        rustudio_engine::debugger::StepAction::StepOver,
+                    );
+                }
+                if ui.small_button("↓ Step Into").clicked() {
+                    rustudio_engine::debugger::resume(
+                        rustudio_engine::debugger::StepAction::StepInto,
+                    );
+                }
+                if ui.small_button("↑ Step Out").clicked() {
+                    rustudio_engine::debugger::resume(
+                        rustudio_engine::debugger::StepAction::StepOut,
+                    );
+                }
+            } else if is_playing {
+                if ui.small_button("⏸ Pause").clicked() {
+                    rustudio_engine::debugger::request_pause_next();
+                }
+                ui.add_enabled(false, egui::Button::new("▶ Continue").small());
+                ui.add_enabled(false, egui::Button::new("⤵ Step Over").small());
+                ui.add_enabled(false, egui::Button::new("↓ Step Into").small());
+                ui.add_enabled(false, egui::Button::new("↑ Step Out").small());
+            } else {
+                ui.label(
+                    RichText::new("Stopped — start Play to debug scripts.")
+                        .small()
+                        .color(p.text_dim),
+                );
+            }
+        });
+
+        ui.separator();
+
+        let Some(snap) = snap else {
+            ui.add_space(6.0);
+            let msg = if is_playing {
+                "Running… Hit a breakpoint or click Pause to inspect the call stack."
+            } else {
+                "Call stack is empty while stopped."
+            };
+            ui.label(RichText::new(msg).small().color(p.text_dim));
+            return;
+        };
+
+        ui.label(
+            RichText::new(format!("⏸ Paused at {}:{}", snap.source, snap.line))
+                .strong()
+                .small()
+                .color(p.warning),
+        );
+        ui.add_space(4.0);
+
+        let mut jump: Option<(String, usize)> = None;
+
+        egui::ScrollArea::vertical()
+            .id_salt("debugger_call_stack_scroll")
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                if snap.stack.is_empty() {
+                    ui.label(
+                        RichText::new("No stack frames captured.")
+                            .small()
+                            .color(p.text_dim),
+                    );
+                    return;
+                }
+                const FRAME_ROW_H: f32 = 22.0;
+                for frame in &snap.stack {
+                    let is_top = frame.level == 0;
+                    let bg_idx = ui.painter().add(egui::Shape::Noop);
+                    let loc = format!("{}:{}", frame.source, frame.line);
+                    let resp = ui
+                        .allocate_ui_with_layout(
+                            Vec2::new(ui.available_width().max(1.0), FRAME_ROW_H),
+                            egui::Layout::left_to_right(egui::Align::Center),
+                            |ui| {
+                                ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
+                                ui.label(
+                                    RichText::new(format!("#{}", frame.level))
+                                        .monospace()
+                                        .small()
+                                        .color(if is_top { p.warning } else { p.text_dim }),
+                                );
+                                ui.label(
+                                    RichText::new(&frame.name)
+                                        .strong()
+                                        .small()
+                                        .color(p.text),
+                                );
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(&loc)
+                                            .monospace()
+                                            .small()
+                                            .color(p.text_muted),
+                                    )
+                                    .truncate(),
+                                );
+                            },
+                        )
+                        .response
+                        .interact(Sense::click())
+                        .on_hover_text(format!("{} — jump to {loc}", frame.name));
+
+                    if is_top {
+                        ui.painter()
+                            .set(bg_idx, egui::Shape::rect_filled(resp.rect, 2.0, p.accent_soft));
+                    } else if resp.hovered() {
+                        ui.painter()
+                            .set(bg_idx, egui::Shape::rect_filled(resp.rect, 2.0, p.hover));
+                    }
+                    if resp.clicked() {
+                        jump = Some((frame.source.clone(), frame.line));
+                    }
+                }
+            });
+
+        if let Some((src, line)) = jump {
+            self.open_debugger_source(&src, Some(line));
+        }
+        ui.ctx().request_repaint_after(Duration::from_millis(60));
+    }
+
+    pub fn watch_panel_ui(&mut self, ui: &mut egui::Ui) {
+        let p = pal();
+        let snap = rustudio_engine::debugger::pause_snapshot();
+
+        let mut add_submitted = false;
+        let has_watches = !self.ui.tools.watch_expressions.is_empty();
+        ui.horizontal(|ui| {
+            let clear_w = if has_watches { 54.0 } else { 0.0 };
+            let input_w = (ui.available_width() - 62.0 - clear_w).max(90.0);
+            let resp = ui.add(
+                egui::TextEdit::singleline(&mut self.ui.tools.watch_new_expr)
+                    .hint_text("Watch variable name…")
+                    .desired_width(input_w),
+            );
+            if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                add_submitted = true;
+            }
+            if ui.small_button("+ Watch").clicked() {
+                add_submitted = true;
+            }
+            if has_watches && ui.small_button("Clear").clicked() {
+                self.ui.tools.watch_expressions.clear();
+            }
+        });
+
+        if add_submitted {
+            let expr = self.ui.tools.watch_new_expr.trim().to_string();
+            if !expr.is_empty() && !self.ui.tools.watch_expressions.iter().any(|e| e == &expr) {
+                self.ui.tools.watch_expressions.push(expr);
+            }
+            self.ui.tools.watch_new_expr.clear();
+        }
+
+        ui.separator();
+
+        let mut remove_idx: Option<usize> = None;
+        let mut add_from_local: Option<String> = None;
+
+        egui::ScrollArea::vertical()
+            .id_salt("debugger_watch_scroll")
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                // --- Watch Expressions ---
+                ui.label(
+                    RichText::new(format!(
+                        "Watch Expressions ({})",
+                        self.ui.tools.watch_expressions.len()
+                    ))
+                    .strong()
+                    .small()
+                    .color(p.text_muted),
+                );
+                ui.add_space(2.0);
+
+                if self.ui.tools.watch_expressions.is_empty() {
+                    ui.label(
+                        RichText::new(
+                            "No watch expressions. Add a local variable name above or click + on any local below.",
+                        )
+                        .small()
+                        .color(p.text_dim),
+                    );
+                } else {
+                    for (idx, expr) in self.ui.tools.watch_expressions.iter().enumerate() {
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new(expr).monospace().strong().small().color(p.text));
+                            ui.label(RichText::new("=").small().color(p.text_dim));
+
+                            match &snap {
+                                Some(s) => {
+                                    let (val, ty, found) = resolve_watch_value(expr, s);
+                                    let val_col = if found {
+                                        debug_value_color(&ty, &p)
+                                    } else {
+                                        p.text_dim
+                                    };
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(&val).monospace().small().color(val_col),
+                                        )
+                                        .truncate(),
+                                    )
+                                    .on_hover_text(&val);
+                                    if !ty.is_empty() {
+                                        ui.label(RichText::new(format!("({ty})")).small().color(p.text_dim));
+                                    }
+                                }
+                                None => {
+                                    ui.label(
+                                        RichText::new("<pause to inspect>")
+                                            .monospace()
+                                            .small()
+                                            .color(p.text_dim),
+                                    );
+                                }
+                            }
+
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                if ui.small_button("×").on_hover_text("Remove watch").clicked() {
+                                    remove_idx = Some(idx);
+                                }
+                            });
+                        });
+                    }
+                }
+
+                ui.add_space(8.0);
+                ui.separator();
+                ui.add_space(4.0);
+
+                // --- Locals ---
+                let local_count = snap.as_ref().map_or(0, |s| s.locals.len());
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new(format!("Locals ({local_count})"))
+                            .strong()
+                            .small()
+                            .color(p.text_muted),
+                    );
+                    if let Some(ref s) = snap {
+                        ui.label(
+                            RichText::new(format!("at {}:{}", s.source, s.line))
+                                .monospace()
+                                .small()
+                                .color(p.text_dim),
+                        );
+                    }
+                });
+                ui.add_space(2.0);
+
+                match &snap {
+                    Some(s) if s.locals.is_empty() => {
+                        ui.label(
+                            RichText::new("No local variables in the current stack frame.")
+                                .small()
+                                .color(p.text_dim),
+                        );
+                    }
+                    Some(s) => {
+                        for local in &s.locals {
+                            let already_watched = self
+                                .ui
+                                .tools
+                                .watch_expressions
+                                .iter()
+                                .any(|e| e == &local.name);
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    RichText::new(&local.name)
+                                        .monospace()
+                                        .strong()
+                                        .small()
+                                        .color(p.text),
+                                );
+                                ui.label(RichText::new("=").small().color(p.text_dim));
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(&local.value)
+                                            .monospace()
+                                            .small()
+                                            .color(debug_value_color(&local.ty, &p)),
+                                    )
+                                    .truncate(),
+                                )
+                                .on_hover_text(&local.value);
+                                ui.label(
+                                    RichText::new(format!("({})", local.ty))
+                                        .small()
+                                        .color(p.text_dim),
+                                );
+
+                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                    if ui
+                                        .add_enabled(
+                                            !already_watched,
+                                            egui::Button::new("+").small(),
+                                        )
+                                        .on_hover_text("Add to Watch")
+                                        .clicked()
+                                    {
+                                        add_from_local = Some(local.name.clone());
+                                    }
+                                });
+                            });
+                        }
+                    }
+                    None => {
+                        ui.label(
+                            RichText::new(
+                                "Pause execution at a breakpoint to inspect local variables.",
+                            )
+                            .small()
+                            .color(p.text_dim),
+                        );
+                    }
+                }
+            });
+
+        if let Some(idx) = remove_idx {
+            if idx < self.ui.tools.watch_expressions.len() {
+                self.ui.tools.watch_expressions.remove(idx);
+            }
+        }
+        if let Some(name) = add_from_local {
+            if !self.ui.tools.watch_expressions.iter().any(|e| e == &name) {
+                self.ui.tools.watch_expressions.push(name);
+            }
+        }
+        if snap.is_some() {
+            ui.ctx().request_repaint_after(Duration::from_millis(60));
+        }
+    }
+}
+
+fn debug_value_color(ty: &str, p: &crate::studio_ui::theme::ThemePalette) -> egui::Color32 {
+    match ty {
+        "nil" => p.text_dim,
+        "boolean" => p.accent,
+        "number" => p.info,
+        "string" => p.success,
+        "table" | "userdata" | "function" | "thread" => p.warning,
+        _ => p.text,
+    }
+}
+
+fn resolve_watch_value(
+    expr: &str,
+    snap: &rustudio_engine::debugger::PauseSnapshot,
+) -> (String, String, bool) {
+    let trimmed = expr.trim();
+    if let Some(local) = snap.locals.iter().find(|l| l.name == trimmed) {
+        return (local.value.clone(), local.ty.clone(), true);
+    }
+    let root = trimmed
+        .split(['.', '[', ':'])
+        .next()
+        .unwrap_or(trimmed)
+        .trim();
+    if !root.is_empty() && root != trimmed {
+        if let Some(local) = snap.locals.iter().find(|l| l.name == root) {
+            return (
+                format!("{} (nested field not captured)", local.value),
+                local.ty.clone(),
+                true,
+            );
+        }
+    }
+    ("<not in scope>".to_string(), String::new(), false)
 }

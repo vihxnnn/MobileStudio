@@ -200,13 +200,32 @@ fn split_query_tokens(input: &str) -> Vec<String> {
 }
 
 fn parse_filter_query(raw: &str) -> Vec<FilterTerm> {
-    split_query_tokens(raw.trim())
+    let trimmed = raw.trim();
+    if let Some((prefix, rest)) = trimmed.split_once(':') {
+        let p = prefix.trim().to_ascii_lowercase();
+        if matches!(p.as_str(), "classname" | "class" | "c") && !rest.contains(':') {
+            let compact: String = rest
+                .chars()
+                .filter(|c| !c.is_whitespace() && *c != '"')
+                .map(|c| c.to_ascii_lowercase())
+                .collect();
+            return vec![FilterTerm::ClassName(compact)];
+        }
+    }
+    split_query_tokens(trimmed)
         .into_iter()
         .map(|tok| {
             if let Some((prefix, val)) = tok.split_once(':') {
                 let p = prefix.to_ascii_lowercase();
                 match p.as_str() {
-                    "classname" | "c" => return FilterTerm::ClassName(val.to_lowercase()),
+                    "classname" | "class" | "c" => {
+                        let compact: String = val
+                            .chars()
+                            .filter(|c| !c.is_whitespace())
+                            .map(|c| c.to_ascii_lowercase())
+                            .collect();
+                        return FilterTerm::ClassName(compact);
+                    }
                     "is" => {
                         let resolved = if val.is_empty() { String::new() } else { resolve_class_name(val) };
                         return FilterTerm::IsA(resolved);
@@ -425,7 +444,7 @@ impl Editor {
                 let search_w = (ui.available_width() - 2.0).max(40.0);
                 let r = ui.add(
                     egui::TextEdit::singleline(&mut self.explorer.filter)
-                        .hint_text("Search")
+                        .hint_text("Search (c:ClassName)")
                         .desired_width(search_w),
                 );
                 self.ui_rects.insert("explorer.search", r.rect);
@@ -1134,6 +1153,10 @@ impl Editor {
                     actions.push(RowAction::SaveSelection);
                     ui.close();
                 }
+                if script && item(ui, "Save Script as .luau / .lua...", true) {
+                    actions.push(RowAction::SaveSelectionLua);
+                    ui.close();
+                }
                 ui.separator();
                 if item(ui, "Export Selection as .obj...", can_export_selection) {
                     actions.push(RowAction::ExportSelectionObj);
@@ -1228,6 +1251,7 @@ impl Editor {
                 self.insert_from_file_into(Some(parent));
             }
             RowAction::SaveSelection => self.save_selection(),
+            RowAction::SaveSelectionLua => self.save_selection_as_lua(),
             RowAction::ExportSelectionObj => self.export_selection_obj(),
             RowAction::ExportSelectionGlb => self.export_selection_glb(),
             RowAction::SaveSelectionToRoblox => {
@@ -1401,6 +1425,7 @@ enum RowAction {
     ImportModel(Ref),
     GroupFolder,
     SaveSelection,
+    SaveSelectionLua,
     SaveSelectionToRoblox,
     ExportSelectionObj,
     ExportSelectionGlb,

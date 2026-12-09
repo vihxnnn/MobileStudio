@@ -46,7 +46,7 @@ pub fn start(lua: &Lua, code: &str, id: u64, identity: u8) -> Result<(), String>
         lua.set_named_registry_value(&key(id), sink.clone())?;
         let wrapper = lua.load(WRAPPER).set_name("=mcp").into_function()?;
         let th = rustudio_engine::runtime::domains::assets_cloud::scene::create_thread(lua, wrapper)?;
-        th.resume::<mlua::MultiValue>((f, sink)).map(|_| ())
+        rustudio_engine::runtime::with_budget(lua, || th.resume::<mlua::MultiValue>((f, sink))).map(|_| ())
     })
     .map_err(|e| rustudio_engine::runtime::describe_error(&e))
 }

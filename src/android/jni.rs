@@ -1213,3 +1213,29 @@ pub fn exit_app() {
         Ok(())
     });
 }
+
+static MCP_FOREGROUND_SERVICE_ACTIVE: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+pub fn is_mcp_foreground_service_active() -> bool {
+    MCP_FOREGROUND_SERVICE_ACTIVE.load(std::sync::atomic::Ordering::Acquire)
+}
+
+pub fn set_mcp_foreground_service_active(active: bool) {
+    let prev = MCP_FOREGROUND_SERVICE_ACTIVE.swap(active, std::sync::atomic::Ordering::AcqRel);
+    if prev == active {
+        return;
+    }
+    let res = with_activity(|env, activity| {
+        env.call_method(
+            activity,
+            jni_str!("setMcpForegroundServiceActive"),
+            jni_sig!("(Z)V"),
+            &[JValue::Bool(active)],
+        )?;
+        Ok(())
+    });
+    if res.is_err() && active {
+        MCP_FOREGROUND_SERVICE_ACTIVE.store(false, std::sync::atomic::Ordering::Release);
+    }
+}

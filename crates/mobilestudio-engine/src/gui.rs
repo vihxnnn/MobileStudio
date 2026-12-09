@@ -430,10 +430,17 @@ fn decode_gui_image(bytes: &[u8], build_mips: bool) -> Option<(egui::ColorImage,
     let base = egui::ColorImage::from_rgba_unmultiplied(size, &img.pixels);
     let mut levels = Vec::new();
     if build_mips {
-        let mut cur = base.clone();
-        while levels.len() < 8 && (cur.size[0] >= 8 || cur.size[1] >= 8) {
-            cur = half_image(&cur);
-            levels.push(cur.clone());
+        let max_levels = if cfg!(target_os = "android") {
+            if size[0] <= 128 && size[1] <= 128 { 0 } else { 2 }
+        } else {
+            8
+        };
+        if max_levels > 0 {
+            let mut cur = base.clone();
+            while levels.len() < max_levels && (cur.size[0] >= 8 || cur.size[1] >= 8) {
+                cur = half_image(&cur);
+                levels.push(cur.clone());
+            }
         }
     }
     Some((base, levels))
@@ -557,6 +564,7 @@ pub struct Gui {
     pub(super) acs_cache: HashMap<(Ref, u32, u32, u32, u32), egui::Vec2>,
     hits: Vec<Hit>,
     hits_gen: u64,
+    last_drawn_roots: Vec<Ref>,
     drag_rects_cache: std::cell::RefCell<Option<((u64, [u32; 4]), Vec<Rect>)>>,
     core_drag_rects_cache: std::cell::RefCell<Option<((u64, [u32; 4]), Vec<Rect>)>>,
     scroll_rects_cache: std::cell::RefCell<Option<((u64, [u32; 4]), Vec<Rect>)>>,
@@ -784,11 +792,12 @@ fn rgba(c: [f32; 3], alpha: f32) -> Color32 {
     Color32::from_rgba_unmultiplied(to(c[0]), to(c[1]), to(c[2]), to(alpha))
 }
 
+fn children_slice(d: &Document, r: Ref) -> &[Ref] {
+    d.dom.get_by_ref(r).map(|i| i.children()).unwrap_or(&[])
+}
+
 fn children(d: &Document, r: Ref) -> Vec<Ref> {
-    d.dom
-        .get_by_ref(r)
-        .map(|i| i.children().to_vec())
-        .unwrap_or_default()
+    children_slice(d, r).to_vec()
 }
 
 /// The first enabled child of a class (UI modifiers).
@@ -797,11 +806,12 @@ fn child_of_class(d: &Document, r: Ref, class: &str) -> Option<Ref> {
         .find(|c| d.class_of(*c).is_some_and(|k| k == class) && boolp(d, *c, "Enabled", true))
 }
 
+fn name_str(d: &Document, r: Ref) -> &str {
+    d.dom.get_by_ref(r).map(|i| i.name.as_str()).unwrap_or("")
+}
+
 fn name_of(d: &Document, r: Ref) -> String {
-    d.dom
-        .get_by_ref(r)
-        .map(|i| i.name.clone())
-        .unwrap_or_default()
+    name_str(d, r).to_string()
 }
 
 /// Gradient colour and transparency at t (0..1) along a UIGradient.
@@ -871,13 +881,71 @@ struct GradLut {
 }
 
 impl GradLut {
-    const STEPS: usize = 256;
+    const STEPS: usize = 64;
     fn new(d: &Document, g: Ref, rect: Rect) -> GradLut {
         let rot = num(d, g, "Rotation", 0.0).to_radians();
         let raw_scale = num(d, g, "Scale", 1.0);
         let scale = if raw_scale.is_finite() { raw_scale.max(0.001) } else { 1.0 };
+        let color_prop = d.prop(g, "Color");
+        let trans_prop = d.prop(g, "Transparency");
+        let color_keys = match &color_prop {
+            Some(Variant::ColorSequence(seq)) if !seq.keypoints.is_empty() => Some(seq.keypoints.as_slice()),
+            _ => None,
+        };
+        let trans_keys = match &trans_prop {
+            Some(Variant::NumberSequence(seq)) if !seq.keypoints.is_empty() => Some(seq.keypoints.as_slice()),
+            _ => None,
+        };
+        let mut lut = Vec::with_capacity(Self::STEPS);
+        for i in 0..Self::STEPS {
+            let t = i as f32 / (Self::STEPS - 1) as f32;
+            let c = if let Some(k) = color_keys {
+                let mut out = [k[0].color.r, k[0].color.g, k[0].color.b];
+                for w in k.windows(2) {
+                    if t >= w[0].time && t <= w[1].time {
+                        let f = if w[1].time > w[0].time {
+                            (t - w[0].time) / (w[1].time - w[0].time)
+                        } else {
+                            0.0
+                        };
+                        out = [
+                            w[0].color.r + (w[1].color.r - w[0].color.r) * f,
+                            w[0].color.g + (w[1].color.g - w[0].color.g) * f,
+                            w[0].color.b + (w[1].color.b - w[0].color.b) * f,
+                        ];
+                    }
+                }
+                if t > k[k.len() - 1].time {
+                    let l = &k[k.len() - 1].color;
+                    out = [l.r, l.g, l.b];
+                }
+                out
+            } else {
+                [1.0, 1.0, 1.0]
+            };
+            let a = if let Some(k) = trans_keys {
+                let mut out = k[0].value;
+                for w in k.windows(2) {
+                    if t >= w[0].time && t <= w[1].time {
+                        let f = if w[1].time > w[0].time {
+                            (t - w[0].time) / (w[1].time - w[0].time)
+                        } else {
+                            0.0
+                        };
+                        out = w[0].value + (w[1].value - w[0].value) * f;
+                    }
+                }
+                if t > k[k.len() - 1].time {
+                    out = k[k.len() - 1].value;
+                }
+                out
+            } else {
+                0.0
+            };
+            lut.push((c, a));
+        }
         GradLut {
-            lut: Arc::new((0..Self::STEPS).map(|i| sample_gradient(d, g, i as f32 / (Self::STEPS - 1) as f32)).collect()),
+            lut: Arc::new(lut),
             rect,
             dir: egui::vec2(rot.cos(), rot.sin()),
             offset: vec2(d, g, "Offset", [0.0, 0.0]),
@@ -1008,7 +1076,17 @@ fn quarter_arc(n: usize) -> &'static [(f32, f32)] {
 
 /// Number of arc segments per quadrant for corner radius `r` (keeps chord sagitta < ~0.12 px).
 fn corner_segments(r: f32) -> usize {
-    if r <= 2.0 {
+    if cfg!(target_os = "android") {
+        if r <= 4.0 {
+            3
+        } else if r <= 12.0 {
+            5
+        } else if r <= 32.0 {
+            8
+        } else {
+            12
+        }
+    } else if r <= 2.0 {
         4
     } else if r <= 6.0 {
         8
@@ -2077,7 +2155,7 @@ impl Gui {
                         return None;
                     }
                     let tick = self.image_last_used.get(k).copied().unwrap_or(0);
-                    if tick == self.image_use_tick {
+                    if self.image_use_tick.saturating_sub(tick) < 120 {
                         return None;
                     }
                     Some((k.clone(), tick, size[0].saturating_mul(size[1]).saturating_mul(4)))
@@ -2106,7 +2184,7 @@ impl Gui {
                     return None;
                 }
                 let tick = self.image_last_used.get(k).copied().unwrap_or(0);
-                if tick == cur_tick {
+                if cur_tick.saturating_sub(tick) < 120 {
                     return None;
                 }
                 Some((k.clone(), tick, img_bytes(k, *size)))

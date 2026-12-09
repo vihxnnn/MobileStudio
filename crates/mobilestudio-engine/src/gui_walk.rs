@@ -711,7 +711,7 @@ impl Walk<'_, '_> {
         // (what was read is kept for the GUI cache: gui_input.rs cache_marks)
         fn gui_children(d: &Document, parent: Ref, out: &mut Vec<Ref>, folders: &mut Vec<Ref>, gui: &mut Gui, by: Ref) {
             gui.walk_kids.push(parent);
-            for child in children(d, parent) {
+            for &child in children_slice(d, parent) {
                 gui.walk_reads.push((child, by));
                 match d.class_of(child).as_deref() {
                     Some("Folder") => {
@@ -745,17 +745,34 @@ impl Walk<'_, '_> {
         // UIGridStyleLayouts lay out only direct visible GuiObject children of
         // `parent` (not GuiObjects nested inside a Folder child, though those
         // are still rendered via `kids`).
-        let direct_kids: Vec<Ref> = children(d, parent)
-            .into_iter()
+        let raw_kids = children_slice(d, parent);
+        let mut list_layout = None;
+        let mut page_layout = None;
+        let mut grid_layout = None;
+        let mut table_layout = None;
+        for &c in raw_kids {
+            if let Some(cls) = d.class_of(c) {
+                match cls.as_str() {
+                    "UIListLayout" if list_layout.is_none() && boolp(d, c, "Enabled", true) => list_layout = Some(c),
+                    "UIPageLayout" if page_layout.is_none() && boolp(d, c, "Enabled", true) => page_layout = Some(c),
+                    "UIGridLayout" if grid_layout.is_none() && boolp(d, c, "Enabled", true) => grid_layout = Some(c),
+                    "UITableLayout" if table_layout.is_none() && boolp(d, c, "Enabled", true) => table_layout = Some(c),
+                    _ => {}
+                }
+            }
+        }
+        let active_lay = grid_layout.or(table_layout).or(page_layout).or(list_layout);
+        if self.table_cells.is_empty() && active_lay.is_none() {
+            return HashMap::new();
+        }
+        let direct_kids: Vec<Ref> = raw_kids
+            .iter()
+            .copied()
             .filter(|k| {
                 d.class_of(*k).is_some_and(|c| doc::is_a(&c, "GuiObject"))
                     && boolp(d, *k, "Visible", true)
             })
             .collect();
-        let list_layout = child_of_class(d, parent, "UIListLayout");
-        let page_layout = child_of_class(d, parent, "UIPageLayout");
-        let grid_layout = child_of_class(d, parent, "UIGridLayout");
-        let table_layout = child_of_class(d, parent, "UITableLayout");
         let mut placed: HashMap<Ref, Rect> = HashMap::new();
         let mut from_table = false;
         if !self.table_cells.is_empty() {
@@ -767,13 +784,16 @@ impl Walk<'_, '_> {
             }
         }
         if !from_table {
-        if let Some(lay) = grid_layout.or(table_layout).or(page_layout).or(list_layout) {
+        if let Some(lay) = active_lay {
             let mut order: Vec<Ref> = direct_kids;
-            // SortOrder: Name 0, Custom 1, LayoutOrder 2.
             let sort_order = enum_u32(d.prop(lay, "SortOrder")).unwrap_or(2);
             match sort_order {
-                0 => order.sort_by_key(|k| name_of(d, *k)),
-                2 => order.sort_by_key(|k| num(d, *k, "LayoutOrder", 0.0) as i64),
+                0 => order.sort_by(|a, b| name_str(d, *a).cmp(name_str(d, *b))),
+                2 => order.sort_by(|a, b| {
+                    let la = num(d, *a, "LayoutOrder", 0.0) as i64;
+                    let lb = num(d, *b, "LayoutOrder", 0.0) as i64;
+                    la.cmp(&lb).then_with(|| name_str(d, *a).cmp(name_str(d, *b)))
+                }),
                 _ => {}
             }
             let halign = enum_u32(d.prop(lay, "HorizontalAlignment")).unwrap_or(1); // Center 0, Left 1, Right 2
@@ -795,9 +815,9 @@ impl Walk<'_, '_> {
                 let max_cells = num(d, lay, "FillDirectionMaxCells", 0.0) as usize;
                 let start_corner = enum_u32(d.prop(lay, "StartCorner")).unwrap_or(0); // TL 0, TR 1, BL 2, BR 3
                 let fit = if vertical {
-                    ((content.height() + py) / (ch + py).max(1e-3)).floor()
+                    ((content.height() + py + 1e-3) / (ch + py).max(1e-3)).floor()
                 } else {
-                    ((content.width() + px) / (cw + px).max(1e-3)).floor()
+                    ((content.width() + px + 1e-3) / (cw + px).max(1e-3)).floor()
                 };
                 let mut per_line = (fit as usize).max(1);
                 if max_cells > 0 {
@@ -2443,12 +2463,13 @@ impl Walk<'_, '_> {
                             true,
                         )
                     } else {
+                        let steps = if cfg!(target_os = "android") { 2 } else { 8 };
                         quad_mesh(
                             rect,
                             Rect::from_min_max(egui::epaint::WHITE_UV, egui::epaint::WHITE_UV),
                             egui::TextureId::default(),
                             &f,
-                            8,
+                            steps,
                         )
                     }
                 }
@@ -2591,8 +2612,8 @@ impl Walk<'_, '_> {
                 clip: (dn.clip != Rect::EVERYTHING).then_some(dn.clip),
                 button: interactable && is_button,
                 textbox,
-                sink: interactable && (is_button || textbox || active),
-                active: interactable && boolp(d, r, "Active", is_button),
+                sink: interactable && (is_button || textbox || scrolling_enabled || active),
+                active: interactable && boolp(d, r, "Active", is_button || textbox || scrolling),
                 scrolling: scrolling_enabled,
                 scroll_ancestor: dn.scroll_ancestor,
                 page_layout,
@@ -2802,34 +2823,35 @@ impl Walk<'_, '_> {
                 ((c.a() as f32 * a).round() as u32).min(255) as u8,
             )
         };
-        let inner_non_rounded = if grad.is_none() {
-            rads.map(|rs| {
-                let max_r = rs.iter().copied().fold(0.0_f32, f32::max);
-                Rect::from_min_max(
-                    Pos2::new(rect.min.x + max_r, rect.min.y + max_r),
-                    Pos2::new(rect.max.x - max_r, rect.max.y - max_r),
-                )
-            })
-        } else {
-            None
-        };
+        let corner_boxes = rads.map(|[tl, tr, br, bl]| {
+            [
+                (tl >= 0.5).then(|| Rect::from_min_size(rect.min, egui::vec2(tl, tl))),
+                (tr >= 0.5).then(|| Rect::from_min_size(Pos2::new(rect.max.x - tr, rect.min.y), egui::vec2(tr, tr))),
+                (br >= 0.5).then(|| Rect::from_min_size(Pos2::new(rect.max.x - br, rect.max.y - br), egui::vec2(br, br))),
+                (bl >= 0.5).then(|| Rect::from_min_size(Pos2::new(rect.min.x, rect.max.y - bl), egui::vec2(bl, bl))),
+            ]
+        });
         for item in &mut self.items[start..] {
-            if let Some(inner) = inner_non_rounded {
-                if inner.is_positive() && inner.contains_rect(item.shape.visual_bounding_rect()) {
-                    continue;
-                }
+            let bounds = item.shape.visual_bounding_rect();
+            let touches_corner = corner_boxes.is_some_and(|boxes| {
+                !rect.contains_rect(bounds)
+                    || boxes.iter().flatten().any(|cb| bounds.intersects(*cb))
+            });
+            if grad.is_none() && !touches_corner {
+                continue;
             }
             item.tess = Arc::new(std::sync::OnceLock::new());
             if let Some(ref gr) = grad {
+                let aff = item.aff;
                 match &mut item.shape {
                     Shape::Mesh(m) => {
                         let mesh = Arc::make_mut(m);
                         for v in &mut mesh.vertices {
-                            v.color = mod_color(v.color, v.pos, gr);
+                            v.color = mod_color(v.color, aff.apply(v.pos), gr);
                         }
                     }
                     Shape::Rect(rs) => {
-                        let c = rs.rect.center();
+                        let c = aff.apply(rs.rect.center());
                         rs.fill = mod_color(rs.fill, c, gr);
                         if rs.stroke.width > 0.0 {
                             rs.stroke.color = mod_color(rs.stroke.color, c, gr);
@@ -2842,14 +2864,14 @@ impl Walk<'_, '_> {
                             let row_off = ts.pos.to_vec2() + row.pos.to_vec2();
                             for v in &mut Arc::make_mut(&mut row.row).visuals.mesh.vertices {
                                 let base = ov.unwrap_or(v.color);
-                                v.color = mod_color(base, (v.pos.to_vec2() + row_off).to_pos2(), gr);
+                                v.color = mod_color(base, aff.apply((v.pos.to_vec2() + row_off).to_pos2()), gr);
                             }
                         }
                     }
                     _ => {}
                 }
             }
-            if let Some(radii) = rads {
+            if let Some(radii) = rads.filter(|_| touches_corner) {
                 match &mut item.shape {
                     Shape::Mesh(m) => {
                         let clipped = clip_mesh_rounded(m, rect, radii);
@@ -3954,7 +3976,15 @@ impl Walk<'_, '_> {
             // stay crisp instead of fusing letters into a solid blob.
             let ppp = self.ctx.pixels_per_point().max(1.0);
             let eff_th = (th - 0.35 / ppp).max(0.25 / ppp);
-            let tap_count: usize = if th <= 0.85 { 4 } else if th <= 1.75 { 8 } else { 12 };
+            let tap_count: usize = if cfg!(target_os = "android") {
+                4
+            } else if th <= 0.85 {
+                4
+            } else if th <= 1.75 {
+                8
+            } else {
+                12
+            };
             let tap_c = if c.a() < 255 && c.a() > 0 {
                 let a_norm = c.a() as f32 / 255.0;
                 let per_tap = 1.0 - (1.0 - a_norm).powf(1.0 / 3.0);
@@ -3968,7 +3998,13 @@ impl Walk<'_, '_> {
             } else {
                 c
             };
-            let rings: usize = if th > 1.75 { 2 } else { 1 };
+            let rings: usize = if cfg!(target_os = "android") {
+                1
+            } else if th > 1.75 {
+                2
+            } else {
+                1
+            };
             for ring in 1..=rings {
                 let r_rad = eff_th * (ring as f32 / rings as f32);
                 for k in 0..tap_count {

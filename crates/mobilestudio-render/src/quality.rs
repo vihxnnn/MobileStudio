@@ -10,6 +10,19 @@ const TARGET_MS: [f32; 21] = [
     34., 34., 34., 34., 34., 34., 34., 34., 34., 34., 34., 34., 34., 29., 24., 19., 19., 19., 19.,
     19., 19.,
 ];
+const ANDROID_TARGET_MS: [f32; 21] = [
+    22., 22., 22., 22., 22., 21., 21., 21., 21., 21., 20., 20., 20., 20., 20., 19., 19., 19., 19.,
+    19., 19.,
+];
+const DOWN_DELAY: u16 = if cfg!(target_os = "android") { 50 } else { 100 };
+
+fn target_ms(row: usize) -> f32 {
+    if cfg!(target_os = "android") {
+        ANDROID_TARGET_MS[row]
+    } else {
+        TARGET_MS[row]
+    }
+}
 const DRAW_DISTANCE: [f32; 21] = [
     500., 800., 1200., 1600., 1600., 1600., 1600., 1600., 1600., 1600., 1600., 1600., 2200., 3000.,
     4000., 6000., 10000., 100000., 100000., 100000., 100000.,
@@ -120,6 +133,26 @@ impl Profile {
         let sprite = usize::from(SPRITE_QUALITY[usize::from(self.0 - 1)]);
         rustudio_core::mech::FX_PARTICLES_MAX * (sprite + 3) / 20
     }
+    pub fn particle_overdraw_budget(self) -> f32 {
+        let t = f32::from(SPRITE_QUALITY[usize::from(self.0 - 1)]) / 17.0;
+        if cfg!(any(target_os = "ios", target_os = "android"))
+            || rustudio_core::rustudio_settings::weak_gpu()
+        {
+            20.0 + 60.0 * t
+        } else {
+            20.0 + 100.0 * t
+        }
+    }
+}
+
+pub fn default_particle_overdraw_budget() -> f32 {
+    if cfg!(any(target_os = "ios", target_os = "android"))
+        || rustudio_core::rustudio_settings::weak_gpu()
+    {
+        96.0
+    } else {
+        128.0
+    }
 }
 
 struct History {
@@ -186,7 +219,7 @@ impl Default for Automatic {
             averages: History::default(),
             render_times: History::default(),
             up_delay: 100,
-            down_delay: 100,
+            down_delay: DOWN_DELAY,
             over_budget: 0,
             backoff: 1,
             last_up: false,
@@ -246,13 +279,13 @@ impl Automatic {
         }
         if self.down_delay == 0
             && self.level > 1
-            && average > TARGET_MS[row] + 2.0
+            && average > target_ms(row) + 2.0
             && render_bound
         {
             self.step(false, false);
         } else if self.up_delay == 0
             && self.level < MAX_LEVEL
-            && render_average < (TARGET_MS[row + 1] * 0.8 - self.step_hill[row + 1]).max(17.5)
+            && render_average < (target_ms(row + 1) * 0.8 - self.step_hill[row + 1]).max(if cfg!(target_os = "android") { 15.0 } else { 17.5 })
         {
             self.step(true, false);
         }
@@ -272,7 +305,7 @@ impl Automatic {
         self.averages = History::default();
         self.render_times = History::default();
         self.over_budget = 0;
-        self.down_delay = 100;
+        self.down_delay = DOWN_DELAY;
         self.up_delay = if up { 150 } else { 150 * self.backoff };
         if self.level > 1 {
             if up == self.last_up || self.backoff >= 10 {

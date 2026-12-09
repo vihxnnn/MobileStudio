@@ -202,9 +202,9 @@ pub fn studio_bloom_schedule(size: [u32; 2], bloom_size: f32, post_fx_tier: u8) 
         lod = lod.max(3.0);
         2
     } else if cfg!(target_os = "android") {
-        // Quarter-res bloom start on mobile: 4x fewer pixels and 2 fewer passes
-        // with virtually identical soft glow at high-DPI phone resolutions.
-        levels = levels.max(2);
+        // Quarter-res bloom start + capped 4-level pyramid on mobile: avoids
+        // deep TBDR pass switches while preserving soft glow on phone displays.
+        levels = levels.clamp(2, 4);
         1
     } else {
         0
@@ -1365,8 +1365,17 @@ impl PostFx {
         ))
     }
 
-    /// Encodes all active post-processing passes into `encoder` and writes the
-    /// final tone-mapped, color-corrected display image into `display_view`.
+    pub fn needs_depth(&self, params: &PostFxParams) -> bool {
+        let bypass = params.raw_debug || params.terrain_capture_id;
+        let allow_expensive_fx = !self.is_powervr || self.powervr_full_postfx;
+        if bypass || !allow_expensive_fx || params.is_ortho || params.post_fx_tier < 3 {
+            return false;
+        }
+        let need_dof = params.dof[2] > 0.0 || params.dof[3] > 0.0;
+        let sr_on = params.sun_rays_enabled && params.sun_rays_intensity > 0.0;
+        need_dof || sr_on
+    }
+
     pub fn encode(
         &mut self,
         device: &wgpu::Device,
@@ -1412,7 +1421,7 @@ impl PostFx {
             && !bypass
             && params.bloom_allowed
             && (!self.is_powervr || params.bloom_effect_enabled)
-            && params.bloom_intensity > 0.0001;
+            && params.bloom_intensity > if cfg!(target_os = "android") { 0.005 } else { 0.0001 };
         let sr_on = allow_expensive_fx
             && !bypass
             && !params.is_ortho

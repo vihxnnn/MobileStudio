@@ -1757,7 +1757,7 @@ local function step_adorns()
     if not press and not ray_same then
         local best, best_err, ba, bp
         for a in tracked.Adorn do
-            if a.Parent then
+            if a.Parent and (a:IsA("HandlesBase") or G.adorn_interactive(a)) then
                 local ok, t, part, err = pcall(ADORN_H.adorn_hit, a, o, d)
                 err = err or 0
                 if ok and t and ADORN_H.better_hit(t, err, best, best_err) then

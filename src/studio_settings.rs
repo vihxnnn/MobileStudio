@@ -1746,6 +1746,37 @@ impl Dialog {
 
                 ui.add_space(6.0);
                 ui.label(
+                    egui::RichText::new("ICON STYLE")
+                        .font(FontId::new(10.5, egui::FontFamily::Name("bold".into())))
+                        .color(t.text_dim),
+                );
+                let active_icon_style = rustudio_core::rustudio_settings::icon_style();
+                ui.horizontal_wrapped(|ui| {
+                    for &(id, label) in &[
+                        ("default", "Default"),
+                        ("classic", "Classic"),
+                        ("monochrome", "Monochrome"),
+                        ("pastel", "Pastel"),
+                        ("vibrant", "Vibrant"),
+                    ] {
+                        let is_sel = active_icon_style == id;
+                        let btn = egui::Button::new(
+                            egui::RichText::new(label)
+                                .size(12.0)
+                                .color(if is_sel { t.text_on_accent } else { t.text }),
+                        )
+                        .fill(if is_sel { t.accent } else { t.pill_bg })
+                        .stroke(egui::Stroke::new(1.0, if is_sel { t.accent } else { t.border }))
+                        .corner_radius(6.0)
+                        .min_size(Vec2::new(0.0, 28.0));
+                        if ui.add(btn).clicked() {
+                            rustudio_core::rustudio_settings::set_icon_style(id);
+                        }
+                    }
+                });
+
+                ui.add_space(6.0);
+                ui.label(
                     egui::RichText::new("IMPORTED")
                         .font(FontId::new(10.5, egui::FontFamily::Name("bold".into())))
                         .color(t.text_dim),

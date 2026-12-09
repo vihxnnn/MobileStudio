@@ -193,8 +193,19 @@ pub fn builtin_dir_order(dir: &Path, filter: Option<&[String]>) -> Result<Vec<Pl
 /// Decodes a binary or XML plugin model, stripping `HASH`/`SIGN` chunks and
 /// preserving any `ProtectedString` Luau bytecode in binary `.rbxm` files.
 fn decode_model_parts(bytes: &[u8]) -> Result<(WeakDom, HashMap<Ref, Bytecode>), String> {
-    if bytes.starts_with(b"<roblox!") {
-        if let Ok(patch) = rustudio_core::core_scripts::decode(bytes) {
+    let mut trimmed = bytes;
+    if let Some(rest) = trimmed.strip_prefix(&[0xEF, 0xBB, 0xBF]) {
+        trimmed = rest;
+    }
+    while let Some((&b, rest)) = trimmed.split_first() {
+        if b.is_ascii_whitespace() {
+            trimmed = rest;
+        } else {
+            break;
+        }
+    }
+    if trimmed.starts_with(b"<roblox!") {
+        if let Ok(patch) = rustudio_core::core_scripts::decode(trimmed) {
             return Ok((patch.dom, patch.bytecode));
         }
     }
@@ -257,7 +268,11 @@ pub fn dir_order(dir: &Path) -> Result<Vec<PluginSource>, String> {
                 if depth < 32 {
                     walk(&p, &r, depth + 1, out);
                 }
-            } else if p.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("lua")) {
+            } else if p
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("lua") || e.eq_ignore_ascii_case("luau"))
+            {
                 out.push((r, p));
             }
         }

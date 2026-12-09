@@ -937,8 +937,11 @@ impl LightCache {
         }
         rustudio_core::bench::add("lt_records_rebuilt", 0.0, rebuilt);
         if !soft {
-            out.sort_by(|a, b| a.0.total_cmp(&b.0));
-            out.truncate(mech::MAX_LIGHTS);
+            if out.len() > mech::MAX_LIGHTS {
+                out.select_nth_unstable_by(mech::MAX_LIGHTS, |a, b| a.0.total_cmp(&b.0));
+                out.truncate(mech::MAX_LIGHTS);
+            }
+            out.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
         }
         // Realistic: the shadowed lights whose influence sphere is nearest the
         // camera (within LOCAL_LIGHT_DIST) get a cube shadow map each (Studio's
@@ -963,12 +966,13 @@ impl LightCache {
                     }
                 })
                 .collect();
-            order.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.total_cmp(&b.1)));
+            order.sort_unstable_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.total_cmp(&b.1)));
             for (slot, (_, _, idx)) in order.into_iter().take(mech::LSHADOW_MAX_LIGHTS).enumerate() {
                 out[idx].1.extra[3] = slot as f32;
             }
         }
-        if std::env::var_os("RUSTUDIO_LIGHT_DEBUG").is_some() {
+        static LIGHT_DEBUG: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if *LIGHT_DEBUG.get_or_init(|| std::env::var_os("RUSTUDIO_LIGHT_DEBUG").is_some()) {
             for (dist, l) in out.iter().take(8) {
                 eprintln!("light d={dist:.1} {:?}", l);
             }

@@ -214,6 +214,9 @@ pub fn tab_icon_name(key: &str) -> &'static str {
         "find_in_place" | "find_replace" => "search",
         "mcp" => "plug",
         "command_bar" => "terminal",
+        "breakpoints" => "point",
+        "call_stack" => "stack-2",
+        "watch" => "eye",
         "tag_editor" | "style_editor" | "material_manager" | "material_generator" => "tools",
         _ => "puzzle",
     }

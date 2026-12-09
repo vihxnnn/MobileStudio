@@ -723,10 +723,8 @@ mod interrupt_watchdog {
                         // SAFETY: registered VMs are alive until unregister,
                         // which takes this lock first.
                         unsafe {
-                            std::ptr::write_volatile(
-                                &mut (*cb).interrupt,
-                                Some(std::mem::transmute::<usize, Proc>(proc)),
-                            )
+                            let slot = &(*cb).interrupt as *const Option<Proc> as *const std::sync::atomic::AtomicUsize;
+                            (*slot).store(proc, std::sync::atomic::Ordering::Relaxed);
                         };
                     }
                 })
@@ -737,7 +735,10 @@ mod interrupt_watchdog {
     pub fn disarm(cb: usize) {
         if cb != 0 {
             let cb = cb as *mut ffi::lua_Callbacks;
-            unsafe { std::ptr::write_volatile(&mut (*cb).interrupt, None) };
+            unsafe {
+                let slot = &(*cb).interrupt as *const Option<Proc> as *const std::sync::atomic::AtomicUsize;
+                (*slot).store(0, std::sync::atomic::Ordering::Relaxed);
+            };
         }
     }
 
@@ -6278,10 +6279,17 @@ local function require_impl(m, script)
         local main = asset_modules[id]
         if not main then
             if asset_loading[id] then
-                while asset_loading[id] do task.wait() end
+                while asset_loading[id] do
+                    local loader = asset_loading[id]
+                    if type(loader) == "thread" and coroutine.status(loader) == "dead" then
+                        asset_loading[id] = nil
+                        break
+                    end
+                    task.wait()
+                end
                 main = asset_modules[id]
             else
-                asset_loading[id] = true
+                asset_loading[id] = running() or true
                 local ok, model = pcall(function()
                     return game:GetService("InsertService"):LoadAsset(id)
                 end)
@@ -6339,7 +6347,16 @@ local function require_impl(m, script)
                 error("Requested module was required recursively", 0)
             end
         end
-        while loading[m] do task.wait() end
+        while loading[m] do
+            local cur = loading[m]
+            if cur and type(cur.thread) == "thread" and coroutine.status(cur.thread) == "dead" then
+                loading[m] = nil
+                loading_stack[cur.thread] = nil
+                if loaded[m] == nil then loaded[m] = FAILED end
+                break
+            end
+            task.wait()
+        end
         v = loaded[m]
         if v ~= nil and v ~= FAILED then return (if v == NIL_RESULT then nil else v) end
         error("Requested module experienced an error while loading", 0)
@@ -8211,8 +8228,11 @@ impl Runtime {
     pub fn gc_step(&self, dt: f64) {
         let lua = &self.lua;
         let used = lua.used_memory();
+        let is_edit = lua
+            .app_data_ref::<World>()
+            .is_some_and(|w| w.mode == RunMode::Edit);
         let gc_threshold = if cfg!(target_os = "android") {
-            8 * 1024 * 1024
+            if is_edit { 48 * 1024 * 1024 } else { 16 * 1024 * 1024 }
         } else {
             32 * 1024 * 1024
         };
@@ -8295,7 +8315,44 @@ impl Runtime {
         self.dispatch_impl(false);
     }
 
-    /// Runs deferred threads and queued signal fires until both are empty.
+    pub fn has_signal_listener(&self, r: Ref, name: &str) -> bool {
+        let Some(sigs) = self.lua.app_data_ref::<Signals>() else {
+            return false;
+        };
+        let key = (r, name.to_string());
+        sigs.conns.get(&key).is_some_and(|v| !v.is_empty())
+            || sigs.waiters.get(&key).is_some_and(|v| !v.is_empty())
+    }
+
+    pub fn has_pending_work(&self) -> bool {
+        let sched_busy = self.lua.app_data_ref::<Sched>().is_some_and(|s| {
+            !s.ready.is_empty() || !s.deferred.is_empty()
+        });
+        if sched_busy {
+            return true;
+        }
+        self.lua.app_data_ref::<World>().is_some_and(|w| {
+            !w.to_start.is_empty() || !w.events.is_empty()
+        })
+    }
+
+    pub fn next_timer_wait(&self, now: f64) -> Option<Duration> {
+        let s = self.lua.app_data_ref::<Sched>()?;
+        if !s.ready.is_empty() || !s.deferred.is_empty() {
+            return Some(Duration::ZERO);
+        }
+        let earliest = s
+            .timers
+            .iter()
+            .map(|t| (t.at - now).max(0.0))
+            .fold(f64::INFINITY, f64::min);
+        if earliest.is_finite() {
+            Some(Duration::from_secs_f64(earliest))
+        } else {
+            None
+        }
+    }
+
     pub fn dispatch(&self) {
         let android_budgeted = cfg!(target_os = "android") && !rustudio_core::sim_clock::on();
         self.dispatch_impl(android_budgeted);
@@ -8304,8 +8361,12 @@ impl Runtime {
     fn dispatch_impl(&self, android_budgeted: bool) {
         let lua = &self.lua;
         let dispatch_started = Instant::now();
+        let is_edit = lua
+            .app_data_ref::<World>()
+            .is_some_and(|w| w.mode == RunMode::Edit);
+        let budget_ms = if is_edit { 32 } else { 16 };
         for round in 0..mech::MAX_DISPATCH_ROUNDS {
-            if android_budgeted && round > 0 && dispatch_started.elapsed() >= Duration::from_millis(16) {
+            if android_budgeted && round > 0 && dispatch_started.elapsed() >= Duration::from_millis(budget_ms) {
                 return;
             }
             let starting: Vec<Ref> = lua
@@ -8565,6 +8626,33 @@ fn resume_thread_timed(lua: &Lua, th: &Thread, args: Vec<Value>) {
 }
 
 /// Resumes a coroutine under the script timeout, routing errors to Output.
+pub fn with_budget<R>(lua: &Lua, f: impl FnOnce() -> R) -> R {
+    struct Guard<'a> {
+        lua: &'a Lua,
+        outermost: bool,
+    }
+    impl Drop for Guard<'_> {
+        fn drop(&mut self) {
+            if self.outermost {
+                if let Some(mut b) = self.lua.app_data_mut::<Budget>() {
+                    b.start = None;
+                }
+            }
+        }
+    }
+    let outermost = lua
+        .app_data_ref::<Budget>()
+        .is_some_and(|b| b.start.is_none());
+    if outermost {
+        let _ = crate::debugger::take_paused_duration();
+        if let Some(mut b) = lua.app_data_mut::<Budget>() {
+            b.start = Some(Instant::now());
+        }
+    }
+    let _guard = Guard { lua, outermost };
+    f()
+}
+
 pub fn resume(lua: &Lua, th: &Thread, args: Vec<Value>) {
     if th.status() != ThreadStatus::Resumable {
         return;
@@ -9501,7 +9589,7 @@ impl Runtime {
                 _ => "remote invoke failed".into(),
             };
             if th.status() == ThreadStatus::Resumable {
-                if let Err(e) = th.resume_error::<MultiValue>(msg) {
+                if let Err(e) = with_budget(lua, || th.resume_error::<MultiValue>(msg)) {
                     report(lua, &e);
                 }
             }

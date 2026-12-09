@@ -170,6 +170,7 @@ pub fn install_vector3(lua: &Lua) -> LResult<()> {
     method!("Dot", LVector3, |a, o| Ok(Value::Number(a.dot(o.0) as f64)));
     method!("Cross", LVector3, |a, o| Ok(LVector3(a.cross(o.0)).into_value()));
     method!("Lerp", (LVector3, f32), |a, (o, t)| Ok(LVector3(a.lerp(o.0, t)).into_value()));
+    method!("lerp", (LVector3, f32), |a, (o, t)| Ok(LVector3(a.lerp(o.0, t)).into_value()));
     method!("Abs", (), |a, ()| Ok(LVector3(a.abs()).into_value()));
     method!("Floor", (), |a, ()| Ok(LVector3(a.floor()).into_value()));
     method!("Ceil", (), |a, ()| Ok(LVector3(a.ceil()).into_value()));
@@ -228,6 +229,9 @@ impl UserData for LVector2 {
     fn add_methods<M: UserDataMethods<Self>>(m: &mut M) {
         m.add_method("Dot", |_, this, o: LVector2| Ok(this.0.dot(o.0) as f64));
         m.add_method("Lerp", |_, this, (o, a): (LVector2, f32)| {
+            Ok(LVector2(this.0.lerp(o.0, a)))
+        });
+        m.add_method("lerp", |_, this, (o, a): (LVector2, f32)| {
             Ok(LVector2(this.0.lerp(o.0, a)))
         });
         // Roblox's Vector2 component-wise helpers (Min / Max take any
@@ -547,17 +551,15 @@ impl LCFrame {
         m.add_method("Inverse", |_, this, ()| Ok(LCFrame(cf_inv(&this.0))));
         m.add_method("inverse", |_, this, ()| Ok(LCFrame(cf_inv(&this.0))));
         m.add_method("Lerp", |_, this, (o, a): (LCFrame, f32)| {
-            let q = Quat::from_mat3(&this.0.rot).slerp(Quat::from_mat3(&o.0.rot), a);
             Ok(LCFrame(Xform {
                 pos: this.0.pos.lerp(o.0.pos, a),
-                rot: Mat3::from_quat(q),
+                rot: cframe_slerp(&this.0.rot, &o.0.rot, a),
             }))
         });
         m.add_method("lerp", |_, this, (o, a): (LCFrame, f32)| {
-            let q = Quat::from_mat3(&this.0.rot).slerp(Quat::from_mat3(&o.0.rot), a);
             Ok(LCFrame(Xform {
                 pos: this.0.pos.lerp(o.0.pos, a),
-                rot: Mat3::from_quat(q),
+                rot: cframe_slerp(&this.0.rot, &o.0.rot, a),
             }))
         });
         fn luau_got_name(v: &Value) -> &'static str {
@@ -5141,4 +5143,42 @@ fn enum_arg_named(v: &Value, en: &str, func: &str) -> mlua::Result<LEnumItem> {
         }
         _ => Err(bad()),
     }
+}
+
+pub fn cframe_slerp(a: &Mat3, b: &Mat3, t: f32) -> Mat3 {
+    if t == 0.0 {
+        return *a;
+    }
+    if t == 1.0 {
+        return *b;
+    }
+    let qa = Quat::from_mat3(a).normalize();
+    let mut qb = Quat::from_mat3(b).normalize();
+    let mut dot = qa.dot(qb);
+    if dot < 0.0 {
+        qb = -qb;
+        dot = -dot;
+    }
+    let q = if dot > 0.999995 {
+        Quat::from_xyzw(
+            qa.x + (qb.x - qa.x) * t,
+            qa.y + (qb.y - qa.y) * t,
+            qa.z + (qb.z - qa.z) * t,
+            qa.w + (qb.w - qa.w) * t,
+        )
+        .normalize()
+    } else {
+        let theta = dot.clamp(-1.0, 1.0).acos();
+        let sin_theta = theta.sin();
+        let w0 = ((1.0 - t) * theta).sin() / sin_theta;
+        let w1 = (t * theta).sin() / sin_theta;
+        Quat::from_xyzw(
+            qa.x * w0 + qb.x * w1,
+            qa.y * w0 + qb.y * w1,
+            qa.z * w0 + qb.z * w1,
+            qa.w * w0 + qb.w * w1,
+        )
+        .normalize()
+    };
+    Mat3::from_quat(q)
 }

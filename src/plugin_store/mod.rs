@@ -41,7 +41,7 @@ use serde::{Deserialize, Serialize};
 /// File types Studio loads from the Plugins folder (measured in Studio:
 /// `.lua` in any case at any depth; `.rbxmx` / `.rbxm` at the top level
 /// only; `.luau` is not loaded).
-pub const PLUGIN_EXTS: &[&str] = &["lua", "rbxmx", "rbxm"];
+pub const PLUGIN_EXTS: &[&str] = &["lua", "luau", "rbxmx", "rbxm"];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum PluginKind {
@@ -776,15 +776,28 @@ pub fn is_valid_model_file(path: &Path) -> bool {
     let Ok(mut f) = std::fs::File::open(path) else {
         return false;
     };
-    let mut hdr = [0u8; 8];
-    if f.read_exact(&mut hdr).is_err() {
+    let mut hdr = [0u8; 256];
+    let n = f.read(&mut hdr).unwrap_or(0);
+    if n < 8 {
         return false;
     }
-    hdr.starts_with(b"<roblox")
+    let mut s = &hdr[..n];
+    if let Some(rest) = s.strip_prefix(&[0xEF, 0xBB, 0xBF]) {
+        s = rest;
+    }
+    while let Some((&b, rest)) = s.split_first() {
+        if b.is_ascii_whitespace() {
+            s = rest;
+        } else {
+            break;
+        }
+    }
+    s.starts_with(b"<roblox!")
+        || s.starts_with(b"<roblox")
+        || s.starts_with(b"<?xml")
+        || s.starts_with(b"<!--")
 }
 
-/// Full integrity check for a model file on disk: reads and decodes the Roblox
-/// binary or XML model to reject truncated or corrupted payloads.
 pub fn verify_model_file(path: &Path) -> Result<usize, String> {
     let bytes = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
     if bytes.is_empty() {
@@ -793,20 +806,30 @@ pub fn verify_model_file(path: &Path) -> Result<usize, String> {
     check_model_bytes(&bytes)
 }
 
-/// Checks bytes are a Roblox model (binary or XML) that decodes.
 pub fn check_model_bytes(bytes: &[u8]) -> Result<usize, String> {
-    let dom = if bytes.starts_with(b"<roblox!") {
-        rbx_binary::from_reader(bytes).map_err(|e| format!("not a readable binary model: {e}"))?
-    } else if bytes.starts_with(b"<roblox") {
-        rustudio_core::doc::Document::decode_xml(bytes).map_err(|e| format!("not a readable XML model: {e}"))?
-    } else {
+    let mut trimmed = bytes;
+    if let Some(rest) = trimmed.strip_prefix(&[0xEF, 0xBB, 0xBF]) {
+        trimmed = rest;
+    }
+    while let Some((&b, rest)) = trimmed.split_first() {
+        if b.is_ascii_whitespace() {
+            trimmed = rest;
+        } else {
+            break;
+        }
+    }
+    let looks_roblox = trimmed.starts_with(b"<roblox!")
+        || trimmed.starts_with(b"<roblox")
+        || trimmed.starts_with(b"<?xml")
+        || trimmed.starts_with(b"<!--");
+    if !looks_roblox {
         return Err("not a Roblox model file".into());
-    };
+    }
+    let dom = rustudio_core::doc::Document::decode(bytes)
+        .map_err(|e| format!("not a readable model: {e}"))?;
     Ok(dom.descendants().count().saturating_sub(1))
 }
 
-/// Parses a plugin file into a model (a `.lua` becomes one Script named
-/// `Script`, the way Studio wraps a script plugin: ).
 pub fn read_plugin_file(path: &Path) -> Result<rbx_dom_weak::WeakDom, String> {
     let bytes = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
     let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
@@ -823,8 +846,7 @@ pub fn read_plugin_file(path: &Path) -> Result<rbx_dom_weak::WeakDom, String> {
             );
             Ok(dom)
         }
-        "rbxmx" => rustudio_core::doc::Document::decode_xml(&bytes[..]),
-        _ => rbx_binary::from_reader(&bytes[..]).map_err(|e| e.to_string()),
+        _ => rustudio_core::doc::Document::decode(&bytes[..]),
     }
 }
 

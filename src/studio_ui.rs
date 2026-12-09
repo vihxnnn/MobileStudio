@@ -103,6 +103,12 @@ pub struct UiState {
     pub run_type: RunType,
     /// Number of simulated clients to launch in `RunType::ServerClients` (1..=4).
     pub server_client_count: u8,
+    /// Show the multi-client split / viewport selector bar over the 3D viewport while playing.
+    pub multi_client_split_view: bool,
+    /// When `multi_client_split_view` is open, arrange client tiles in a 2-column grid instead of a single row.
+    pub multi_client_grid_layout: bool,
+    /// Screen rect occupied by the floating multi-client viewport selector bar this frame.
+    pub multi_client_bar_rect: Option<egui::Rect>,
     /// Dock panels to open / close at the end of the frame (None = toggle).
     pub panel_requests: Vec<(Tab, Option<bool>)>,
     /// Panels open in the dock last frame (their menu checkmarks).
@@ -155,6 +161,9 @@ impl Default for UiState {
             collapsed_toolbar_rects: Vec::new(),
             run_type: RunType::Test,
             server_client_count: 2,
+            multi_client_split_view: false,
+            multi_client_grid_layout: false,
+            multi_client_bar_rect: None,
             panel_requests: Vec::new(),
             panels_open: HashSet::new(),
             dock_moves: Vec::new(),

@@ -78,6 +78,7 @@ pub fn run(
         pace_next: None,
         idle_since: None,
         redraw_wanted: None,
+        suspended: false,
     })?;
     // create_native logs its initialization error before exiting the loop.
     // Preserve a failing exit status even though it only exposes winit's result.
@@ -110,6 +111,7 @@ struct NativeLoop<'a> {
     /// The earliest root redraw asked for and not yet drawn (hidden-window
     /// detection: app.rs tick_between_frames).
     redraw_wanted: Option<Instant>,
+    suspended: bool,
 }
 
 /// How long an asked-for redraw may stay undrawn before the window counts as hidden.
@@ -117,13 +119,30 @@ const HIDDEN_AFTER: Duration = Duration::from_millis(250);
 
 impl ApplicationHandler<UserEvent> for NativeLoop<'_> {
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
+        self.suspended = false;
+        self.idle_since = None;
+        self.redraw_wanted = None;
         self.eframe.resumed(event_loop);
     }
 
     fn suspended(&mut self, event_loop: &ActiveEventLoop) {
+        self.suspended = true;
         self.root_window = None;
         self.wheel_received = None;
         self.last_wheel = None;
+        self.redraw_wanted = None;
+        rustudio_core::rustudio_settings::flush();
+        #[cfg(target_os = "android")]
+        {
+            if let Some(app) = self.app_handle.borrow().as_ref().and_then(Weak::upgrade) {
+                if let Ok(mut app) = app.try_borrow_mut() {
+                    app.ed.game.trim_memory(None, false);
+                }
+            }
+            rustudio_core::mesh_bvh::clear_cache();
+            rustudio_physics::collision::clear_cache();
+            rustudio_core::heap::trim();
+        }
         self.eframe.suspended(event_loop);
     }
 
@@ -195,6 +214,13 @@ impl ApplicationHandler<UserEvent> for NativeLoop<'_> {
 
     fn user_event(&mut self, event_loop: &ActiveEventLoop, mut event: UserEvent) {
         let _s = rustudio_core::bench::scope("loop_user_event");
+        #[allow(irrefutable_let_patterns)]
+        if cfg!(any(target_os = "ios", target_os = "android"))
+            && self.suspended
+            && matches!(event, UserEvent::RequestRepaint { .. })
+        {
+            return;
+        }
         // Schedule requested frames without sleeping in the UI thread. Winit
         // window input and resize can still trigger an immediate redraw.
         #[allow(irrefutable_let_patterns)]
@@ -226,6 +252,25 @@ impl ApplicationHandler<UserEvent> for NativeLoop<'_> {
     }
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        if cfg!(any(target_os = "ios", target_os = "android")) && self.suspended {
+            #[cfg(target_os = "android")]
+            if let Some(app) = self.app_handle.borrow().as_ref().and_then(Weak::upgrade) {
+                if let Ok(mut app) = app.try_borrow_mut() {
+                    let now = Instant::now();
+                    if let Some(deadline) = app.tick_between_frames(now, true) {
+                        let min_floor = if app.ed.mcp.has_urgent_work() {
+                            Duration::from_millis(25)
+                        } else {
+                            Duration::from_millis(100)
+                        };
+                        event_loop.set_control_flow(ControlFlow::WaitUntil(deadline.max(now + min_floor)));
+                        return;
+                    }
+                }
+            }
+            event_loop.set_control_flow(ControlFlow::Wait);
+            return;
+        }
         let s = rustudio_core::bench::scope("loop_about_to_wait");
         self.eframe.about_to_wait(event_loop);
         if event_loop.exiting() {

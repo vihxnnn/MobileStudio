@@ -1731,8 +1731,8 @@ impl CloudUi {
                 for warn in warnings {
                     let _ = tx.send(Msg::Log(Level::Warn, warn));
                 }
+                rustudio_core::doc::sanitize_dom_for_serialization(&mut dom, &roots);
                 if uploaded_count > 0 {
-                    rustudio_core::doc::sanitize_dom_for_serialization(&mut dom, &roots);
                     let _ = tx.send(Msg::Log(
                         Level::Info,
                         format!("Uploaded {uploaded_count} local imported asset(s) to Roblox before publishing"),
@@ -8804,11 +8804,7 @@ fn saved_terrain(client: rustudio_core::assets::SharedClient, place: u64) -> Opt
 /// Terrain voxels + MaterialColors/GrassLength/Decoration + MaterialService
 /// Use2022Materials from a place file (binary or XML).
 pub(crate) fn saved_place_terrain_of_place(bytes: &[u8]) -> Option<SavedPlaceTerrain> {
-    let dom = if bytes.starts_with(b"<roblox!") {
-        rbx_binary::from_reader(bytes).ok()?
-    } else {
-        rustudio_core::doc::Document::decode_xml(bytes).ok()?
-    };
+    let dom = rustudio_core::doc::Document::decode(bytes).ok()?;
     let mut out = SavedPlaceTerrain::default();
     if let Some(ws) = dom.root().children().iter().filter_map(|r| dom.get_by_ref(*r)).find(|i| i.class.as_str() == "Workspace") {
         if let Some(terrain) = ws.children().iter().filter_map(|r| dom.get_by_ref(*r)).find(|i| i.class.as_str() == "Terrain") {

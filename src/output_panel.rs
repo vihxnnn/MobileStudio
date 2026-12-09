@@ -353,8 +353,15 @@ pub struct OutputState {
     pub pending_jump: Option<(String, u32)>,
     pub sel: OutputSelection,
     rows: OutputRows,
+    galley_cache: OutputGalleyCache,
     pub(crate) log_generation: u64,
     copied_until: Option<f64>,
+}
+
+#[derive(Default)]
+struct OutputGalleyCache {
+    key: (u64, u32, u8, [u8; 4]),
+    entries: std::collections::HashMap<usize, (std::sync::Arc<egui::Galley>, Vec<ScriptLink>)>,
 }
 
 #[derive(Default)]
@@ -421,6 +428,7 @@ impl Default for OutputState {
             pending_jump: None,
             sel: OutputSelection::default(),
             rows: OutputRows::default(),
+            galley_cache: OutputGalleyCache::default(),
             log_generation: 0,
             copied_until: None,
         }
@@ -888,21 +896,37 @@ pub fn log_view(ui: &mut egui::Ui, st: &mut OutputState, log: &[LogLine]) -> usi
             let resp = ui.interact(view, id, Sense::click_and_drag());
             let first = tops.partition_point(|&t| t <= viewport.min.y).saturating_sub(1);
             let last = tops.partition_point(|&t| t < viewport.max.y).min(shown.len());
+            let pal = crate::studio_ui::theme::current();
+            let px = mono_px();
+            let badge_font = FontId::monospace((px - 1.5).max(9.0));
+            let flags_mask = u8::from(st.show_timestamp)
+                | (u8::from(st.show_context) << 1)
+                | (u8::from(st.show_source) << 2);
+            let cache_key = (st.log_generation, px.to_bits(), flags_mask, pal.output_print.to_array());
+            if st.galley_cache.key != cache_key {
+                st.galley_cache.key = cache_key;
+                st.galley_cache.entries.clear();
+            }
             let space = ui.fonts_mut(|f| f.glyph_width(&mono_font(), ' '));
-            // Each drawn message: log index, its top, where its text starts,
-            // its layout, and a slot for the selection painted under it.
             let mut rows = Vec::new();
             for k in first..last {
                 let i = shown[k];
                 let count = counts.get(k).copied().unwrap_or(1);
                 let l = &log[i];
                 let s = parse(l);
-                let (job, links) = line_job_with_links(st, l, &s);
-                let galley = ui.fonts_mut(|f| f.layout_job(job));
+                let (galley, links) = if let Some((g, ln)) = st.galley_cache.entries.get(&i) {
+                    (g.clone(), ln.clone())
+                } else {
+                    let (job, ln) = line_job_with_links(st, l, &s);
+                    let g = ui.fonts_mut(|f| f.layout_job(job));
+                    if st.galley_cache.entries.len() >= 512 {
+                        st.galley_cache.entries.clear();
+                    }
+                    st.galley_cache.entries.insert(i, (g.clone(), ln.clone()));
+                    (g, ln)
+                };
                 let top = content.min.y + tops[k];
-                // One monospace space wide, then one more space.
                 let bar = egui::Rect::from_min_size(egui::pos2(content.min.x, top), Vec2::new(space, row_height));
-                let pal = crate::studio_ui::theme::current();
                 let bar_color = match s.context {
                     Context::Server => Some(pal.success),
                     Context::Client => Some(pal.info),
@@ -912,11 +936,10 @@ pub fn log_view(ui: &mut egui::Ui, st: &mut OutputState, log: &[LogLine]) -> usi
                     ui.painter().rect_filled(bar, 0.0, c);
                 }
                 let slot = ui.painter().add(egui::Shape::Noop);
-                // (as the earlier row layout spaced them: bar, gap, space, gap)
                 let mut text_x = content.min.x + 2.0 * space + 2.0 * ui.spacing().item_spacing.x;
                 if count > 1 {
                     let badge_text = format!("x{count}");
-                    let badge_font = FontId::monospace((mono_px() - 1.5).max(9.0));
+                    let badge_font = badge_font.clone();
                     let badge_galley = ui.fonts_mut(|f| f.layout_no_wrap(badge_text, badge_font, pal.text_on_accent));
                     let badge_size = Vec2::new(badge_galley.size().x + 8.0, (row_height - 2.0).max(11.0));
                     let badge_rect = egui::Rect::from_min_size(

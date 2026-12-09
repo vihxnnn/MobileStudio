@@ -197,6 +197,13 @@ pub fn take_trim_level() -> Option<i32> {
 
 /// Called from RustudioActivity.onTrimMemory / onLowMemory.
 pub fn on_trim_memory(level: i32) {
+    if level >= 40 {
+        rustudio_engine::runtime::domains::media::clear_pcm_cache();
+        rustudio_engine::bytecode_cache::clear_memory();
+        rustudio_render::hsr::clear_caches();
+        rustudio_render::wrap::clear_caches();
+        rustudio_render::skin::clear_cpu_caches();
+    }
     if level >= 10 {
         TRIM_LEVEL.fetch_max(level, Ordering::SeqCst);
         rustudio_core::heap::trim();

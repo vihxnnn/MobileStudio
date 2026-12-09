@@ -185,7 +185,7 @@ const BC_PROP: &str = "__rs_bc";
 /// Reads a binary model whose script sources are ProtectedStrings.
 pub fn decode(file: &[u8]) -> Result<Patch, String> {
     let (rewritten, sources) = protected_to_marks(file)?;
-    let mut dom = rbx_binary::from_reader(&rewritten[..]).map_err(|e| e.to_string())?;
+    let mut dom = crate::doc::Document::decode(&rewritten[..])?;
     let mut bytecode = HashMap::with_capacity(sources.len());
     let key = rbx_dom_weak::ustr(BC_PROP);
     let refs: Vec<Ref> = dom.descendants().map(|i| i.referent()).collect();

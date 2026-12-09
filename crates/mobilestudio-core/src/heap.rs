@@ -40,17 +40,24 @@ pub fn trim() {
 /// Called every frame with whether assets are still loading: trims once,
 /// a second after a burst of loading ends.
 pub fn settle(busy: bool) {
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::Mutex;
     use std::time::Instant;
+    static PENDING: AtomicBool = AtomicBool::new(false);
+    if !busy && !PENDING.load(Ordering::Relaxed) {
+        return;
+    }
     static STATE: Mutex<(bool, Option<Instant>)> = Mutex::new((false, None));
     let mut s = STATE.lock().unwrap_or_else(|e| e.into_inner());
     if busy {
+        PENDING.store(true, Ordering::Relaxed);
         *s = (true, None);
     } else if s.0 {
         match s.1 {
             None => s.1 = Some(Instant::now()),
             Some(t) if t.elapsed().as_secs_f32() >= 1.0 => {
                 *s = (false, None);
+                PENDING.store(false, Ordering::Relaxed);
                 drop(s);
                 trim();
             }

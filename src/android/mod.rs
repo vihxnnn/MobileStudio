@@ -267,6 +267,7 @@ pub fn run(app: AndroidApp) {
         wgpu_options,
         // eframe's own window state file would go through `directories`,
         // which has no Android folders.
+        dithering: false,
         persistence_path: Some(files_dir().join("eframe.ron")),
         android_app: Some(app),
         ..Default::default()
@@ -366,6 +367,9 @@ pub fn install_gpu_error_handler(device: &egui_wgpu::wgpu::Device) {
     // The driver reset the GPU (a hang, a fault, the system reclaiming it):
     // every call on this device fails from here on. wgpu says so only here.
     device.set_device_lost_callback(|reason, message| {
+        if matches!(reason, egui_wgpu::wgpu::DeviceLostReason::Destroyed) {
+            return;
+        }
         let line = format!(
             "rustudio: the GPU device is lost ({reason:?}: {message}); nothing more can be drawn with it — the open place is saved to the recovery folder and rustudio restarts"
         );
@@ -470,7 +474,7 @@ pub fn gpu_watch(ed: &mut crate::app::Editor) -> bool {
     }
     // (the report and the save are on disk; the relaunch intent is queued)
     std::thread::sleep(std::time::Duration::from_millis(300));
-    unsafe { libc::_exit(0) };
+    unsafe { libc::_exit(102) };
 }
 
 /// Touch-first settings for the egui chrome: bigger hit targets, a wider
@@ -523,17 +527,17 @@ pub mod touch {
     /// across the longer side of the screen (landscape), once per fresh
     /// layout.
     pub fn auto_zoom(ed: &mut crate::app::Editor, ctx: &egui::Context) {
-        // Throttled hardware KBM hot-plug poll (every ~2s).
-        static LAST_KBM_POLL: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
-        if let Ok(mut g) = LAST_KBM_POLL.try_lock() {
-            let due = g.is_none_or(|t| t.elapsed() >= std::time::Duration::from_secs(2));
-            if due {
-                *g = Some(std::time::Instant::now());
-                if let Ok(hw) = super::jni::hardware_input_devices() {
-                    rustudio_engine::touch_input::set_hardware_kbm(hw.keyboard, hw.mouse);
-                }
-            }
-        }
+        static KBM_POLLER: std::sync::Once = std::sync::Once::new();
+        KBM_POLLER.call_once(|| {
+            let _ = std::thread::Builder::new()
+                .name("rustudio-kbm-poll".into())
+                .spawn(|| loop {
+                    if let Ok(hw) = super::jni::hardware_input_devices() {
+                        rustudio_engine::touch_input::set_hardware_kbm(hw.keyboard, hw.mouse);
+                    }
+                    std::thread::sleep(std::time::Duration::from_secs(3));
+                });
+        });
         if let Some(scale) = rustudio_core::rustudio_settings::ui_scale() {
             ed.ui.zoom = scale;
             ed.auto_zoom = false;

@@ -295,7 +295,8 @@ impl HighlightPass {
         self.target = None;
     }
 
-    pub fn draw(
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_cmd(
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
@@ -305,11 +306,10 @@ impl HighlightPass {
         display: &wgpu::TextureView,
         view_proj: Mat4,
         list: &[(&HighlightDraw, Vec<(&crate::render::Mesh, Inst)>)],
-    ) {
-        if list.is_empty() {
-            return;
+    ) -> Option<wgpu::CommandBuffer> {
+        if list.is_empty() || size[0] == 0 || size[1] == 0 {
+            return None;
         }
-        if size[0] == 0 || size[1] == 0 { return; }
         if self.target.as_ref().is_none_or(|t| t.0 != size) {
             let tex = |label: &str, n: u32, usage: wgpu::TextureUsages| {
                 device
@@ -367,7 +367,7 @@ impl HighlightPass {
             };
             queue.write_buffer(&self.params, i as u64 * PARAMS_STRIDE, bytemuck::bytes_of(&p));
         }
-        let Some((_, ms, one, bg)) = self.target.as_ref() else { return };
+        let (_, ms, one, bg) = self.target.as_ref()?;
         // The composite's pixels: the highlighted meshes' screen box and a
         // margin (outside it the mask and its four neighbours are empty, so
         // fs_comp discards); the whole view when a box reaches behind the
@@ -489,6 +489,23 @@ impl HighlightPass {
                 pass.draw(0..3, 0..1);
             }
         }
-        crate::gpu_timing::submit(device, queue, "gpu: highlight", [encoder.finish()]);
+        Some(encoder.finish())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        size: [u32; 2],
+        samples: u32,
+        depth: &wgpu::TextureView,
+        display: &wgpu::TextureView,
+        view_proj: Mat4,
+        list: &[(&HighlightDraw, Vec<(&crate::render::Mesh, Inst)>)],
+    ) {
+        if let Some(cmd) = self.draw_cmd(device, queue, size, samples, depth, display, view_proj, list) {
+            crate::gpu_timing::submit(device, queue, "gpu: highlight", [cmd]);
+        }
     }
 }

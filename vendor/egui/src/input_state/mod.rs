@@ -445,6 +445,9 @@ impl InputState {
                     // the app loses focus.
                     keys_down.clear();
                     modifiers = Modifiers::default();
+                    for (device_id, touch_state) in &mut self.touch_states {
+                        *touch_state = TouchState::new(*device_id);
+                    }
                 }
                 _ => {}
             }
@@ -1208,6 +1211,13 @@ impl PointerState {
 
                     // Delay the clearing until after the final velocity calculation, so we can
                     // get the final velocity when `drag_stopped` is true.
+                    clear_history_after_velocity_calculation = true;
+                }
+                Event::WindowFocused(false) => {
+                    self.down = Default::default();
+                    self.press_origin = None;
+                    self.press_start_time = None;
+                    self.latest_pos = None;
                     clear_history_after_velocity_calculation = true;
                 }
                 Event::MouseMoved(delta) => *self.motion.get_or_insert(Vec2::ZERO) += *delta,

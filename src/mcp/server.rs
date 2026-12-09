@@ -222,7 +222,10 @@ pub fn origin_allowed(origin: Option<&str>) -> bool {
     let host = o.split("://").nth(1).unwrap_or(o);
     let host = host.split('/').next().unwrap_or(host);
     let host = if host.starts_with('[') { host.split(']').next().map(|h| &h[1..]).unwrap_or(host) } else { host.split(':').next().unwrap_or(host) };
-    matches!(host, "localhost" | "127.0.0.1" | "::1")
+    matches!(
+        host,
+        "localhost" | "127.0.0.1" | "::1" | "chatgpt.com" | "www.chatgpt.com" | "claude.ai" | "www.claude.ai"
+    )
 }
 
 /// Whether the request carries the token (constant-time compare).
@@ -267,47 +270,82 @@ fn connection(stream: TcpStream, tx: &Sender<Job>, shared: &Arc<Mutex<Shared>>, 
 fn handle(req: &Request, out: &mut TcpStream, tx: &Sender<Job>, shared: &Arc<Mutex<Shared>>) -> std::io::Result<()> {
     let path = req.path.split('?').next().unwrap_or("");
     let origin = req.header("origin").map(String::from);
-    if !origin_allowed(origin.as_deref()) {
+    let (token, require) = {
+        let s = shared.lock().unwrap();
+        (s.token.clone(), s.require_token)
+    };
+    let parsed_endpoint = endpoint(path);
+    let has_valid_token = token_ok(req.header("authorization"), &token)
+        || parsed_endpoint.flatten().is_some_and(|ut| token_ok(Some(ut), &token));
+    if !origin_allowed(origin.as_deref()) && !has_valid_token {
         return respond(out, "403 Forbidden", &[], b"Origin not allowed");
     }
     if req.method == "OPTIONS" {
         let mut cors = vec![
             ("Access-Control-Allow-Methods", "POST, DELETE, OPTIONS".to_string()),
-            ("Access-Control-Allow-Headers", "Content-Type, Authorization, Mcp-Session-Id".to_string()),
-            ("Access-Control-Expose-Headers", "Mcp-Session-Id".to_string()),
+            (
+                "Access-Control-Allow-Headers",
+                "Content-Type, Authorization, Mcp-Session-Id, Accept, MCP-Protocol-Version, Last-Event-ID".to_string(),
+            ),
+            ("Access-Control-Expose-Headers", "Mcp-Session-Id, MCP-Protocol-Version".to_string()),
         ];
         if let Some(o) = origin {
             cors.push(("Access-Control-Allow-Origin", o));
         }
         return respond(out, "204 No Content", &cors, b"");
     }
-    let (token, require) = {
-        let s = shared.lock().unwrap();
-        (s.token.clone(), s.require_token)
-    };
-    // Unknown paths are 404 before the token check, so a client probing for
-    // OAuth metadata (/.well-known/...) isn't told to sign in.
-    let Some(url_token) = endpoint(path) else {
+    if matches!(
+        path,
+        "/.well-known/oauth-protected-resource" | "/.well-known/oauth-authorization-server"
+    ) {
+        let mut headers = vec![("Content-Type", "application/json".to_string())];
+        if let Some(o) = origin {
+            headers.push(("Access-Control-Allow-Origin", o));
+        }
+        return respond(
+            out,
+            "404 Not Found",
+            &headers,
+            br#"{"error":"not_found","message":"OAuth is not configured on this MCP server"}"#,
+        );
+    }
+    let Some(url_token) = parsed_endpoint else {
         return respond(out, "404 Not Found", &[], b"not found");
     };
-    // The token comes in the header, or as /mcp/<token> for clients that
-    // can't send one (Claude's custom connectors with "No sign-in").
     if require && !token_ok(req.header("authorization"), &token) && !token_ok(url_token, &token) {
+        let mut h = vec![
+            ("Content-Type", "application/json".to_string()),
+            ("WWW-Authenticate", "Bearer".to_string()),
+        ];
+        if let Some(o) = &origin {
+            h.push(("Access-Control-Allow-Origin", o.clone()));
+        }
         return respond(
             out,
             "401 Unauthorized",
-            &[("Content-Type", "application/json".into()), ("WWW-Authenticate", "Bearer".into())],
+            &h,
             br#"{"error":"rustudio MCP: missing or wrong token (Authorization: Bearer <token>; the MCP panel in rustudio's top bar shows it)"}"#,
         );
     }
     let session = req.header("mcp-session-id").map(String::from);
+    let req_proto_version = req.header("mcp-protocol-version").map(String::from);
     match req.method.as_str() {
-        "GET" => respond(out, "405 Method Not Allowed", &[("Allow", "POST, DELETE".into())], b""),
+        "GET" => {
+            let mut h = vec![("Allow", "POST, DELETE".to_string())];
+            if let Some(o) = &origin {
+                h.push(("Access-Control-Allow-Origin", o.clone()));
+            }
+            respond(out, "405 Method Not Allowed", &h, b"")
+        }
         "DELETE" => {
             if let Some(id) = session {
                 shared.lock().unwrap().clients.remove(&id);
             }
-            respond(out, "200 OK", &[], b"")
+            let mut h = Vec::new();
+            if let Some(o) = &origin {
+                h.push(("Access-Control-Allow-Origin", o.clone()));
+            }
+            respond(out, "200 OK", &h, b"")
         }
         "POST" => {
             let msg: J = match serde_json::from_slice(&req.body) {
@@ -331,8 +369,16 @@ fn handle(req: &Request, out: &mut TcpStream, tx: &Sender<Job>, shared: &Arc<Mut
             let reply = handle_message(&msg, &info, &mut call);
             let mut headers = vec![
                 ("Content-Type", "application/json".to_string()),
-                ("Access-Control-Expose-Headers", "Mcp-Session-Id".to_string()),
+                ("Access-Control-Expose-Headers", "Mcp-Session-Id, MCP-Protocol-Version".to_string()),
             ];
+            let proto_echo = reply
+                .response
+                .as_ref()
+                .and_then(|r| r.pointer("/result/protocolVersion").and_then(|v| v.as_str()))
+                .map(String::from)
+                .or(req_proto_version)
+                .unwrap_or_else(|| PROTOCOL_VERSIONS[0].to_string());
+            headers.push(("MCP-Protocol-Version", proto_echo));
             if let Some(o) = origin {
                 headers.push(("Access-Control-Allow-Origin", o));
             }
@@ -343,7 +389,7 @@ fn handle(req: &Request, out: &mut TcpStream, tx: &Sender<Job>, shared: &Arc<Mut
             }
             match reply.response {
                 Some(r) => respond(out, "200 OK", &headers, r.to_string().as_bytes()),
-                None => respond(out, "202 Accepted", &[], b""),
+                None => respond(out, "202 Accepted", &headers, b""),
             }
         }
         _ => respond(out, "405 Method Not Allowed", &[("Allow", "POST, DELETE".into())], b""),
@@ -353,7 +399,17 @@ fn handle(req: &Request, out: &mut TcpStream, tx: &Sender<Job>, shared: &Arc<Mut
 fn call_editor(tx: &Sender<Job>, shared: &Arc<Mutex<Shared>>, tool: &str, args: J, client: &str) -> ToolResult {
     #[cfg(target_os = "android")]
     if crate::android::lifecycle::is_backgrounded() {
-        return ToolResult::error("Rustudio is backgrounded on Android; bring it to the foreground before calling MCP tools.");
+        if crate::android::jni::is_mcp_foreground_service_active() {
+            if matches!(tool, "screenshot") {
+                return ToolResult::error(
+                    "Tool `screenshot` requires an active foreground GPU surface on Android; bring Rustudio to the foreground to capture screenshots.",
+                );
+            }
+        } else {
+            return ToolResult::error(
+                "Rustudio is backgrounded on Android; bring it to the foreground before calling MCP tools.",
+            );
+        }
     }
     let (reply, rx) = channel();
     if tx.send(Job { tool: tool.to_string(), args, client: client.to_string(), reply }).is_err() {
@@ -434,7 +490,7 @@ fn instructions(info: &J) -> String {
          screenshots, and a live Team Create session when one is open. Paths are GetFullName paths (\"Workspace.Map.Door\"). \
          Writes are undoable (undo). On a live Team Create place, writes reach every collaborator and script edits become \
          drafts to commit (team_create_commit_drafts), then team_create_wait. Tool groups the person turned off fail with a \
-         message saying so. For RuANIMATOR animations, ALWAYS use anim_inspect_rig -> anim_create -> anim_playback with local joint Euler angles (rot_deg) + optional local offset (pos), never world-space CFrames via create_instance. session_info lists the other rustudio windows.",
+         message saying so. For RuANIMATOR animations, ALWAYS use anim_inspect_rig -> anim_create -> anim_playback with local joint Euler angles (rot_deg) + optional local offset (pos), never world-space CFrames via create_instance. You also have full RuANIMATOR part/rig control: anim_list_attached_parts, anim_attach_part, anim_detach_part, anim_list_parts, anim_add_part, anim_remove_part, anim_set_part_keyframe, anim_delete_part_keyframe, anim_save_part_tracks, anim_configure (IK/split/reverse/mute/focus), and anim_history (undo/redo). session_info lists the other rustudio windows.",
         info.get("pid").and_then(|p| p.as_u64()).unwrap_or(0)
     )
 }

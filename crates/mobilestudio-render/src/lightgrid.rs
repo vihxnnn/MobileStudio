@@ -1160,7 +1160,10 @@ pub fn build_grid(
     };
     let kept = kept.filter(|(st, _, l)| {
         st.origin == origin && st.shadows == shadows && st.sun == sun_bits && l.origin == origin
-            && std::env::var_os("RUSTUDIO_LIGHTGRID_FULL").is_none()
+            && !{
+                static LG_FULL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+                *LG_FULL.get_or_init(|| std::env::var_os("RUSTUDIO_LIGHTGRID_FULL").is_some())
+            }
     });
     if let Some((mut state, occ, mut locals)) = kept {
         // The chunks a part that came, went or changed touches.

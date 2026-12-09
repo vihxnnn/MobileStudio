@@ -224,7 +224,7 @@ fn fs_clouds_wind(in: ClOut) -> @location(0) vec4<f32> {
     var end_acc = 0.0;
     var done = false;
     for (var i = 0; i < steps; i++) {
-        let lod = lod0 + pow(ti, 3.0) * 2.631579e-5;
+        let lod = lod0 + (ti * ti * ti) * 2.631579e-5;
         let f = cl_field(p, lod);
         let s = (f.y * 50.0) * (cu.cdq.x - f.x);
         let inside = f.x < cu.cdq.x;
@@ -266,7 +266,7 @@ fn fs_clouds_wind(in: ClOut) -> @location(0) vec4<f32> {
         discard;
     }
     // Toward the horizon the clouds fade into the sky (FogParams.z per km²).
-    let fogf = pow(max(exp2((cu.fogp.z * 3.5714285) * (t0 * t0)), 1e-4), 0.125);
+    let fogf = exp2(max((cu.fogp.z * 3.5714285) * (t0 * t0), -13.287712) * 0.125);
     var sky: vec3<f32>;
     if (cu.fogp.w != 0.0) {
         sky = g.fog_color.rgb;
@@ -316,29 +316,18 @@ fn fs_clouds_up(in: ClOut) -> @location(0) vec4<f32> {
 @fragment
 fn fs_clouds_sky(in: ClOut) -> @location(0) vec4<f32> {
     if (under_water()) {
-        discard;
+        return vec4<f32>(fog_rgb(), 1.0);
     }
     let dir = cl_ray(in.pos.xy, cu.full.xy);
-    if (dir.y < -0.01) {
-        discard;
-    }
-    let uv = in.pos.xy * cu.full.zw;
-    var c: vec4<f32>;
-    if (CL_FAST_COMP) {
-        c = textureSampleLevel(cl_in, cl_clamp, uv, 0.0);
-    } else {
-        c = cl_tent(uv, cu.full.zw);
-    }
-    if (!(c.w > 0.12)) {
-        discard;
-    }
     var dst = sky_color_lod_k(dir, 0.0, sky_level(dir));
     let haze_vis = atmos_t(dir);
     if (g.sky_rot.x > 0.0 && dir.y > 0.0) {
         let star_density = clamp(g.sky_rot.x / 3000.0, 0.0, 2.0);
         let star_thresh = 1.0 - 0.0015 * star_density;
         let cell = floor(dir * 300.0);
-        let s = step(star_thresh, hash3(cell)) * pow(hash3(cell + vec3<f32>(7.31, 1.7, 3.9)), 4.0);
+        let h_star = hash3(cell + vec3<f32>(7.31, 1.7, 3.9));
+        let h_star2 = h_star * h_star;
+        let s = step(star_thresh, hash3(cell)) * (h_star2 * h_star2);
         dst += vec3<f32>(s * 0.6) * (1.0 - g.fog.w) * haze_vis;
     }
     if (abs(g.ambient.w) > 0.5) {
@@ -372,6 +361,19 @@ fn fs_clouds_sky(in: ClOut) -> @location(0) vec4<f32> {
             dst = mix(dst, moon_col * 1.15, moon_disc * moon_vis);
             dst += moon_col * moon_glow * moon_vis;
         }
+    }
+    if (dir.y < -0.01) {
+        return vec4<f32>(dst, 1.0);
+    }
+    let uv = in.pos.xy * cu.full.zw;
+    var c: vec4<f32>;
+    if (CL_FAST_COMP) {
+        c = textureSampleLevel(cl_in, cl_clamp, uv, 0.0);
+    } else {
+        c = cl_tent(uv, cu.full.zw);
+    }
+    if (!(c.w > 0.12)) {
+        return vec4<f32>(dst, 1.0);
     }
     let e = g.params.y * 0.25;
     let ec = sqrt(clamp(c.rgb * e, vec3<f32>(0.0), vec3<f32>(1.0)));

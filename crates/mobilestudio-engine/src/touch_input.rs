@@ -744,7 +744,7 @@ impl Touch {
                                 out.push(Event::PointerMoved(p.start));
                                 out.push(button(p.start, PointerButton::Primary, true));
                                 p.mode = Mode::Press;
-                            } else if p.in_view && frame_no <= p.start_frame.saturating_add(1) {
+                            } else if p.in_view && frame_no <= p.start_frame.saturating_add(2) {
                                 // Defer Pending -> Look across 1 full viewport pass so
                                 // newly hovered 3D gizmo handles and adornments can
                                 // hit-test p.start before falling back to Mode::Look.
@@ -1334,6 +1334,9 @@ pub fn game_touch() -> bool {
     #[cfg(test)]
     if let Some(v) = TEST_GAME_TOUCH.with(|c| c.get()) {
         return v;
+    }
+    if crate::gui::Gui::device_emulator_enabled() {
+        return crate::gui::Gui::device_emulator_is_touch();
     }
     match env_touch_override() {
         Some(v) => v,

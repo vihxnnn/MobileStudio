@@ -143,6 +143,9 @@ impl RigSource {
     }
 }
 
+/// Maximum number of simultaneous simulated local clients in a Local Server / Play session.
+pub const MAX_LOCAL_CLIENTS: usize = 4;
+
 /// Which DataModel view the Play session is showing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum PlayViewTarget {
@@ -928,6 +931,179 @@ impl Game {
         self.play.as_ref().is_some_and(|s| s.server_authority)
     }
 
+    /// True while a Play session can spawn an additional simulated local client (up to `MAX_LOCAL_CLIENTS`).
+    pub fn can_add_play_client(&self) -> bool {
+        self.play.as_ref().is_some_and(|s| {
+            s.mode == RunMode::Play
+                && s.client_count > 0
+                && s.client_count + self.pending_play_add_clients() < MAX_LOCAL_CLIENTS
+        })
+    }
+
+    /// Spawns an additional simulated local client in an active Play / Local Server session,
+    /// creating its `Player` instance, firing `Players.PlayerAdded`, setting up its replicated
+    /// `DataModel` and `PlayerScripts`, and scheduling its character rig spawn.
+    pub fn add_play_client(&mut self, host: &mut dyn GameHost) -> bool {
+        if self.play_thread.is_some() {
+            return self.add_worker_client(host);
+        }
+        let Some((saved_loaded, new_idx)) = self.play.as_ref().and_then(|s| {
+            if s.mode == RunMode::Play && !s.clients.is_empty() && s.clients.len() < MAX_LOCAL_CLIENTS {
+                Some((s.loaded_client, s.clients.len()))
+            } else {
+                None
+            }
+        }) else {
+            return false;
+        };
+        let new_total = new_idx + 1;
+        self.server_front();
+        // Flush any pending server ops to existing clients before snapshotting self.doc
+        // for the incoming client so existing and new clients start from the same state.
+        self.replicate_now();
+
+        let signal_mode = SignalMode::of(&self.doc);
+        let groups = self
+            .play
+            .as_ref()
+            .and_then(|s| s.server.as_ref())
+            .and_then(|sv| sv.world.as_ref())
+            .map(|w| w.groups.clone());
+        let arrival = self
+            .play
+            .as_ref()
+            .and_then(|s| s.server.as_ref())
+            .and_then(|sv| sv.world.as_ref())
+            .and_then(|w| w.teleport_arrival.clone());
+        let base_title = self
+            .play
+            .as_ref()
+            .and_then(|s| s.saved_doc.as_ref())
+            .map(|d| d.title.clone())
+            .unwrap_or_else(|| self.doc.title.clone());
+
+        let mut new_rt = match new_side_seeded(
+            RunMode::Play,
+            Side::Client,
+            true,
+            signal_mode,
+            2 + new_idx as u64,
+        ) {
+            Ok(c) => c,
+            Err(e) => {
+                self.shown_front();
+                self.error(format!("Could not start client {} runtime: {e}", new_idx + 1));
+                return false;
+            }
+        };
+        if let Some(w) = new_rt.world.as_mut() {
+            if let Some(g) = groups {
+                w.groups = g;
+            }
+            w.teleport_arrival = arrival;
+        }
+
+        let title = format!("{base_title} (Play: Client {})", new_idx + 1);
+        let (mut cdoc, cmap) = replicate::initial_client(&self.doc, title);
+        let _ = rustudio_core::doc::workspace_server_authority(&cdoc);
+        let cs = prepare_client_core_scripts(&mut cdoc);
+
+        if let Some(s) = self.play.as_mut() {
+            s.clients.push(Some(PlayClient {
+                runtime: new_rt,
+                doc: Some(cdoc),
+                map: cmap,
+                player: Ref::none(),
+                character: None,
+                initial_spawn_frames: None,
+                respawn_at: None,
+                character_client_pending: None,
+                handover: HashMap::default(),
+                spawns: 0,
+                client_joints: Default::default(),
+                client_sim: Default::default(),
+                client_touches: Vec::new(),
+                own_client: Default::default(),
+                vehicle_engine_active: None,
+                mouse_behavior: 0,
+                mouse_icon: true,
+                cursor_image: None,
+                camera_relative: false,
+                game: Default::default(),
+            }));
+            s.client_count = s.clients.len();
+            s.swap_loaded_client(new_idx);
+        }
+
+        self.with_side(Side::Client, |rt, _, _| {
+            if let Err(e) = rt.bind_globals() {
+                if let Some(mut w) = rt.world_mut() {
+                    w.output
+                        .push((Level::Error, rustudio_engine::runtime::describe_error(&e)));
+                }
+            }
+        });
+        self.with_side(Side::Client, |rt, _, _| host.load_plugins(rt));
+
+        self.create_player_for(new_idx, new_total);
+        if self.play.as_ref().is_some_and(|s| s.map.streaming()) {
+            let (position, _) = self.character_spawn_point();
+            if let Some(s) = &mut self.play {
+                s.map.set_streaming_spawn(position);
+            }
+        }
+        let player = self
+            .play
+            .as_ref()
+            .map(|p| p.player)
+            .unwrap_or_else(Ref::none);
+        let backpack: Vec<Ref> = ["Backpack", "PlayerGui"]
+            .iter()
+            .filter_map(|c| self.doc.find_child(player, c))
+            .flat_map(|f| self.server_scripts(Some(f)))
+            .collect();
+
+        // Replicate the new Player and its containers to all clients before PlayerAdded fires.
+        self.replicate_now();
+
+        let players = self.doc.find_child(self.doc.dom.root_ref(), "Players");
+        let joined = self
+            .doc
+            .dom
+            .descendants_of(player)
+            .map(|i| i.referent())
+            .collect();
+        self.with_side(Side::Server, |rt, _, _| {
+            if let Some(p) = players {
+                rt.fire(p, "PlayerAdded", vec![rt.inst(player)]);
+                rt.notify_parent(player, Ref::none(), p, joined);
+            }
+            for r in backpack {
+                rt.start_collected(r);
+            }
+            rt.dispatch();
+        });
+        self.replicate_now();
+
+        self.with_side(Side::Client, |rt, _, _| rt.warm_queries());
+        self.setup_client_player(cs);
+        if self.character_auto_loads() {
+            if let Some(s) = self.play.as_mut() {
+                s.initial_spawn_frames = Some(1);
+            }
+        }
+
+        if let Some(s) = self.play.as_mut() {
+            s.swap_loaded_client(saved_loaded);
+        }
+        self.shown_front();
+        self.info(format!(
+            "Added local client Player{} ({new_total} clients active)",
+            new_idx + 1
+        ));
+        true
+    }
+
     /// Switches the editor view to `Server` or a specific `Client(idx)` (0-based).
     pub fn show_play_target(&mut self, target: PlayViewTarget, host: &mut dyn GameHost) {
         if self.play_thread.is_some() {
@@ -1337,50 +1513,7 @@ impl Game {
             };
             let (mut cdoc, cmap) = replicate::initial_client(&server_doc, title);
             let _ = rustudio_core::doc::workspace_server_authority(&cdoc);
-            let cs = if rustudio_core::rustudio_settings::core_scripts()
-                && (rustudio_core::core_scripts::patch_path().is_some()
-                    || rustudio_core::rustudio_settings::core_scripts_forced())
-            {
-                let root = cdoc.dom.root_ref();
-                let stats = cdoc.find_child(root, "Stats").unwrap_or_else(|| {
-                    cdoc.dom
-                        .insert(root, InstanceBuilder::new("Stats").with_name("Stats"))
-                });
-                let perf = cdoc
-                    .dom
-                    .get_by_ref(stats)
-                    .and_then(|s| {
-                        s.children()
-                            .iter()
-                            .copied()
-                            .find(|c| cdoc.dom.get_by_ref(*c).is_some_and(|i| i.name == "PerformanceStats"))
-                    })
-                    .unwrap_or_else(|| {
-                        cdoc.dom
-                            .insert(stats, InstanceBuilder::new("Folder").with_name("PerformanceStats"))
-                    });
-                for n in [
-                    "Memory", "CPU", "GPU", "NetworkSent", "NetworkReceived", "Ping",
-                    "MaxMemory", "MaxCPU", "MaxGPU", "MaxNetworkSent", "MaxNetworkReceived", "MaxPing",
-                ] {
-                    let exists = cdoc.dom.get_by_ref(perf).is_some_and(|p| {
-                        p.children()
-                            .iter()
-                            .any(|c| cdoc.dom.get_by_ref(*c).is_some_and(|i| i.name == n))
-                    });
-                    if !exists {
-                        cdoc.dom.insert(
-                            perf,
-                            InstanceBuilder::new("StatsItem")
-                                .with_name(n)
-                                .with_property("DisplayName", rbx_dom_weak::types::Variant::String(n.into())),
-                        );
-                    }
-                }
-                Some(load_core_scripts(&mut cdoc))
-            } else {
-                None
-            };
+            let cs = prepare_client_core_scripts(&mut cdoc);
             client_docs.push(cdoc);
             client_maps.push(cmap);
             core_scripts_list.push(cs);
@@ -6119,6 +6252,55 @@ fn kept_on_spawn(d: &Document, r: Ref) -> bool {
 
 /// Puts Studio's data model patch in the client's DataModel
 /// (core_scripts::install). Returns what to start and a line for Output.
+fn prepare_client_core_scripts(
+    cdoc: &mut Document,
+) -> Option<Result<(rustudio_core::core_scripts::Installed, String), String>> {
+    if rustudio_core::rustudio_settings::core_scripts()
+        && (rustudio_core::core_scripts::patch_path().is_some()
+            || rustudio_core::rustudio_settings::core_scripts_forced())
+    {
+        let root = cdoc.dom.root_ref();
+        let stats = cdoc.find_child(root, "Stats").unwrap_or_else(|| {
+            cdoc.dom
+                .insert(root, InstanceBuilder::new("Stats").with_name("Stats"))
+        });
+        let perf = cdoc
+            .dom
+            .get_by_ref(stats)
+            .and_then(|s| {
+                s.children()
+                    .iter()
+                    .copied()
+                    .find(|c| cdoc.dom.get_by_ref(*c).is_some_and(|i| i.name == "PerformanceStats"))
+            })
+            .unwrap_or_else(|| {
+                cdoc.dom
+                    .insert(stats, InstanceBuilder::new("Folder").with_name("PerformanceStats"))
+            });
+        for n in [
+            "Memory", "CPU", "GPU", "NetworkSent", "NetworkReceived", "Ping",
+            "MaxMemory", "MaxCPU", "MaxGPU", "MaxNetworkSent", "MaxNetworkReceived", "MaxPing",
+        ] {
+            let exists = cdoc.dom.get_by_ref(perf).is_some_and(|p| {
+                p.children()
+                    .iter()
+                    .any(|c| cdoc.dom.get_by_ref(*c).is_some_and(|i| i.name == n))
+            });
+            if !exists {
+                cdoc.dom.insert(
+                    perf,
+                    InstanceBuilder::new("StatsItem")
+                        .with_name(n)
+                        .with_property("DisplayName", rbx_dom_weak::types::Variant::String(n.into())),
+                );
+            }
+        }
+        Some(load_core_scripts(cdoc))
+    } else {
+        None
+    }
+}
+
 fn load_core_scripts(cdoc: &mut Document) -> Result<(rustudio_core::core_scripts::Installed, String), String> {
     let path = rustudio_core::core_scripts::patch_path().ok_or_else(|| {
         format!("CoreScripts: no {} in the Studio install", rustudio_core::core_scripts::PATCH)
@@ -7988,6 +8170,75 @@ mod multi_client_and_authority_tests {
         game.stop_play(&mut ());
         assert_eq!(game.play_client_count(), 0);
         assert_eq!(game.play_view_target(), None);
+    }
+
+    #[test]
+    fn add_play_client_spawns_player_fires_player_added_and_cleans_up() {
+        let mut game = Game::new(None);
+        let root = game.doc.dom.root_ref();
+        let sss = game.doc.find_child(root, "ServerScriptService").unwrap_or_else(|| {
+            game.doc.dom.insert(root, InstanceBuilder::new("ServerScriptService").with_name("ServerScriptService"))
+        });
+        game.doc.dom.insert(
+            sss,
+            InstanceBuilder::new("Script")
+                .with_name("JoinTracker")
+                .with_property(
+                    "Source",
+                    r#"
+                    _G.joined = {}
+                    game:GetService("Players").PlayerAdded:Connect(function(p)
+                        table.insert(_G.joined, p.Name)
+                    end)
+                    "#,
+                ),
+        );
+
+        let edit_doc_id = game.doc.id;
+        game.start_play_with_clients(RunMode::Play, &mut (), false, None, 1);
+        assert!(game.is_playing());
+        assert_eq!(game.play_client_count(), 1);
+        assert!(game.can_add_play_client());
+        tick(&mut game, 8);
+
+        assert!(game.add_play_client(&mut ()));
+        assert_eq!(game.play_client_count(), 2);
+        tick(&mut game, 4);
+
+        assert_eq!(
+            game.run_luau(
+                Side::Server,
+                r#"
+                local got = _G.joined or {}
+                assert(#got == 2, "expected 2 PlayerAdded events, got " .. tostring(#got))
+                assert(got[2] == "Player2", "expected Player2, got " .. tostring(got[2]))
+                assert(game:GetService("Players"):FindFirstChild("Player2") ~= nil, "Player2 missing")
+                "#,
+            ),
+            None
+        );
+
+        game.show_play_target(PlayViewTarget::Client(1), &mut ());
+        assert_eq!(game.play_view_target(), Some(PlayViewTarget::Client(1)));
+        assert_eq!(
+            game.run_luau(
+                Side::Client,
+                r#"assert(game:GetService("Players").LocalPlayer.Name == "Player2")"#,
+            ),
+            None
+        );
+
+        assert!(game.add_play_client(&mut ()));
+        assert!(game.add_play_client(&mut ()));
+        assert_eq!(game.play_client_count(), 4);
+        assert!(!game.can_add_play_client());
+        assert!(!game.add_play_client(&mut ()));
+
+        game.stop_play(&mut ());
+        assert!(!game.is_playing());
+        assert_eq!(game.play_client_count(), 0);
+        assert_eq!(game.play_view_target(), None);
+        assert_eq!(game.doc.id, edit_doc_id);
     }
 
     #[test]

@@ -180,6 +180,12 @@ impl GpuCaps {
         if self.is_powervr() {
             return Some("PowerVR mobile GPU".into());
         }
+        if low_end_mobile_gpu(&self.name) {
+            return Some(format!("low-end mobile GPU ({})", self.name));
+        }
+        if let Some(mb) = android_low_ram_mb() {
+            return Some(format!("low system RAM ({mb} MB)"));
+        }
         if old_intel(self.vendor, &self.name) {
             return Some("pre-Skylake Intel graphics".into());
         }
@@ -199,6 +205,55 @@ impl GpuCaps {
 /// HD 5300-6300 and Iris 5100-6200 Broadwell, Bay Trail's unnumbered "HD
 /// Graphics"): no Vulkan on Windows, DX12 only on old Haswell drivers.
 /// Skylake's HD 5xx and every UHD / Iris Xe / Arc are not old.
+pub fn low_end_mobile_gpu(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase().replace("(tm) ", "").replace("(tm)", "");
+    for pat in [
+        "mali-g57 mc1",
+        "mali-g52",
+        "mali-g31",
+        "mali-t8",
+        "adreno 610",
+        "adreno 506",
+        "adreno 508",
+        "adreno 509",
+    ] {
+        if lower.contains(pat) {
+            return true;
+        }
+    }
+    false
+}
+
+fn parse_meminfo_total_kb(text: &str) -> Option<u64> {
+    for line in text.lines() {
+        if let Some(rest) = line.strip_prefix("MemTotal:") {
+            let kb = rest.split_whitespace().next()?.parse::<u64>().ok()?;
+            return Some(kb);
+        }
+    }
+    None
+}
+
+fn android_low_ram_mb() -> Option<u64> {
+    if !cfg!(target_os = "android") {
+        return None;
+    }
+    static LOW_RAM_MB: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    *LOW_RAM_MB.get_or_init(|| {
+        let text = std::fs::read_to_string("/proc/meminfo").ok()?;
+        let kb = parse_meminfo_total_kb(&text)?;
+        if kb <= 3_584 * 1024 {
+            Some(kb / 1024)
+        } else {
+            None
+        }
+    })
+}
+
+pub fn pop_error_scope(scope: wgpu::ErrorScopeGuard) -> Option<wgpu::Error> {
+    block_on(scope.pop())
+}
+
 pub fn old_intel(vendor: u32, name: &str) -> bool {
     let lower = name.to_ascii_lowercase();
     if vendor != 0x8086 && !lower.contains("intel") {
@@ -542,7 +597,7 @@ mod tests {
         };
         assert_eq!(caps.driver, "ARM");
         assert_eq!(caps.driver_info, "Vulkan 1.1.191");
-        assert_eq!(caps.weak_reason(), None);
+        assert!(caps.weak_reason().is_some_and(|r| r.contains("low-end mobile GPU")));
         assert!(!caps.is_powervr());
         assert!(!caps.reduced_bindings());
         assert!(caps.sampled_msaa());
@@ -649,7 +704,7 @@ mod tests {
         assert_eq!(cpu_caps.weak_reason().as_deref(), Some("software adapter"));
 
         let downlevel_vk = GpuCaps {
-            name: "Mali-G52 MC2".into(),
+            name: "Mali-G78".into(),
             vendor: 0x13b5,
             backend: wgpu::Backend::Vulkan,
             driver: "ARM".into(),

@@ -1674,6 +1674,10 @@ end
 function M.UnbindFromRenderStep(self, name)
     render_steps[name] = nil
     render_sort()
+    if next(render_steps) == nil and render_conn then
+        render_conn:Disconnect()
+        render_conn = nil
+    end
 end
 
 ------------------------------------------------------------ seats

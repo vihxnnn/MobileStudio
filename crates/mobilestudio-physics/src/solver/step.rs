@@ -25,6 +25,16 @@ struct LevelChange {
     level: u8,
 }
 
+#[derive(Debug, Clone, Copy)]
+struct SolveSpan {
+    from_pos: Vec3,
+    from_rot: Quat,
+    to_pos: Vec3,
+    to_rot: Quat,
+    level: u8,
+    tick: u64,
+}
+
 pub struct StudioSolver {
     /// Which Studio solver: `Studio` = the legacy one (dual LDL + PGS, what 0.747
     /// runs at NextGenerationPhysicsSolver = Default), `StudioNextGen` = primal.
@@ -77,6 +87,7 @@ pub struct StudioSolver {
     /// instructions under RUSTUDIO_BENCH_INSTR), taken by `take_costs` on the
     /// calling thread (bench sections are per thread). Order: STAGES.
     pub costs: [f64; 5],
+    spans: Vec<Option<SolveSpan>>,
 }
 
 impl StudioSolver {
@@ -109,6 +120,7 @@ impl StudioSolver {
             prim_id: Default::default(),
             shape_class: Vec::new(),
             costs: [0.0; 5],
+            spans: Vec::new(),
         }
     }
 }
@@ -446,6 +458,25 @@ impl StudioSolver {
         (sp.written_pos == pos && sp.written_rot == rot).then(|| super::body::m3::to_glam(&sp.r))
     }
 
+    pub fn shown_pose(&self, b: rp::RigidBodyHandle, pos: Vec3, rot: glam::Quat) -> Option<(Vec3, glam::Quat)> {
+        let (i, g) = b.into_raw_parts();
+        let p = self.bodies.persist.get(i as usize)?;
+        if !p.live || p.generation != g {
+            return None;
+        }
+        let span = self.spans.get(i as usize).copied().flatten()?;
+        let k = self.ticks.checked_sub(span.tick)?;
+        if k == 0 || k >= u64::from(span.level) {
+            return None;
+        }
+        let moved = (pos - span.to_pos).abs().max_element() > 1e-5 || rot.dot(span.to_rot).abs() < 1.0 - 1e-6;
+        if moved {
+            return None;
+        }
+        let u = k as f32 / f32::from(span.level);
+        Some((span.from_pos.lerp(span.to_pos, u), span.from_rot.slerp(span.to_rot, u).normalize()))
+    }
+
     /// Touching pairs narrow.rs made alone (Stats.ContactsCount adds them to rapier's).
     pub fn external_touching(&self) -> usize {
         self.contacts.external_touching()
@@ -691,6 +722,14 @@ impl StudioSolver {
             rows += w.rows;
             for o in w.out.drain(..) {
                 let s = o.slot as usize;
+                let span = (o.dirty && o.level > 1 && self.env_phase.is_none()).then(|| SolveSpan {
+                    from_pos: self.bodies.pos[s],
+                    from_rot: self.bodies.rot[s],
+                    to_pos: o.pos,
+                    to_rot: o.rot,
+                    level: o.level,
+                    tick: self.ticks.saturating_sub(1),
+                });
                 if o.dirty {
                     self.bodies.linvel[s] = o.v;
                     self.bodies.angvel[s] = o.w;
@@ -701,6 +740,10 @@ impl StudioSolver {
                     self.bodies.flags[s] |= flag::DIRTY | flag::STUDIO_POSE;
                 }
                 let idx = self.bodies.handle[s].into_raw_parts().0 as usize;
+                if self.spans.len() <= idx {
+                    self.spans.resize(idx + 1, None);
+                }
+                self.spans[idx] = span;
                 self.bodies.persist[idx] = o.persist;
             }
             for (c, kept) in w.kept.drain(..) {
@@ -833,6 +876,7 @@ struct BodyOut {
     /// Studio's R after the solve (STEP §4.2 [L2]).
     mat: Mat3,
     pos: Vec3,
+    level: u8,
     persist: super::body::Persist,
 }
 
@@ -1002,8 +1046,10 @@ fn solve_island(w: &mut Worker, sh: &Shared, i: usize, h: f32, gravity: Vec3, ph
             let dv = (rec.vf + Vec3::new(u[0], u[4], u[8])) - rec.v0;
             let dw = (rec.wf + Vec3::new(u[2], u[6], u[10])) - rec.w0;
             p.sleep.asleep_solve(dv, dw, phase, sh.cfg.max_level);
+            p.f_solver = Vec3::ZERO;
+            p.t_solver = Vec3::ZERO;
             let b = sh.bodies;
-            w.out.push(BodyOut { slot: s as u32, dirty: false, v: b.linvel[s], w: b.angvel[s], com: b.com[s], rot: b.rot[s], mat: b.mat[s], pos: b.pos[s], persist: p });
+            w.out.push(BodyOut { slot: s as u32, dirty: false, v: b.linvel[s], w: b.angvel[s], com: b.com[s], rot: b.rot[s], mat: b.mat[s], pos: b.pos[s], level, persist: p });
             continue;
         }
         let mut o = integrate(sh.bodies, s, &rec, &u, &cfg, sh.cfg, &mut p);
@@ -1271,6 +1317,7 @@ fn integrate(bodies: &BodySet, s: usize, rec: &BodyRec, u: &[f32; 12], cfg: &Lev
         rot: rot_q,
         mat: rm,
         pos,
+        level: cfg.level,
         persist: *p,
     };
     // Studio: b = max(b − b, 0).

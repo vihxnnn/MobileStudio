@@ -3,7 +3,7 @@ import {
   TTL_SECONDS,
   deleteTunnel,
   getBaseUrl,
-  isUsingUpstash,
+  getStorageBackend,
   saveTunnel,
   setCorsHeaders,
   validateKey,
@@ -86,7 +86,7 @@ export default async function handler(
       permanentMcpUrl: `${baseUrl}/api/mcp/${keyCheck.key}`,
       gptEndpoint: `${baseUrl}/api/gpt/call`,
       gptOpenApiUrl: `${baseUrl}/api/gpt/openapi.json`,
-      storage: isUsingUpstash() ? "upstash" : "memory",
+      storage: getStorageBackend(),
       ttlSeconds: TTL_SECONDS,
     });
     return;

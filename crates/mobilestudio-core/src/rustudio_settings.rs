@@ -1503,6 +1503,51 @@ pub fn set_joystick_enabled(on: bool) {
     set_bool("editor_joystick", on);
 }
 
+static ICON_STYLE_CACHE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(255);
+
+fn icon_style_to_u8(id: &str) -> u8 {
+    match id {
+        "classic" => 1,
+        "monochrome" => 2,
+        "pastel" => 3,
+        "vibrant" => 4,
+        _ => 0,
+    }
+}
+
+fn u8_to_icon_style(v: u8) -> &'static str {
+    match v {
+        1 => "classic",
+        2 => "monochrome",
+        3 => "pastel",
+        4 => "vibrant",
+        _ => "default",
+    }
+}
+
+pub fn icon_style() -> &'static str {
+    let cached = ICON_STYLE_CACHE.load(std::sync::atomic::Ordering::Relaxed);
+    if cached != 255 {
+        return u8_to_icon_style(cached);
+    }
+    let val = saved("icon_style")
+        .and_then(|v| v.as_str().map(icon_style_to_u8))
+        .unwrap_or(0);
+    ICON_STYLE_CACHE.store(val, std::sync::atomic::Ordering::Relaxed);
+    u8_to_icon_style(val)
+}
+
+pub fn set_icon_style(id: &str) {
+    let code = icon_style_to_u8(id);
+    ICON_STYLE_CACHE.store(code, std::sync::atomic::Ordering::Relaxed);
+    let canonical = u8_to_icon_style(code);
+    set(
+        "icon_style",
+        (canonical != "default").then(|| Value::String(canonical.to_owned())),
+    );
+    flush();
+}
+
 pub fn show_view_selector() -> bool {
     resolve_bool_opt(
         env("RUSTUDIO_VIEW_SELECTOR").as_deref(),

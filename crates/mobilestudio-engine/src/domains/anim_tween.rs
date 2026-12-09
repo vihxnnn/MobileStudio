@@ -103,6 +103,11 @@ fn tweens(lua: &Lua) -> mlua::AppDataRefMut<'_, Tweens> {
     lua.app_data_mut::<Tweens>().expect("tween state")
 }
 
+pub fn has_active(lua: &Lua) -> bool {
+    lua.app_data_ref::<Tweens>()
+        .is_some_and(|t| !t.active.is_empty() || !t.to_add.is_empty())
+}
+
 // ------------------------------------------------------------------ easing
 
 fn bounce_out(mut t: f64) -> f64 {
@@ -197,8 +202,7 @@ fn lerp(lua: &Lua, a: &Value, b: &Value, k: f64, int: bool) -> mlua::Result<Valu
         return LVector3(x.0.lerp(y.0, kf)).into_lua(lua);
     }
     if let (Some(x), Some(y)) = (ud::<LCFrame>(a), ud::<LCFrame>(b)) {
-        let q = Quat::from_mat3(&x.0.rot).slerp(Quat::from_mat3(&y.0.rot), kf);
-        return LCFrame(rustudio_core::math::Xform { pos: x.0.pos.lerp(y.0.pos, kf), rot: Mat3::from_quat(q) }).into_lua(lua);
+        return LCFrame(rustudio_core::math::Xform { pos: x.0.pos.lerp(y.0.pos, kf), rot: crate::ltypes::cframe_slerp(&x.0.rot, &y.0.rot, kf) }).into_lua(lua);
     }
     if let (Some(x), Some(y)) = (ud::<LColor3>(a), ud::<LColor3>(b)) {
         return LColor3([0, 1, 2].map(|i| x.0[i] + (y.0[i] - x.0[i]) * kf)).into_lua(lua);

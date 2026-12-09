@@ -1330,7 +1330,11 @@ impl Editor {
                 .unwrap_or_else(|| self.game.doc.default_parent())
         };
 
-        if matches!(ext.as_str(), "rbxm" | "rbxmx") {
+        let looks_roblox_model = matches!(ext.as_str(), "rbxm" | "rbxmx")
+            || bytes.starts_with(b"<roblox!")
+            || bytes.starts_with(b"<roblox")
+            || bytes.starts_with(b"<?xml");
+        if looks_roblox_model {
             let refs = self.game.doc.paste(&bytes, parent, "Import Animation");
             if refs.is_empty() {
                 self.error(format!("Could not decode animation model {}", path.display()));

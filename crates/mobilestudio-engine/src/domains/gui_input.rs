@@ -810,6 +810,17 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
         })?,
     )?;
     g.set(
+        "adorn_interactive",
+        lua.create_function(|lua, inst: Value| {
+            let Some(r) = opt_inst(&inst) else {
+                return Ok(false);
+            };
+            Ok(["MouseButton1Down", "MouseButton1Up", "MouseEnter", "MouseLeave"]
+                .iter()
+                .any(|&ev| hears(lua, r, ev)))
+        })?,
+    )?;
+    g.set(
         "playing",
         lua.create_function(|lua, ()| {
             Ok(world(lua).is_ok_and(|w| w.side == Side::Client && w.mode == RunMode::Play && w.has_peer))

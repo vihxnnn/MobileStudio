@@ -86,8 +86,7 @@ fn sample_scene_encoded(uv: vec2<f32>) -> vec3<f32> {
 
 fn scene_post_exp_linear(rgb: vec3<f32>) -> vec3<f32> {
     let safe_rgb = select(vec3<f32>(0.0), rgb, rgb > vec3<f32>(0.0));
-    let encoded = sqrt(clamp(safe_rgb * u.p0.x * 0.25, vec3<f32>(0.0), vec3<f32>(1.0)));
-    return 4.0 * encoded * encoded;
+    return clamp(safe_rgb * u.p0.x, vec3<f32>(0.0), vec3<f32>(4.0));
 }
 
 fn scene_clamped_pre_exp(rgb: vec3<f32>) -> vec3<f32> {

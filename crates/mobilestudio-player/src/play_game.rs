@@ -1143,7 +1143,12 @@ impl Game {
                 .and_then(|s| s.client.as_mut())
                 .and_then(|c| c.world.as_mut())
             {
-                w.input.view_size = [r.width(), r.height()];
+                w.input.view_size = if rustudio_engine::gui::Gui::device_emulator_enabled() {
+                    let (rw, rh) = rustudio_engine::gui::Gui::device_emulator_resolution();
+                    [rw as f32, rh as f32]
+                } else {
+                    [r.width(), r.height()]
+                };
             }
         }
     }
@@ -2830,15 +2835,30 @@ impl Game {
         // (LockCenter: the game's mouse is the middle of the view, wherever
         // the held system cursor is.)
         let threaded = self.play_thread.is_some();
-        let pointer = rustudio_engine::mouse_lock::game_pointer(self.lock_center_held(), rect, resp.hover_pos()).map(|p| {
-            let ray = self.cam.ray(rect, p);
+        let emul_enabled = rustudio_engine::gui::Gui::device_emulator_enabled();
+        let emul_touch = rustudio_engine::gui::Gui::device_emulator_is_touch();
+        let view_rect = rustudio_engine::gui::Gui::active_screen_rect(rect, true);
+        let disp_scale = rustudio_engine::gui::Gui::active_display_scale(rect, true);
+        let view_dims = if emul_enabled {
+            let (rw, rh) = rustudio_engine::gui::Gui::device_emulator_resolution();
+            [rw as f32, rh as f32]
+        } else {
+            [view_rect.width(), view_rect.height()]
+        };
+        let pointer = rustudio_engine::mouse_lock::game_pointer(
+            self.lock_center_held(),
+            view_rect,
+            resp.hover_pos().filter(|p| view_rect.contains(*p)),
+        )
+        .map(|p| {
+            let ray = self.cam.ray(view_rect, p);
             Pointer {
                 origin: ray.origin,
                 dir: ray.dir,
                 hit: None,
                 click: None,
-                xy: [p.x - rect.min.x, p.y - rect.min.y],
-                view: [rect.width(), rect.height()],
+                xy: [(p.x - view_rect.min.x) / disp_scale, (p.y - view_rect.min.y) / disp_scale],
+                view: view_dims,
                 side,
             }
         });
@@ -2850,16 +2870,16 @@ impl Game {
                 .play
                 .as_ref()
                 .and_then(|s| s.game.touches.last())
-                .map(|t| Pos2::new(rect.min.x + t.x, rect.min.y + t.y + inset))
-                .filter(|p| rect.contains(*p))?;
-            let ray = self.cam.ray(rect, p);
+                .map(|t| Pos2::new(view_rect.min.x + t.x * disp_scale, view_rect.min.y + (t.y + inset) * disp_scale))
+                .filter(|p| view_rect.contains(*p))?;
+            let ray = self.cam.ray(view_rect, p);
             Some(Pointer {
                 origin: ray.origin,
                 dir: ray.dir,
                 hit: None,
                 click: None,
-                xy: [p.x - rect.min.x, p.y - rect.min.y],
-                view: [rect.width(), rect.height()],
+                xy: [(p.x - view_rect.min.x) / disp_scale, (p.y - view_rect.min.y) / disp_scale],
+                view: view_dims,
                 side,
             })
         });
@@ -2874,6 +2894,9 @@ impl Game {
         let mut ray_clicks = Vec::new();
         if let Some(p) = pointer.filter(|_| !over_gui) {
             for (btn, id) in [(egui::PointerButton::Primary, 1), (egui::PointerButton::Secondary, 2)] {
+                if emul_touch && btn == egui::PointerButton::Primary {
+                    continue;
+                }
                 if resp.clicked_by(btn) {
                     if threaded {
                         ray_clicks.push((p, id));
@@ -2927,21 +2950,24 @@ impl Game {
         };
         let inset = self.gui.input_inset.unwrap_or(mech::GUI_TOP_INSET);
         for (x, y) in touch_taps {
-            let p = Pos2::new(rect.min.x + x, rect.min.y + y + inset);
-            if !rect.contains(p) {
+            let p = Pos2::new(
+                view_rect.min.x + x * disp_scale,
+                view_rect.min.y + (y + inset) * disp_scale,
+            );
+            if !view_rect.contains(p) {
                 continue;
             }
             // (the tap's part as a mouse click's: through the see-through
             // parts to a ClickDetector, with the terrain in front counted)
-            let ray = self.cam.ray(rect, p);
+            let ray = self.cam.ray(view_rect, p);
             if threaded {
                 let ptr = Pointer {
                     origin: ray.origin,
                     dir: ray.dir,
                     hit: None,
                     click: None,
-                    xy: [p.x - rect.min.x, p.y - rect.min.y],
-                    view: [rect.width(), rect.height()],
+                    xy: [(p.x - view_rect.min.x) / disp_scale, (p.y - view_rect.min.y) / disp_scale],
+                    view: view_dims,
                     side,
                 };
                 ray_clicks.push((ptr, 1));
@@ -2958,10 +2984,14 @@ impl Game {
             ctx.input(|i| {
                 for e in &i.events {
                     if let egui::Event::PointerButton {
-                        button, pressed, ..
+                        pos, button, pressed, ..
                     } = e
                     {
+                        if emul_enabled && !view_rect.contains(*pos) {
+                            continue;
+                        }
                         let b = match button {
+                            egui::PointerButton::Primary if emul_touch => continue,
                             egui::PointerButton::Primary => 1,
                             egui::PointerButton::Secondary => 2,
                             _ => continue,

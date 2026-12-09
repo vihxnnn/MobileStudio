@@ -345,7 +345,9 @@ impl EditSync {
                             }
                         }
                         Mark::Tree(r) => {
-                            self.joint_cache.invalidate();
+                            if !rustudio_core::doc::in_unsaved_service(d, r) {
+                                self.joint_cache.invalidate();
+                            }
                             if seen_trees.insert(r) {
                                 self.tree_change(d, r, &mut out);
                             }
@@ -421,7 +423,48 @@ impl EditSync {
         false
     }
 
+    fn update_parents_only(&mut self, d: &Document, r: Ref) -> bool {
+        let root = d.dom.root_ref();
+        if r == root {
+            return false;
+        }
+        let old = self.parents.get(&r).copied();
+        let now = d.dom.get_by_ref(r).map(|i| i.parent());
+        let in_model = now.is_some() && d.is_ancestor(root, r);
+        let new = if in_model { now } else { None };
+        if old == new {
+            return false;
+        }
+        match new {
+            Some(p) => {
+                self.parents.insert(r, p);
+                if d.dom.get_by_ref(r).is_some() {
+                    for x in d.dom.descendants_of(r) {
+                        if x.referent() != r {
+                            self.parents.insert(x.referent(), x.parent());
+                        }
+                    }
+                }
+            }
+            None => {
+                self.parents.remove(&r);
+                if d.dom.get_by_ref(r).is_some() {
+                    for x in d.dom.descendants_of(r) {
+                        self.parents.remove(&x.referent());
+                    }
+                }
+            }
+        }
+        true
+    }
+
     pub fn after_frame(&mut self, d: &mut Document) -> bool {
+        let marks = d.marks_for(Reader::Plugins);
+        if let Marks::Some(ref list) = marks {
+            if list.is_empty() {
+                return false;
+            }
+        }
         let root = d.dom.root_ref();
         let current_camera = d.workspace().and_then(|ws| match d.prop(ws, "CurrentCamera") {
             Some(rbx_dom_weak::types::Variant::Ref(r)) if d.exists(r) => Some(r),
@@ -430,19 +473,19 @@ impl EditSync {
         let mut touched = false;
         let mut dirty_joints: HashSet<Ref> = HashSet::new();
         let mut dirty_cframe_parts: HashSet<Ref> = HashSet::new();
-        if let Marks::Some(list) = d.marks_for(Reader::Plugins) {
-            let mut sink = Pending::default();
+        if let Marks::Some(list) = marks {
             let mut seen: HashSet<Ref> = HashSet::new();
             for m in list {
                 match m {
                     Mark::Tree(r) => {
-                        self.joint_cache.invalidate();
+                        if !rustudio_core::doc::in_unsaved_service(d, r) {
+                            self.joint_cache.invalidate();
+                        }
                         if seen.insert(r) {
-                            let before = sink.trees.len();
                             let was_in = self.parents.contains_key(&r);
                             let old_unsaved = self.was_in_unsaved_service(d, r);
-                            self.tree_change(d, r, &mut sink);
-                            let t = (was_in || sink.trees.len() > before)
+                            let changed = self.update_parents_only(d, r);
+                            let t = (was_in || changed)
                                 && !old_unsaved
                                 && !rustudio_core::doc::in_unsaved_service(d, r);
                             if t && { static DBG: std::sync::OnceLock<bool> = std::sync::OnceLock::new(); *DBG.get_or_init(|| std::env::var_os("RUSTUDIO_PLUGIN_DEBUG_MARKS").is_some()) } {

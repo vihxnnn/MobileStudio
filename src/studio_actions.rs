@@ -368,7 +368,7 @@ impl Editor {
             "editor_joystick" => (true, Some(rustudio_core::rustudio_settings::joystick_enabled())),
             "mobile_floating_windows" => (true, Some(rustudio_core::rustudio_settings::mobile_floating_windows())),
             "virtual_mouse" => (true, Some(rustudio_core::rustudio_settings::virtual_mouse_enabled())),
-            "device_simulator" => (edit, Some(rustudio_engine::gui::Gui::device_emulator_enabled())),
+            "device_simulator" => (true, Some(rustudio_engine::gui::Gui::device_emulator_enabled())),
             "show_grid" => (true, Some(self.show_grid)),
             "align_dragged" => (true, Some(self.align_dragged)),
             "dragger_menu" | "dragger_physical" | "dragger_geometric" => (true, None),
@@ -390,11 +390,16 @@ impl Editor {
             }
             "test" | "test_here" | "run" | "server_clients" => (!playing, None),
             "break_never" => (false, Some(true)),
-            "toggle_client_server" => (
+            "toggle_client_server" | "client_viewport" => (
                 self.game.play.as_ref().is_some_and(|p| p.mode == rustudio_engine::runtime::RunMode::Play),
                 None,
             ),
-            "stop" => (playing, None),
+            "server_viewport" => (
+                self.game.play.as_ref().is_some_and(|p| p.mode == rustudio_engine::runtime::RunMode::Play),
+                Some(self.game.play_view_target() == Some(rustudio_player::PlayViewTarget::Server)),
+            ),
+            "add_clients" => (self.game.can_add_play_client(), None),
+            "stop" | "end_session" | "exit_client" => (playing, None),
             "panel_properties" => (true, open("Properties")),
             "panel_explorer" => (true, open("Explorer")),
             "panel_output" => (true, open("Output")),
@@ -404,6 +409,9 @@ impl Editor {
             "toggle_comment" => (edit && self.active_script_tab().is_some(), None),
             "goto_line" => (self.active_script_tab().is_some(), None),
             "object_browser" => (true, Some(self.is_tool_panel_open(crate::studio_panels::studio_tools_panels::ToolPanel::ObjectBrowser))),
+            "breakpoints" => (true, Some(self.is_tool_panel_open(crate::studio_panels::studio_tools_panels::ToolPanel::Breakpoints))),
+            "call_stack" => (true, Some(self.is_tool_panel_open(crate::studio_panels::studio_tools_panels::ToolPanel::CallStack))),
+            "watch" => (true, Some(self.is_tool_panel_open(crate::studio_panels::studio_tools_panels::ToolPanel::Watch))),
             "script_analysis" => (true, Some(self.is_tool_panel_open(crate::studio_panels::studio_tools_panels::ToolPanel::ScriptAnalysis))),
             "script_activity" => (true, Some(self.is_tool_panel_open(crate::studio_panels::studio_tools_panels::ToolPanel::ScriptActivity))),
             "run_script" => (true, Some(self.is_tool_panel_open(crate::studio_panels::studio_tools_panels::ToolPanel::RunScript))),
@@ -439,7 +447,8 @@ impl Editor {
             }
             "part" | "part_block" | "part_sphere" | "part_wedge" | "part_corner" | "part_cylinder" => (edit, None),
             "gui" | "script" => (edit, None),
-            "effect" | "color" | "texture_tool" => (edit && self.has_selected_parts(), None),
+            "effect" => (edit, None),
+            "color" | "texture_tool" => (edit && self.has_selected_parts(), None),
             "material" => {
                 if self.builtin_tools.use_roblox(rustudio_core::rustudio_settings::BuiltinTool::MaterialPicker) {
                     let (en, ck) = self.promoted_button_state("MaterialPicker");
@@ -1173,7 +1182,19 @@ impl Editor {
                 };
                 self.show_play_side(side);
             }
-            "stop" => self.stop_play(),
+            "client_viewport" => self.show_play_side(rustudio_engine::runtime::Side::Client),
+            "server_viewport" => {
+                let next = if self.game.play_view_target() == Some(rustudio_player::PlayViewTarget::Server) {
+                    rustudio_engine::runtime::Side::Client
+                } else {
+                    rustudio_engine::runtime::Side::Server
+                };
+                self.show_play_side(next);
+            }
+            "add_clients" => {
+                let _ = self.add_play_client();
+            }
+            "stop" | "end_session" | "exit_client" => self.stop_play(),
             "panel_properties" => self.ui.panel_requests.push((Tab::Properties, None)),
             "panel_explorer" => self.ui.panel_requests.push((Tab::Explorer, None)),
             "panel_output" => self.ui.panel_requests.push((Tab::Output, None)),
@@ -1184,6 +1205,9 @@ impl Editor {
             "toggle_comment" => self.toggle_comment(ctx),
             "goto_line" => self.open_goto_line(),
             "object_browser" => self.toggle_tool_panel(crate::studio_panels::studio_tools_panels::ToolPanel::ObjectBrowser),
+            "breakpoints" => self.toggle_tool_panel(crate::studio_panels::studio_tools_panels::ToolPanel::Breakpoints),
+            "call_stack" => self.toggle_tool_panel(crate::studio_panels::studio_tools_panels::ToolPanel::CallStack),
+            "watch" => self.toggle_tool_panel(crate::studio_panels::studio_tools_panels::ToolPanel::Watch),
             "script_analysis" => self.toggle_tool_panel(crate::studio_panels::studio_tools_panels::ToolPanel::ScriptAnalysis),
             "script_activity" => self.toggle_tool_panel(crate::studio_panels::studio_tools_panels::ToolPanel::ScriptActivity),
             "run_script" => self.toggle_tool_panel(crate::studio_panels::studio_tools_panels::ToolPanel::RunScript),
@@ -1311,9 +1335,48 @@ impl Editor {
                     {
                         let target = self.ensure_gui_target();
                         self.insert_class(&class, target);
+                    } else if matches!(class.as_str(), "PointLight" | "SpotLight" | "SurfaceLight") {
+                        let mut targets: Vec<Ref> = self
+                            .game
+                            .doc
+                            .selection
+                            .iter()
+                            .copied()
+                            .filter(|&r| {
+                                self.game
+                                    .doc
+                                    .class_of(r)
+                                    .as_deref()
+                                    .is_some_and(|c| rustudio_core::doc::is_a(c, "BasePart") || c == "Attachment")
+                            })
+                            .collect();
+                        if targets.is_empty() {
+                            targets = self.selected_parts();
+                        }
+                        if targets.is_empty() {
+                            let parent = self.insert_parent();
+                            self.insert_class(&class, parent);
+                        } else {
+                            let mut inserted = Vec::with_capacity(targets.len());
+                            for p in targets {
+                                self.insert_class(&class, p);
+                                if let Some(&r) = self.game.doc.selection.first() {
+                                    inserted.push(r);
+                                }
+                            }
+                            if inserted.len() > 1 {
+                                self.select(inserted);
+                            }
+                        }
                     } else {
-                        for p in self.selected_parts() {
-                            self.insert_class(&class, p);
+                        let parts = self.selected_parts();
+                        if parts.is_empty() {
+                            let parent = self.insert_parent();
+                            self.insert_class(&class, parent);
+                        } else {
+                            for p in parts {
+                                self.insert_class(&class, p);
+                            }
                         }
                     }
                 }
@@ -1417,20 +1480,24 @@ impl Editor {
         match t {
             RunType::Test => {
                 self.game.play_here = None;
+                self.ui.multi_client_split_view = false;
                 self.start_play(RunMode::Play);
             }
             RunType::TestHere => {
                 // The character starts where the camera is (Studio's Test Here).
                 self.game.play_here = Some(self.game.cam.pos);
+                self.ui.multi_client_split_view = false;
                 self.start_play(RunMode::Play);
             }
             RunType::Run => {
                 self.game.play_here = None;
+                self.ui.multi_client_split_view = false;
                 self.start_play(RunMode::Run);
             }
             RunType::ServerClients => {
                 self.game.play_here = None;
                 let count = self.ui.server_client_count.clamp(1, 4);
+                self.ui.multi_client_split_view = count > 1;
                 self.start_play_with_clients(RunMode::Play, count);
             }
         }
@@ -1773,7 +1840,24 @@ impl Editor {
             self.warn("Select at least 2 parts to Union or Intersect");
             return;
         }
-        let main = parts[0];
+        let mut positives = Vec::new();
+        let mut negatives = Vec::new();
+        for &r in &parts {
+            if self.game.doc.class_of(r).as_deref() == Some("NegateOperation") {
+                negatives.push(r);
+            } else {
+                positives.push(r);
+            }
+        }
+        if positives.is_empty() {
+            self.warn("Select at least 1 solid part along with NegateOperation(s)");
+            return;
+        }
+        if intersect && positives.len() < 2 {
+            self.warn("Select at least 2 solid parts to Intersect");
+            return;
+        }
+        let main = positives[0];
         let parent = self
             .game
             .doc
@@ -1785,19 +1869,25 @@ impl Editor {
             Ok(v) => v,
             Err(e) => return self.error(format!("CSG failed: {e}")),
         };
-        for &r in &parts[1..] {
+        for &r in &positives[1..] {
             let (p, _) = match self.csg_part_polys(r) {
                 Ok(v) => v,
                 Err(e) => return self.error(format!("CSG failed: {e}")),
             };
-            let is_neg = self.game.doc.class_of(r).as_deref() == Some("NegateOperation");
             acc = if intersect {
                 csg::intersect(acc, p)
-            } else if is_neg {
-                csg::subtract(acc, p)
             } else {
                 csg::union(acc, p)
             };
+        }
+        if !intersect {
+            for &r in &negatives {
+                let (p, _) = match self.csg_part_polys(r) {
+                    Ok(v) => v,
+                    Err(e) => return self.error(format!("CSG failed: {e}")),
+                };
+                acc = csg::subtract(acc, p);
+            }
         }
         let tris = csg::triangles(&acc);
         if tris.is_empty() {
@@ -1816,6 +1906,25 @@ impl Editor {
         };
         let builder = self.build_csg_instance(main, class, name, &piece, child_data, false);
         let new_ref = self.game.doc.insert(parent, builder);
+        let merged_set: std::collections::HashSet<Ref> = parts.iter().copied().collect();
+        let mut joint_rebinds: Vec<(Ref, rbx_dom_weak::Ustr, Variant)> = Vec::new();
+        for inst in self.game.doc.dom.descendants() {
+            let ir = inst.referent();
+            if merged_set.contains(&ir) || ir == new_ref {
+                continue;
+            }
+            for key in ["Part0", "Part1", "Part0Internal", "Part1Internal"] {
+                let uk = rbx_dom_weak::ustr(key);
+                if let Some(Variant::Ref(target)) = inst.properties.get(&uk) {
+                    if merged_set.contains(target) {
+                        joint_rebinds.push((ir, uk, Variant::Ref(new_ref)));
+                    }
+                }
+            }
+        }
+        if !joint_rebinds.is_empty() {
+            self.game.doc.set_props("Rebind CSG joints", joint_rebinds, None);
+        }
         self.game.doc.remove(&parts);
         self.select(vec![new_ref]);
         self.info(format!("Created {name} ({} triangles)", piece.tris));

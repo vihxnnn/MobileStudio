@@ -160,3 +160,8 @@ fn fs_main_gamma_framebuffer(in: VertexOutput) -> @location(0) vec4<f32> {
     }
     return out_color_gamma;
 }
+
+@fragment
+fn fs_main_gamma_fast(in: VertexOutput) -> @location(0) vec4<f32> {
+    return in.color * textureSample(r_tex_color, r_tex_sampler, in.tex_coord);
+}

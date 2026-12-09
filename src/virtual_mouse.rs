@@ -20,7 +20,7 @@ const PAD_MARGIN: f32 = 8.0;
 const GRIP_HEIGHT: f32 = 26.0;
 const BTN_ROW_HEIGHT: f32 = 36.0;
 const INNER_PAD: f32 = 6.0;
-const PILL_SIZE: Vec2 = Vec2::new(48.0, 28.0);
+const PILL_SIZE: Vec2 = Vec2::new(34.0, 34.0);
 
 const TAP_MAX_DURATION: Duration = Duration::from_millis(260);
 const TAP_MAX_TRAVEL_PT: f32 = 10.0;
@@ -853,11 +853,11 @@ impl VirtualMousePad {
                         Stroke::new(1.0, apply_opacity(stroke_col, opacity)),
                         StrokeKind::Inside,
                     );
-                    ui.painter().text(
-                        rect.center(),
-                        Align2::CENTER_CENTER,
-                        "Mouse",
-                        FontId::proportional(11.0),
+                    let icon_r = Rect::from_center_size(rect.center(), Vec2::splat(18.0));
+                    rustudio_engine::ti::paint(
+                        ui.painter(),
+                        icon_r,
+                        "mouse",
                         apply_opacity(text_col, opacity),
                     );
                     let (released, at) = ui.input(|i| (i.pointer.any_released(), i.pointer.interact_pos()));
@@ -1004,11 +1004,10 @@ impl VirtualMousePad {
             Stroke::new(1.0, apply_opacity(pal.border, opacity)),
             StrokeKind::Inside,
         );
-        painter.text(
-            hide_rect.center(),
-            Align2::CENTER_CENTER,
-            "—",
-            FontId::proportional(12.0),
+        rustudio_engine::ti::paint(
+            painter,
+            Rect::from_center_size(hide_rect.center(), Vec2::splat(14.0)),
+            "minus",
             apply_opacity(pal.text, opacity),
         );
 
@@ -1065,10 +1064,33 @@ impl VirtualMousePad {
             painter.text(rect.center(), Align2::CENTER_CENTER, label, FontId::proportional(11.0), text_col);
         };
 
-        paint_btn(lmb_rect, "Left", lmb_active);
-        paint_btn(lock_rect, if drag_lock { "Locked" } else { "Lock" }, drag_lock);
-        paint_btn(rmb_rect, "Right", rmb_active);
-        paint_btn(mmb_rect, "Mid", mmb_active);
+        paint_btn(lmb_rect, "LMB", lmb_active);
+        {
+            let fill = if drag_lock {
+                apply_opacity(pal.accent, opacity)
+            } else {
+                with_opacity(pal.pill_bg, 236, opacity)
+            };
+            let border = if drag_lock {
+                apply_opacity(pal.accent_hover, opacity)
+            } else {
+                apply_opacity(pal.border, opacity)
+            };
+            let icon_col = if drag_lock {
+                apply_opacity(pal.text_on_accent, opacity)
+            } else {
+                apply_opacity(pal.text, opacity)
+            };
+            painter.rect(lock_rect, CornerRadius::same(6), fill, Stroke::new(1.0, border), StrokeKind::Inside);
+            rustudio_engine::ti::paint(
+                painter,
+                Rect::from_center_size(lock_rect.center(), Vec2::splat(15.0)),
+                if drag_lock { "lock" } else { "lock-open" },
+                icon_col,
+            );
+        }
+        paint_btn(rmb_rect, "RMB", rmb_active);
+        paint_btn(mmb_rect, "MMB", mmb_active);
 
         // Crisp diagonal resize grip ticks in the bottom-right corner.
         let grip_col = apply_opacity(

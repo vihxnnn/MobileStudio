@@ -326,19 +326,37 @@ impl OcclusionBuffer {
             let y0 = ty * TILE;
             for tx in 0..TILES_X {
                 let x0 = tx * TILE;
-                let mut tmin = f32::INFINITY;
-                let mut tmax = 0.0f32;
-                for dy in 0..TILE {
-                    let row = &self.depth[(y0 + dy) * WIDTH + x0..(y0 + dy) * WIDTH + x0 + TILE];
-                    for &d in row {
-                        if d < tmin {
-                            tmin = d;
-                        }
-                        if d > tmax {
-                            tmax = d;
+                #[cfg(target_arch = "aarch64")]
+                let (tmin, tmax) = unsafe {
+                    use std::arch::aarch64::{vdupq_n_f32, vld1q_f32, vmaxq_f32, vmaxvq_f32, vminq_f32, vminvq_f32};
+                    let mut vmin = vdupq_n_f32(f32::INFINITY);
+                    let mut vmax = vdupq_n_f32(0.0);
+                    for dy in 0..TILE {
+                        let ptr = self.depth.as_ptr().add((y0 + dy) * WIDTH + x0);
+                        let a = vld1q_f32(ptr);
+                        let b = vld1q_f32(ptr.add(4));
+                        vmin = vminq_f32(vmin, vminq_f32(a, b));
+                        vmax = vmaxq_f32(vmax, vmaxq_f32(a, b));
+                    }
+                    (vminvq_f32(vmin), vmaxvq_f32(vmax))
+                };
+                #[cfg(not(target_arch = "aarch64"))]
+                let (tmin, tmax) = {
+                    let mut tmin = f32::INFINITY;
+                    let mut tmax = 0.0f32;
+                    for dy in 0..TILE {
+                        let row = &self.depth[(y0 + dy) * WIDTH + x0..(y0 + dy) * WIDTH + x0 + TILE];
+                        for &d in row {
+                            if d < tmin {
+                                tmin = d;
+                            }
+                            if d > tmax {
+                                tmax = d;
+                            }
                         }
                     }
-                }
+                    (tmin, tmax)
+                };
                 let tidx = ty * TILES_X + tx;
                 self.tile_min[tidx] = tmin;
                 self.tile_max[tidx] = tmax;
@@ -663,7 +681,27 @@ impl OcclusionBuffer {
             let row_offset = py * WIDTH;
             let row = &mut self.depth[row_offset..row_offset + WIDTH];
             let mut z = z_base + gy * yc + gx * (px0 as f32 + 0.5);
-            for dst in &mut row[px0..=px1] {
+            let slice = &mut row[px0..=px1];
+            let mut idx = 0usize;
+            #[cfg(target_arch = "aarch64")]
+            unsafe {
+                use std::arch::aarch64::{vaddq_f32, vdupq_n_f32, vld1q_f32, vmaxq_f32, vminq_f32, vst1q_f32};
+                let v_min = vdupq_n_f32(min_iw);
+                let v_max = vdupq_n_f32(max_iw);
+                let v_step = vdupq_n_f32(4.0 * gx);
+                let init = [z, z + gx, z + 2.0 * gx, z + 3.0 * gx];
+                let mut v_z = vld1q_f32(init.as_ptr());
+                let ptr = slice.as_mut_ptr();
+                while idx + 4 <= slice.len() {
+                    let zc = vminq_f32(vmaxq_f32(v_z, v_min), v_max);
+                    let cur = vld1q_f32(ptr.add(idx));
+                    vst1q_f32(ptr.add(idx), vmaxq_f32(cur, zc));
+                    v_z = vaddq_f32(v_z, v_step);
+                    idx += 4;
+                }
+                z += idx as f32 * gx;
+            }
+            for dst in &mut slice[idx..] {
                 let zc = z.clamp(min_iw, max_iw);
                 if zc > *dst {
                     *dst = zc;

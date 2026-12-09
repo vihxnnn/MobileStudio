@@ -1195,6 +1195,36 @@ pub fn forget_part(part: Ref) {
 
 /// Clears all cached skinning bases, rig indices, slots, clothing/decal bases,
 /// bone lookups, and last-pose palettes (e.g. on place switch).
+pub fn clear_cpu_caches() {
+    if let Ok(mut g) = BASES.lock() {
+        g.clear();
+    }
+    if let Ok(mut g) = RAW_MESHES.lock() {
+        g.clear();
+    }
+    if let Ok(mut g) = AUTO_BASES.lock() {
+        g.clear();
+    }
+    if let Ok(mut g) = RIG_INDEX.lock() {
+        g.clear();
+    }
+    if let Ok(mut g) = CLOTHING.lock() {
+        g.clear();
+    }
+    if let Ok(mut g) = DECALS.lock() {
+        g.clear();
+    }
+    if let Ok(mut g) = LOOKUPS.lock() {
+        g.clear();
+    }
+    if let Ok(mut g) = POSED_TRIS.lock() {
+        g.clear();
+    }
+    if let Ok(mut g) = WORLD.lock() {
+        g.memo.clear();
+    }
+}
+
 pub fn clear_caches() {
     set_active_auto_part(None);
     if let Ok(mut g) = BASES.lock() {

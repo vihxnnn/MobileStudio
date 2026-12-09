@@ -928,7 +928,7 @@ impl RustudioApp {
     /// to the engine's GUI safe-area insets.
     fn poll_android_insets(&mut self, ctx: &egui::Context) {
         let size = ctx.viewport_rect().size();
-        let due = self.android_insets.1.is_none_or(|t| t.elapsed() >= std::time::Duration::from_millis(250))
+        let due = self.android_insets.1.is_none_or(|t| t.elapsed() >= std::time::Duration::from_millis(2000))
             || self.android_insets.2 != size;
         if !due {
             return;
@@ -1672,8 +1672,17 @@ impl Editor {
         if matches!(fmt, "glb" | "gltf" | "obj" | "fbx" | "stl" | "ply" | "mesh" | "zip") {
             return true;
         }
-        // For extensionless XML Roblox files, treat as a model unless it declares Workspace.
-        if matches!(fmt, "rbxm" | "rbxmx") && !head.starts_with(b"<roblox!") {
+        if matches!(fmt, "rbxm" | "rbxmx") {
+            if head.starts_with(b"<roblox!") {
+                if let Ok(bytes) = std::fs::read(path) {
+                    if let Ok(dom) = Document::decode(&bytes) {
+                        return !dom.root().children().iter().any(|&r| {
+                            dom.get_by_ref(r).is_some_and(|i| i.class.as_str() == "Workspace")
+                        });
+                    }
+                }
+                return true;
+            }
             return !head.windows(17).any(|w| w == br#"class="Workspace""#);
         }
         false
@@ -1970,12 +1979,50 @@ impl Editor {
     }
 
     pub fn save_selection(&mut self) {
+        self.save_selection_as(false);
+    }
+
+    pub fn save_selection_as_lua(&mut self) {
+        self.save_selection_as(true);
+    }
+
+    fn save_selection_as(&mut self, prefer_lua: bool) {
         if self.game.doc.selection.is_empty() {
             self.warn("Select something to save as a model");
             return;
         }
         use crate::file_dialog::{Kind, Purpose};
-        let d = crate::file_dialog::Request::new().add_filter("Roblox model", &["rbxm", "rbxmx"]).set_file_name("model.rbxm");
+        let top = self.game.doc.top_level(&self.game.doc.selection);
+        let single_script = if top.len() == 1 {
+            self.game.doc.dom.get_by_ref(top[0]).and_then(|inst| {
+                matches!(inst.class.as_str(), "Script" | "LocalScript" | "ModuleScript")
+                    .then(|| inst.name.clone())
+            })
+        } else {
+            None
+        };
+        let d = if let Some(script_name) = single_script {
+            let safe_name: String = script_name
+                .chars()
+                .map(|c| if c.is_alphanumeric() || matches!(c, '_' | '-' | '.') { c } else { '_' })
+                .collect();
+            let base = if safe_name.is_empty() { "script".to_string() } else { safe_name };
+            if prefer_lua {
+                crate::file_dialog::Request::new()
+                    .add_filter("Luau script", &["luau", "lua"])
+                    .add_filter("Roblox model", &["rbxm", "rbxmx"])
+                    .set_file_name(&format!("{base}.luau"))
+            } else {
+                crate::file_dialog::Request::new()
+                    .add_filter("Roblox model", &["rbxm", "rbxmx"])
+                    .add_filter("Luau script", &["luau", "lua"])
+                    .set_file_name(&format!("{base}.rbxm"))
+            }
+        } else {
+            crate::file_dialog::Request::new()
+                .add_filter("Roblox model", &["rbxm", "rbxmx"])
+                .set_file_name("model.rbxm")
+        };
         self.dialogs.start(Purpose::SaveSelection(self.game.doc.selection.clone()), d, Kind::SaveFile);
     }
 
@@ -2214,7 +2261,10 @@ impl Editor {
                             }
                             if let Some(em) = &part.emissive_texture {
                                 let eid = register_tex_dedup("obj_e", em);
-                                sa = sa.with_property("EmissiveMaskContent", Variant::Content(Content::from_uri(eid)));
+                                sa = sa
+                                    .with_property("EmissiveMaskContent", Variant::Content(Content::from_uri(eid)))
+                                    .with_property("EmissiveTint", Variant::Color3(Color3::new(1.0, 1.0, 1.0)))
+                                    .with_property("EmissiveStrength", Variant::Float32(1.0));
                             }
                             let _ = self.game.doc.insert(part_ref, sa);
                         }
@@ -2550,7 +2600,10 @@ impl Editor {
                                     }
                                     if let Some((_, em)) = &n.emissive_texture {
                                         let eid = register_tex_dedup("fbx_e", em);
-                                        sa = sa.with_property("EmissiveMaskContent", Variant::Content(Content::from_uri(eid)));
+                                        sa = sa
+                                            .with_property("EmissiveMaskContent", Variant::Content(Content::from_uri(eid)))
+                                            .with_property("EmissiveTint", Variant::Color3(Color3::new(1.0, 1.0, 1.0)))
+                                            .with_property("EmissiveStrength", Variant::Float32(1.0));
                                     }
                                     let _ = self.game.doc.insert(part_ref, sa);
                                 }
@@ -3783,6 +3836,34 @@ impl Editor {
                 b = b
                     .with_property("Visible", true)
                     .with_property("Thickness", 1.0f32);
+            }
+            "PointLight" => {
+                use rbx_dom_weak::types::Color3;
+                b = b
+                    .with_property("Enabled", true)
+                    .with_property("Brightness", 1.0f32)
+                    .with_property("Range", 16.0f32)
+                    .with_property("Color", Color3::new(1.0, 1.0, 1.0));
+            }
+            "SpotLight" => {
+                use rbx_dom_weak::types::{Color3, Enum};
+                b = b
+                    .with_property("Enabled", true)
+                    .with_property("Brightness", 1.0f32)
+                    .with_property("Range", 16.0f32)
+                    .with_property("Angle", 90.0f32)
+                    .with_property("Face", Enum::from_u32(5))
+                    .with_property("Color", Color3::new(1.0, 1.0, 1.0));
+            }
+            "SurfaceLight" => {
+                use rbx_dom_weak::types::{Color3, Enum};
+                b = b
+                    .with_property("Enabled", true)
+                    .with_property("Brightness", 1.0f32)
+                    .with_property("Range", 16.0f32)
+                    .with_property("Angle", 90.0f32)
+                    .with_property("Face", Enum::from_u32(5))
+                    .with_property("Color", Color3::new(1.0, 1.0, 1.0));
             }
             _ => {}
         }
@@ -5447,6 +5528,10 @@ impl RustudioApp {
 }
 
 impl eframe::App for RustudioApp {
+    fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
+        theme::current().canvas.to_normalized_gamma_f32()
+    }
+
     fn on_exit(&mut self) {
         crate::crash::begin_shutdown();
         rustudio_core::crash::begin_shutdown();
@@ -5483,6 +5568,17 @@ impl eframe::App for RustudioApp {
             self.ed.game.assets.clear_memory();
             self.ed.game.textures.trim();
             self.ed.toolbox.thumbs.clear_mem();
+            rustudio_core::assets::clear_static_caches();
+            rustudio_engine::runtime::domains::media::clear_pcm_cache();
+            rustudio_engine::bytecode_cache::clear_memory();
+            rustudio_render::hsr::clear_caches();
+            rustudio_render::wrap::clear_caches();
+            rustudio_render::skin::clear_cpu_caches();
+            self.ed.plugin_ui.clear_textures();
+            self.ed.plugin_bar.clear_textures();
+            if let Some(lua) = self.ed.plugins.edit_lua() {
+                let _ = lua.gc_collect();
+            }
         }
         rustudio_render::pipeline_cache::save(true);
         // Going to the background: the free heap pages go back now, so the
@@ -5575,7 +5671,7 @@ impl eframe::App for RustudioApp {
         // eframe can run logic without a UI pass when the root is hidden.
         if ctx.input(|i| i.viewport().visible() == Some(false)) && !self.ed.on_start_page() {
             Self::tick_plugins(&mut self.ed, &mut self.last_plugin_tick, Instant::now());
-            Self::schedule_plugin_repaint(&self.ed, ctx);
+            Self::schedule_plugin_repaint(&self.ed, ctx, None);
         }
     }
 
@@ -5726,16 +5822,25 @@ impl RustudioApp {
         ed.plugin_tick(step);
     }
 
-    fn schedule_plugin_repaint(ed: &Editor, ctx: &egui::Context) {
+    fn schedule_plugin_repaint(ed: &Editor, ctx: &egui::Context, frame_start: Option<Instant>) {
         if !ed.place_loading() && !ed.on_start_page() && ed.plugins.needs_idle_tick() {
-            // When an interactive plugin widget like Roblox's AnimationClipEditor
-            // is open, keep RunService.Heartbeat ticking smoothly at display refresh
-            // rate so animation playback and timeline scrubbing never freeze or stutter.
-            let anim_plugin_open = ed.plugin_ui.has_open_animation_widget();
-            if anim_plugin_open {
+            let active_plugin_ui = ed.plugin_ui.has_open_animation_widget()
+                || ed.plugins.wants_active_frame();
+            if active_plugin_ui {
                 ctx.request_repaint();
             } else {
-                ctx.request_repaint_after(PLUGIN_IDLE_INTERVAL);
+                let wait = ed
+                    .plugins
+                    .next_idle_wake()
+                    .map(|w| w.clamp(std::time::Duration::from_millis(16), PLUGIN_IDLE_INTERVAL))
+                    .unwrap_or(PLUGIN_IDLE_INTERVAL);
+                let elapsed = frame_start.map(|s| s.elapsed()).unwrap_or_default();
+                let remain = wait.saturating_sub(elapsed);
+                if remain.is_zero() {
+                    ctx.request_repaint();
+                } else {
+                    ctx.request_repaint_after(remain);
+                }
             }
         }
     }
@@ -5982,7 +6087,7 @@ impl RustudioApp {
                         .map(|d| d.as_millis() as u64)
                         .unwrap_or(0);
                     let prev = LAST_FG_TRIM_MS.load(std::sync::atomic::Ordering::Relaxed);
-                    if now_ms.saturating_sub(prev) >= 5_000 {
+                    if now_ms.saturating_sub(prev) >= 30_000 {
                         LAST_FG_TRIM_MS.store(now_ms, std::sync::atomic::Ordering::Relaxed);
                         true
                     } else {
@@ -5994,10 +6099,12 @@ impl RustudioApp {
                     self.ed.game.trim_memory(rs.as_ref(), background_critical);
                     self.ed.toolbox.thumbs.clear_mem();
                     if level >= 15 {
-                        self.ed.game.doc.trim_history_emergency();
-                        rustudio_physics::physics_mesh::clear_shape_cache();
-                        rustudio_render::skin::clear_caches();
+                        rustudio_render::skin::clear_cpu_caches();
+                        rustudio_render::hsr::clear_caches();
+                        rustudio_render::wrap::clear_caches();
                         if background_critical {
+                            self.ed.game.doc.trim_history_emergency();
+                            rustudio_physics::physics_mesh::clear_shape_cache();
                             self.ed.plugin_ui.clear_textures();
                             self.ed.plugin_bar.clear_textures();
                             if let Some(lua) = self.ed.plugins.edit_lua() {
@@ -6216,7 +6323,7 @@ impl RustudioApp {
                         ctx.request_repaint();
                     }
                 }
-                Self::schedule_plugin_repaint(ed, &ctx);
+                Self::schedule_plugin_repaint(ed, &ctx, Some(now));
             }
             self.watchdog.stage("plugins", "project and scene synchronization");
             ed.project_tick();
@@ -6863,9 +6970,11 @@ impl RustudioApp {
 
         self.mobile_windows.fill_hit_rects(&mut self.ed.mobile_window_rects);
         self.mobile_windows.fill_drag_handle_rects(&mut self.ed.mobile_drag_rects);
-        let sep_rects = ctx.data_mut(|d| {
+        let (sep_rects, plugin_drag_rects) = ctx.data_mut(|d| {
             d.insert_temp(egui::Id::new("egui_dock_separator_dragged_this_frame"), false);
-            std::mem::take(d.get_temp_mut_or_default::<Vec<egui::Rect>>(egui::Id::new("egui_dock_separator_rects")))
+            let s = std::mem::take(d.get_temp_mut_or_default::<Vec<egui::Rect>>(egui::Id::new("egui_dock_separator_rects")));
+            let p = std::mem::take(d.get_temp_mut_or_default::<Vec<egui::Rect>>(egui::Id::new("rustudio_plugin_direct_drag_rects")));
+            (s, p)
         });
         self.ed.mobile_drag_rects.extend(sep_rects);
         if self.ed.ui.studio_settings.open {
@@ -6878,6 +6987,7 @@ impl RustudioApp {
         });
         self.ed.game.touch.zones.direct_drag.clear();
         self.ed.game.touch.zones.direct_drag.extend_from_slice(&self.ed.mobile_drag_rects);
+        self.ed.game.touch.zones.direct_drag.extend(plugin_drag_rects);
         #[cfg(target_os = "android")]
         if let Some(tbr) = ctx.data(|d| d.get_temp::<egui::Rect>(egui::Id::new("rustudio_testbar_rect"))) {
             if tbr.is_positive() {
@@ -6909,27 +7019,40 @@ impl RustudioApp {
         let dock_modal_open = self.is_modal_open(&ctx);
         ctx.data_mut(|d| d.insert_temp(egui::Id::new("rustudio_modal_open"), dock_modal_open));
         rustudio_engine::touch_input::set_modal_open(dock_modal_open);
+        let anim_split_active = self.ed.ui.anim.anim_open && self.ed.ui.anim.split_view;
+        if !anim_split_active {
+            self.ed.game.cam.target_ndc_offset = glam::Vec2::ZERO;
+        }
         let mut dock_rect = egui::Rect::NOTHING;
         egui::CentralPanel::default()
-            .frame(egui::Frame::new().fill(theme::current().canvas))
+            .frame(egui::Frame::NONE)
             .show(ui, |ui| {
                 dock_rect = ui.max_rect();
                 self.ed.ui.floating_tabs.clear();
-                for (i, s) in self.dock.iter_surfaces_indexed() {
-                    if !i.is_main() {
-                        for (_, t) in s.iter_all_tabs() {
-                            self.ed.ui.floating_tabs.push(*t);
+                if anim_split_active {
+                    self.ed.viewport_ui(ui);
+                } else {
+                    for (i, s) in self.dock.iter_surfaces_indexed() {
+                        if !i.is_main() {
+                            for (_, t) in s.iter_all_tabs() {
+                                self.ed.ui.floating_tabs.push(*t);
+                            }
                         }
                     }
+                    DockArea::new(&mut self.dock)
+                        .style(theme::dock_style(ui.ctx()))
+                        .show_add_buttons(false)
+                        .show_leaf_collapse_buttons(false)
+                        .show_leaf_close_all_buttons(false)
+                        .show_inside(ui, &mut Viewer { ed: &mut self.ed, window: None, windows: &windows });
+                    crate::panels::clamp_dock_splits(&mut self.dock, dock_rect.size());
                 }
-                DockArea::new(&mut self.dock)
-                    .style(theme::dock_style(ui.ctx()))
-                    .show_add_buttons(false)
-                    .show_leaf_collapse_buttons(false)
-                    .show_leaf_close_all_buttons(false)
-                    .show_inside(ui, &mut Viewer { ed: &mut self.ed, window: None, windows: &windows });
-                crate::panels::clamp_dock_splits(&mut self.dock, dock_rect.size());
             });
+        if anim_split_active {
+            if let Some(card_rect) = self.ed.show_anim_split_view(&ctx, dock_rect) {
+                self.ed.mobile_window_rects.push(card_rect);
+            }
+        }
         drop(_dock_scope);
         self.reset_document_tabs();
         self.panel_windows(&ctx, &windows, dock_rect);
@@ -7464,18 +7587,8 @@ impl RustudioApp {
             || ed.plugin_ui.has_queued_input()
             || ed.plugin_bar.icons.busy();
         if high_priority_repaint {
-            #[cfg(target_os = "android")]
-            if let Some(cap) = fps_cap.filter(|&c| c > 0.0 && !has_input && ed.drag.is_none()) {
-                let period = std::time::Duration::from_secs_f32((1.0 / cap).clamp(0.001, 0.2));
-                ctx.request_repaint_after(period);
-            } else {
-                ctx.request_repaint();
-            }
-            #[cfg(not(target_os = "android"))]
-            {
-                let _ = fps_cap;
-                ctx.request_repaint();
-            }
+            let _ = fps_cap;
+            ctx.request_repaint();
         } else if ed.fps >= 0.5 {
             ctx.request_repaint_after(std::time::Duration::from_millis(300));
         }
@@ -7620,15 +7733,20 @@ impl RustudioApp {
             self.ed.mobile_window_rects.push(vm_r);
         }
         self.mobile_windows.fill_drag_handle_rects_filtered(&mut self.ed.mobile_drag_rects, pm_filter);
-        let sep_rects = ctx.data_mut(|d| {
+        let (sep_rects, plugin_drag_rects) = ctx.data_mut(|d| {
             d.insert_temp(egui::Id::new("egui_dock_separator_dragged_this_frame"), false);
-            std::mem::take(
+            let s = std::mem::take(
                 d.get_temp_mut_or_default::<Vec<egui::Rect>>(egui::Id::new("egui_dock_separator_rects")),
-            )
+            );
+            let p = std::mem::take(
+                d.get_temp_mut_or_default::<Vec<egui::Rect>>(egui::Id::new("rustudio_plugin_direct_drag_rects")),
+            );
+            (s, p)
         });
         self.ed.mobile_drag_rects.extend(sep_rects);
         self.ed.game.touch.zones.direct_drag.clear();
         self.ed.game.touch.zones.direct_drag.extend_from_slice(&self.ed.mobile_drag_rects);
+        self.ed.game.touch.zones.direct_drag.extend(plugin_drag_rects);
         let primary_down = ctx.input(|i| i.pointer.primary_down());
         let drag_origin_on_handle = primary_down
             && ctx.input(|i| i.pointer.press_origin())
@@ -7649,7 +7767,7 @@ impl RustudioApp {
 
         let mut dock_rect = egui::Rect::NOTHING;
         egui::CentralPanel::default()
-            .frame(egui::Frame::new().fill(theme::current().canvas))
+            .frame(egui::Frame::NONE)
             .show(ui, |ui| {
                 let _p = rustudio_core::bench::scope("viewport");
                 dock_rect = ui.max_rect();
@@ -7747,7 +7865,11 @@ impl RustudioApp {
 
         // When RuANIMATOR is enabled in Plugin Mode, host it as a bottom-positioned
         // floating mobile window so it is freely draggable, collapsible, and resizable.
-        if show_ruanim_panel {
+        let pm_anim_split = show_ruanim_panel && self.ed.ui.anim.split_view;
+        if !pm_anim_split {
+            self.ed.game.cam.target_ndc_offset = glam::Vec2::ZERO;
+        }
+        if show_ruanim_panel && !pm_anim_split {
             if !self.mobile_windows.contains_tab(&Tab::AnimEditor) {
                 let margin = 10.0;
                 let total_w = (dock_rect.width() - 2.0 * margin).max(240.0);
@@ -7834,8 +7956,19 @@ impl RustudioApp {
         }
 
         // Track RuANIMATOR's current floating rect if visible.
+        let pm_split_rect = if pm_anim_split {
+            let r = self.ed.show_anim_split_view(ctx, dock_rect);
+            if let Some(cr) = r {
+                self.ed.mobile_window_rects.push(cr);
+            }
+            r
+        } else {
+            None
+        };
         let title_h = self.mobile_windows.current_title_bar_height();
-        self.ed.plugin_mode_ruanim_rect = if show_ruanim_panel {
+        self.ed.plugin_mode_ruanim_rect = if pm_anim_split {
+            pm_split_rect
+        } else if show_ruanim_panel {
             self.mobile_windows
                 .windows()
                 .iter()

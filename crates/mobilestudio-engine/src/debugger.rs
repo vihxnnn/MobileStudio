@@ -8,7 +8,7 @@
 //! - Locals inspection uses non-reentrant Luau C-API primitives (never invokes `__tostring`).
 
 use std::cell::Cell;
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::ffi::{CStr, c_char, c_int};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Condvar, Mutex, OnceLock};
@@ -50,6 +50,13 @@ pub struct PauseSnapshot {
     pub line: usize,
     pub stack: Vec<StackFrame>,
     pub locals: Vec<LocalVar>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BreakpointEntry {
+    pub source: String,
+    pub line: usize,
+    pub enabled: bool,
 }
 
 // ---------------------------------------------------------------------------
@@ -119,10 +126,14 @@ fn gate() -> &'static Gate {
 }
 
 /// Breakpoints keyed by normalized script path (e.g. `"ServerScriptService.Script"`),
-/// mapping to 1-based line numbers.
-fn breakpoints_map() -> &'static Mutex<HashMap<String, BTreeSet<usize>>> {
-    static BPS: OnceLock<Mutex<HashMap<String, BTreeSet<usize>>>> = OnceLock::new();
+/// mapping 1-based line numbers to enabled/disabled state.
+fn breakpoints_map() -> &'static Mutex<HashMap<String, BTreeMap<usize, bool>>> {
+    static BPS: OnceLock<Mutex<HashMap<String, BTreeMap<usize, bool>>>> = OnceLock::new();
     BPS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn has_enabled_breakpoint(map: &HashMap<String, BTreeMap<usize, bool>>) -> bool {
+    map.values().any(|lines| lines.values().any(|&en| en))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -172,24 +183,93 @@ pub fn toggle_breakpoint(source: &str, line: usize) -> bool {
     }
     let key = normalize_source(source);
     let mut map = breakpoints_map().lock().unwrap_or_else(|e| e.into_inner());
-    let set = map.entry(key.clone()).or_default();
-    let added = if set.contains(&line) {
-        set.remove(&line);
+    let lines = map.entry(key.clone()).or_default();
+    let added = if lines.contains_key(&line) {
+        lines.remove(&line);
         false
     } else {
-        set.insert(line);
+        lines.insert(line, true);
         true
     };
-    if set.is_empty() {
+    if lines.is_empty() {
         map.remove(&key);
     }
-    let any = !map.is_empty();
-    ANY_BREAKPOINT.store(any, Ordering::Release);
+    ANY_BREAKPOINT.store(has_enabled_breakpoint(&map), Ordering::Release);
     BP_VERSION.fetch_add(1, Ordering::AcqRel);
     added
 }
 
+pub fn set_breakpoint_enabled(source: &str, line: usize, enabled: bool) -> bool {
+    let key = normalize_source(source);
+    let mut map = breakpoints_map().lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(lines) = map.get_mut(&key) {
+        if let Some(flag) = lines.get_mut(&line) {
+            *flag = enabled;
+            ANY_BREAKPOINT.store(has_enabled_breakpoint(&map), Ordering::Release);
+            BP_VERSION.fetch_add(1, Ordering::AcqRel);
+            return true;
+        }
+    }
+    false
+}
+
+pub fn remove_breakpoint(source: &str, line: usize) -> bool {
+    let key = normalize_source(source);
+    let mut map = breakpoints_map().lock().unwrap_or_else(|e| e.into_inner());
+    let removed = if let Some(lines) = map.get_mut(&key) {
+        let r = lines.remove(&line).is_some();
+        if lines.is_empty() {
+            map.remove(&key);
+        }
+        r
+    } else {
+        false
+    };
+    if removed {
+        ANY_BREAKPOINT.store(has_enabled_breakpoint(&map), Ordering::Release);
+        BP_VERSION.fetch_add(1, Ordering::AcqRel);
+    }
+    removed
+}
+
+pub fn set_all_breakpoints_enabled(enabled: bool) {
+    let mut map = breakpoints_map().lock().unwrap_or_else(|e| e.into_inner());
+    for lines in map.values_mut() {
+        for flag in lines.values_mut() {
+            *flag = enabled;
+        }
+    }
+    ANY_BREAKPOINT.store(has_enabled_breakpoint(&map), Ordering::Release);
+    BP_VERSION.fetch_add(1, Ordering::AcqRel);
+}
+
+pub fn all_breakpoints() -> Vec<BreakpointEntry> {
+    let map = breakpoints_map().lock().unwrap_or_else(|e| e.into_inner());
+    let mut out = Vec::new();
+    for (source, lines) in map.iter() {
+        for (&line, &enabled) in lines.iter() {
+            out.push(BreakpointEntry {
+                source: source.clone(),
+                line,
+                enabled,
+            });
+        }
+    }
+    out.sort_by(|a, b| a.source.cmp(&b.source).then_with(|| a.line.cmp(&b.line)));
+    out
+}
+
 pub fn breakpoints_for(source: &str) -> BTreeSet<usize> {
+    let key = normalize_source(source);
+    breakpoints_map()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&key)
+        .map(|m| m.iter().filter_map(|(&line, &en)| en.then_some(line)).collect())
+        .unwrap_or_default()
+}
+
+pub fn breakpoints_with_state_for(source: &str) -> BTreeMap<usize, bool> {
     let key = normalize_source(source);
     breakpoints_map()
         .lock()
@@ -319,7 +399,7 @@ fn starter_aliases(norm: &str) -> Vec<String> {
 fn has_matching_breakpoint(norm_src: &str, line: usize) -> bool {
     let Ok(map) = breakpoints_map().lock() else { return false };
     for cand in starter_aliases(norm_src) {
-        if map.get(&cand).is_some_and(|s| s.contains(&line)) {
+        if map.get(&cand).is_some_and(|s| s.get(&line).copied().unwrap_or(false)) {
             return true;
         }
     }
@@ -366,7 +446,7 @@ pub fn arm_function_breakpoints(lua: &Lua, func: &Function, source: &str) {
         let map = breakpoints_map().lock().unwrap_or_else(|e| e.into_inner());
         for cand in starter_aliases(&norm) {
             if let Some(set) = map.get(&cand) {
-                lines.extend(set.iter().copied());
+                lines.extend(set.iter().filter_map(|(&line, &en)| en.then_some(line)));
             }
         }
     }

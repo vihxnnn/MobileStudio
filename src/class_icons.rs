@@ -261,7 +261,40 @@ const TABLE: &[(&str, &str, Color32)] = &[
 ];
 
 /// The icon and colour for `class`: its own entry, else its family's.
+fn style_icon_color(c: Color32) -> Color32 {
+    match rustudio_core::rustudio_settings::icon_style() {
+        "classic" => {
+            let r = (c.r() as f32 * 0.85 + 28.0).min(255.0) as u8;
+            let g = (c.g() as f32 * 0.88 + 20.0).min(255.0) as u8;
+            let b = (c.b() as f32 * 0.92 + 12.0).min(255.0) as u8;
+            Color32::from_rgb(r, g, b)
+        }
+        "monochrome" => {
+            let luma = (0.299 * c.r() as f32 + 0.587 * c.g() as f32 + 0.114 * c.b() as f32)
+                .clamp(145.0, 225.0) as u8;
+            Color32::from_rgb(luma, luma, luma)
+        }
+        "pastel" => {
+            let r = ((c.r() as u16 + 245) / 2) as u8;
+            let g = ((c.g() as u16 + 245) / 2) as u8;
+            let b = ((c.b() as u16 + 245) / 2) as u8;
+            Color32::from_rgb(r, g, b)
+        }
+        "vibrant" => {
+            let avg = (c.r() as f32 + c.g() as f32 + c.b() as f32) / 3.0;
+            let boost = |v: u8| ((avg + (v as f32 - avg) * 1.45).clamp(20.0, 255.0)) as u8;
+            Color32::from_rgb(boost(c.r()), boost(c.g()), boost(c.b()))
+        }
+        _ => c,
+    }
+}
+
 pub fn icon_for(class: &str) -> (&'static str, Color32) {
+    let (icon, color) = icon_for_base(class);
+    (icon, style_icon_color(color))
+}
+
+fn icon_for_base(class: &str) -> (&'static str, Color32) {
     if let Some((_, i, c)) = TABLE.iter().find(|(k, _, _)| *k == class) {
         return (i, *c);
     }

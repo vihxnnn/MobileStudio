@@ -506,6 +506,131 @@ impl Editor {
                 let clip_r = self.mcp_resolve_anim_clip(a)?;
                 Ok(ToolResult::json(&self.mcp_anim_open_publish(clip_r, s(a, "title"))).into())
             }
+            "anim_list_attached_parts" => {
+                let rig_r = self.mcp_resolve_anim_rig(a)?;
+                Ok(ToolResult::json(&self.mcp_anim_list_attached_parts(rig_r)).into())
+            }
+            "anim_attach_part" => {
+                self.mcp_writable_extra()?;
+                let rig_r = self.mcp_resolve_anim_rig(a)?;
+                let source_ref = tree::resolve(&self.game.doc, req(a, "source")?)?;
+                let target_part = req(a, "target_part")?;
+                let joint_mode = match s(a, "joint_mode").unwrap_or("motor6d").to_ascii_lowercase().as_str() {
+                    "weld" | "weldconstraint" => crate::studio_panels::anim_editor::AttachJointMode::WeldConstraint,
+                    _ => crate::studio_panels::anim_editor::AttachJointMode::Motor6D,
+                };
+                let offset_mode = match s(a, "offset_mode").unwrap_or("snap").to_ascii_lowercase().as_str() {
+                    "keep" | "keep_current" | "keepcurrentoffset" => crate::studio_panels::anim_editor::AttachOffsetMode::KeepCurrentOffset,
+                    _ => crate::studio_panels::anim_editor::AttachOffsetMode::SnapToLimbGrip,
+                };
+                let reparent = flag(a, "reparent_into_rig", true);
+                let auto_weld = flag(a, "auto_weld_model", true);
+                Ok(ToolResult::json(&self.mcp_anim_attach_part(rig_r, source_ref, target_part, joint_mode, offset_mode, reparent, auto_weld)?).into())
+            }
+            "anim_detach_part" => {
+                self.mcp_writable_extra()?;
+                let rig_r = self.mcp_resolve_anim_rig(a)?;
+                let joint_spec = s(a, "joint");
+                let part_spec = s(a, "part");
+                let detach_all = flag(a, "all", false);
+                let reparent = flag(a, "reparent_to_workspace", true);
+                Ok(ToolResult::json(&self.mcp_anim_detach_part(rig_r, joint_spec, part_spec, detach_all, reparent)?).into())
+            }
+            "anim_list_parts" => {
+                let rig_r = s(a, "rig").and_then(|p| tree::resolve(&self.game.doc, p).ok());
+                Ok(ToolResult::json(&self.mcp_anim_list_parts(rig_r)).into())
+            }
+            "anim_add_part" => {
+                self.mcp_writable_extra()?;
+                let mut refs = Vec::new();
+                if let Some(p) = s(a, "part") {
+                    refs.push(tree::resolve(&self.game.doc, p)?);
+                }
+                if let Some(arr) = a.get("parts").and_then(|v| v.as_array()) {
+                    for item in arr {
+                        if let Some(p) = item.as_str() {
+                            refs.push(tree::resolve(&self.game.doc, p)?);
+                        }
+                    }
+                }
+                if refs.is_empty() {
+                    return Err("missing `part` or `parts`".into());
+                }
+                Ok(ToolResult::json(&self.mcp_anim_add_parts(&refs)).into())
+            }
+            "anim_remove_part" => {
+                self.mcp_writable_extra()?;
+                let remove_all = flag(a, "all", false);
+                let target = match s(a, "part") {
+                    Some(p) => Some(tree::resolve(&self.game.doc, p)?),
+                    None => None,
+                };
+                if !remove_all && target.is_none() {
+                    return Err("Provide `part` or `all`: true".into());
+                }
+                let restore = flag(a, "restore_rest", true);
+                let clear_kfs = flag(a, "clear_keyframes", false);
+                Ok(ToolResult::json(&self.mcp_anim_remove_parts(target, remove_all, restore, clear_kfs)).into())
+            }
+            "anim_set_part_keyframe" => {
+                self.mcp_writable_extra()?;
+                let target = tree::resolve(&self.game.doc, req(a, "part")?)?;
+                let t = self.mcp_anim_time_arg(a);
+                let size = vec3_arg(a, "size");
+                let transparency = num(a, "transparency").map(|v| v as f32);
+                let color = vec3_arg(a, "color");
+                let style = parse_easing_style(a.get("easing_style"));
+                let dir = parse_easing_direction(a.get("easing_direction"));
+                Ok(ToolResult::json(&self.mcp_anim_set_part_keyframe(target, t, size, transparency, color, style, dir)?).into())
+            }
+            "anim_delete_part_keyframe" => {
+                self.mcp_writable_extra()?;
+                let target = tree::resolve(&self.game.doc, req(a, "part")?)?;
+                let del_all = flag(a, "all", false);
+                let t = if del_all { None } else { Some(self.mcp_anim_time_arg(a)) };
+                Ok(ToolResult::json(&self.mcp_anim_delete_part_keyframe(target, t, del_all)).into())
+            }
+            "anim_save_part_tracks" => {
+                self.mcp_writable_extra()?;
+                let rig_r = self.mcp_resolve_anim_rig(a)?;
+                let clip_r = self.mcp_resolve_anim_clip(a)?;
+                Ok(ToolResult::json(&self.mcp_anim_save_part_tracks(rig_r, clip_r)).into())
+            }
+            "anim_configure" => {
+                if let Some(p) = s(a, "rig") {
+                    let rr = tree::resolve(&self.game.doc, p)?;
+                    self.mcp_anim_select(Some(rr), None);
+                }
+                if let Some(p) = s(a, "clip") {
+                    let cr = tree::resolve(&self.game.doc, p)?;
+                    self.mcp_anim_select(None, Some(cr));
+                }
+                let open = a.get("open").and_then(|v| v.as_bool());
+                let split_view = a.get("split_view").and_then(|v| v.as_bool());
+                let ik_mode = a.get("ik_mode").and_then(|v| v.as_bool());
+                let reverse = a.get("reverse").and_then(|v| v.as_bool());
+                let focus = flag(a, "focus_target", false);
+                let mut mute = Vec::new();
+                if let Some(j) = s(a, "mute_joint") { mute.push(j.to_string()); }
+                if let Some(arr) = a.get("mute_joints").and_then(|v| v.as_array()) {
+                    mute.extend(arr.iter().filter_map(|v| v.as_str().map(str::to_string)));
+                }
+                let mut unmute = Vec::new();
+                if let Some(j) = s(a, "unmute_joint") { unmute.push(j.to_string()); }
+                if let Some(arr) = a.get("unmute_joints").and_then(|v| v.as_array()) {
+                    unmute.extend(arr.iter().filter_map(|v| v.as_str().map(str::to_string)));
+                }
+                Ok(ToolResult::json(&self.mcp_anim_configure(open, split_view, ik_mode, reverse, &mute, &unmute, focus)).into())
+            }
+            "anim_history" => {
+                self.mcp_writable_extra()?;
+                let undo = match req(a, "action")?.to_ascii_lowercase().as_str() {
+                    "undo" => true,
+                    "redo" => false,
+                    other => return Err(format!("action must be `undo` or `redo`, got {other:?}")),
+                };
+                Ok(ToolResult::json(&self.mcp_anim_history(undo)).into())
+            }
 
             // ---- Cloud, Save/Publish/Push, Export/Import, Experience Settings & Events ----
             "save_to_roblox" => {

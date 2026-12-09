@@ -1,11 +1,19 @@
 import type { VercelRequest, VercelResponse } from "@vercel/node";
-import { getTunnel, setCorsHeaders, validateKey } from "../../lib/store";
+import {
+  type TunnelRecord,
+  getTunnel,
+  invalidateCachedTunnel,
+  setCorsHeaders,
+  validateKey,
+} from "../../lib/store";
 
 export const config = {
   api: {
     bodyParser: false,
   },
 };
+
+const UPSTREAM_TIMEOUT_MS = 55_000;
 
 async function readRawBody(req: VercelRequest): Promise<Buffer | undefined> {
   if (req.method === "GET" || req.method === "HEAD" || req.method === "OPTIONS") {
@@ -66,6 +74,39 @@ function buildUpstreamUrl(tunnelUrl: string, req: VercelRequest): string {
   return upstream.toString();
 }
 
+function buildUpstreamHeaders(req: VercelRequest, record: TunnelRecord): Headers {
+  const upstreamHeaders = new Headers();
+  upstreamHeaders.set("bypass-tunnel-reminder", "true");
+
+  const forwardHeaderNames = [
+    "content-type",
+    "accept",
+    "mcp-session-id",
+    "last-event-id",
+    "mcp-protocol-version",
+  ] as const;
+
+  for (const name of forwardHeaderNames) {
+    const val = getHeaderValue(req.headers[name]);
+    if (val) {
+      upstreamHeaders.set(name, val);
+    }
+  }
+
+  const incomingAuth = getHeaderValue(req.headers.authorization);
+  if (incomingAuth) {
+    upstreamHeaders.set("authorization", incomingAuth);
+  } else if (record.token) {
+    upstreamHeaders.set("authorization", `Bearer ${record.token}`);
+  }
+
+  return upstreamHeaders;
+}
+
+function isGatewayError(status: number): boolean {
+  return status === 502 || status === 503 || status === 504;
+}
+
 export default async function handler(
   req: VercelRequest,
   res: VercelResponse
@@ -110,7 +151,7 @@ export default async function handler(
   const rawBody = await readRawBody(req);
   const rpcId = extractJsonRpcId(rawBody);
 
-  let record;
+  let record: TunnelRecord | null;
   try {
     record = await getTunnel(keyCheck.key);
   } catch (err) {
@@ -139,49 +180,80 @@ export default async function handler(
     return;
   }
 
-  const upstreamHeaders = new Headers();
-  upstreamHeaders.set("bypass-tunnel-reminder", "true");
-
-  const forwardHeaderNames = [
-    "content-type",
-    "accept",
-    "mcp-session-id",
-    "last-event-id",
-    "mcp-protocol-version",
-  ] as const;
-
-  for (const name of forwardHeaderNames) {
-    const val = getHeaderValue(req.headers[name]);
-    if (val) {
-      upstreamHeaders.set(name, val);
-    }
-  }
-
-  const incomingAuth = getHeaderValue(req.headers.authorization);
-  if (incomingAuth) {
-    upstreamHeaders.set("authorization", incomingAuth);
-  } else if (record.token) {
-    upstreamHeaders.set("authorization", `Bearer ${record.token}`);
-  }
-
-  const targetUrl = buildUpstreamUrl(record.tunnelUrl, req);
   const controller = new AbortController();
-  const onClose = () => controller.abort();
-  req.on("close", onClose);
+  const timeoutHandle = setTimeout(() => controller.abort(), UPSTREAM_TIMEOUT_MS);
+  const onResClose = () => {
+    if (!res.writableEnded) {
+      controller.abort();
+    }
+  };
+  res.on("close", onResClose);
 
-  try {
-    const upstream = await fetch(targetUrl, {
+  const callUpstream = async (rec: TunnelRecord): Promise<Response> => {
+    const targetUrl = buildUpstreamUrl(rec.tunnelUrl, req);
+    return fetch(targetUrl, {
       method: req.method,
-      headers: upstreamHeaders,
+      headers: buildUpstreamHeaders(req, rec),
       body: rawBody,
       redirect: "follow",
       signal: controller.signal,
     });
+  };
+
+  try {
+    let upstream: Response | null = null;
+    let firstErr: unknown = null;
+    try {
+      upstream = await callUpstream(record);
+    } catch (err) {
+      firstErr = err;
+    }
+
+    // If the cached tunnel URL returned 502/503/504 or failed to connect, bypass the warm
+    // cache once and retry if Studio already registered a newer tunnel URL.
+    if ((!upstream || isGatewayError(upstream.status)) && !controller.signal.aborted) {
+      invalidateCachedTunnel(keyCheck.key);
+      const freshRecord = await getTunnel(keyCheck.key, { bypassCache: true }).catch(() => null);
+      if (
+        freshRecord &&
+        (freshRecord.tunnelUrl !== record.tunnelUrl || freshRecord.token !== record.token)
+      ) {
+        if (upstream?.body) {
+          upstream.body.cancel().catch(() => undefined);
+        }
+        record = freshRecord;
+        firstErr = null;
+        upstream = await callUpstream(record);
+      }
+    }
+
+    if (!upstream) {
+      throw firstErr instanceof Error ? firstErr : new Error("Upstream tunnel unreachable.");
+    }
+
+    // Never leak raw HTML 502/503/504 error pages from localtunnel to JSON-RPC MCP clients.
+    const upstreamContentType = upstream.headers.get("content-type")?.toLowerCase() ?? "";
+    if (isGatewayError(upstream.status) && !upstreamContentType.includes("application/json")) {
+      if (upstream.body) {
+        upstream.body.cancel().catch(() => undefined);
+      }
+      res.status(503).json({
+        jsonrpc: "2.0",
+        id: rpcId,
+        error: {
+          code: -32002,
+          message: `Rustudio tunnel returned HTTP ${upstream.status}. Keep Rustudio open and toggle MCP OFF/ON if it does not recover automatically.`,
+        },
+      });
+      return;
+    }
 
     const contentType = upstream.headers.get("content-type");
     const sessionId = upstream.headers.get("mcp-session-id");
     const protocolVersion = upstream.headers.get("mcp-protocol-version");
     const cacheControl = upstream.headers.get("cache-control");
+    const allow = upstream.headers.get("allow");
+    const wwwAuth = upstream.headers.get("www-authenticate");
 
     if (contentType) {
       res.setHeader("Content-Type", contentType);
@@ -191,6 +263,12 @@ export default async function handler(
     }
     if (protocolVersion) {
       res.setHeader("MCP-Protocol-Version", protocolVersion);
+    }
+    if (allow) {
+      res.setHeader("Allow", allow);
+    }
+    if (wwwAuth) {
+      res.setHeader("WWW-Authenticate", wwwAuth);
     }
 
     const isSse = contentType?.toLowerCase().includes("text/event-stream") ?? false;
@@ -237,6 +315,7 @@ export default async function handler(
       res.end();
     }
   } finally {
-    req.off("close", onClose);
+    clearTimeout(timeoutHandle);
+    res.off("close", onResClose);
   }
 }

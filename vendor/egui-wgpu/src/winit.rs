@@ -168,9 +168,14 @@ impl Painter {
             wgpu::PresentMode::Fifo
         } else if present_mode == wgpu::PresentMode::AutoNoVsync
             && !surface_state.present_modes.contains(&wgpu::PresentMode::Immediate)
-            && surface_state.present_modes.contains(&wgpu::PresentMode::Mailbox)
         {
-            wgpu::PresentMode::Mailbox
+            if surface_state.present_modes.contains(&wgpu::PresentMode::Mailbox) {
+                wgpu::PresentMode::Mailbox
+            } else if surface_state.present_modes.contains(&wgpu::PresentMode::FifoRelaxed) {
+                wgpu::PresentMode::FifoRelaxed
+            } else {
+                wgpu::PresentMode::Fifo
+            }
         } else {
             present_mode
         };
@@ -193,7 +198,7 @@ impl Painter {
             format: render_state.target_format,
             present_mode,
             alpha_mode: surface_state.alpha_mode,
-            view_formats: vec![render_state.target_format],
+            view_formats: vec![],
             ..match surface_state
                 .surface
                 .get_default_config(&render_state.adapter, width, height)
@@ -242,9 +247,6 @@ impl Painter {
             }
         };
         let current_size = window.inner_size();
-        if current_size.width == 0 || current_size.height == 0 {
-            return Ok(());
-        }
         let width = if current_size.width > 0 {
             current_size.width
         } else {
@@ -410,7 +412,7 @@ impl Painter {
                 height,
                 alpha_mode,
                 resizing,
-                needs_reconfigure: false,
+                needs_reconfigure: width == 0 || height == 0,
                 needs_recreate: false,
             },
         );
@@ -447,8 +449,12 @@ impl Painter {
         let width = width_in_pixels.get();
         let height = height_in_pixels.get();
 
-        let render_state = self.render_state.as_ref().unwrap();
-        let surface_state = self.surfaces.get_mut(&viewport_id).unwrap();
+        let Some(render_state) = self.render_state.as_ref() else {
+            return;
+        };
+        let Some(surface_state) = self.surfaces.get_mut(&viewport_id) else {
+            return;
+        };
 
         surface_state.width = width;
         surface_state.height = height;
@@ -624,9 +630,23 @@ impl Painter {
         let capture = !capture_data.is_empty();
         let mut vsync_sec = 0.0;
 
-        // If the previous frame produced `CurrentSurfaceTexture::Lost`, the action match
-        // below set `needs_recreate`. Recreate the surface now, before re-borrowing
-        // `self.render_state` / `self.surfaces` for the rest of the paint.
+        if !self.surfaces.contains_key(&viewport_id) && self.render_state.is_some() {
+            match self.instance.create_surface(Arc::clone(window)) {
+                Ok(surface) => {
+                    let size = window.inner_size();
+                    self.install_surface(surface, viewport_id, size.width, size.height, false);
+                }
+                Err(err) => {
+                    log::error!("Failed to create surface on paint for {viewport_id:?}: {err}");
+                    self.context.request_repaint_after_for(
+                        std::time::Duration::from_millis(50),
+                        viewport_id,
+                    );
+                    return vsync_sec;
+                }
+            }
+        }
+
         if self
             .surfaces
             .get(&viewport_id)
@@ -634,6 +654,8 @@ impl Painter {
             && let Err(err) = self.recreate_surface(viewport_id, window)
         {
             log::error!("Failed to recreate surface for {viewport_id:?}: {err}");
+            self.context
+                .request_repaint_after_for(std::time::Duration::from_millis(50), viewport_id);
             return vsync_sec;
         }
 
@@ -692,7 +714,15 @@ impl Painter {
             return vsync_sec;
         };
         if surface_state.width == 0 || surface_state.height == 0 {
-            return vsync_sec;
+            let size = window.inner_size();
+            if size.width > 0 && size.height > 0 {
+                surface_state.width = size.width;
+                surface_state.height = size.height;
+                surface_state.needs_reconfigure = true;
+            } else {
+                self.context.request_repaint_of(viewport_id);
+                return vsync_sec;
+            }
         }
 
         let mut encoder =
@@ -761,7 +791,27 @@ impl Painter {
                         surface_state.needs_recreate = true;
                         self.context.request_repaint_of(viewport_id);
                     }
-                    SurfaceErrorAction::SkipFrame => {}
+                    SurfaceErrorAction::SkipFrame => {
+                        match other {
+                            wgpu::CurrentSurfaceTexture::Timeout => {
+                                self.context.request_repaint_of(viewport_id);
+                            }
+                            wgpu::CurrentSurfaceTexture::Occluded => {
+                                self.context.request_repaint_after_for(
+                                    std::time::Duration::from_millis(50),
+                                    viewport_id,
+                                );
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                {
+                    let mut renderer = render_state.renderer.write();
+                    #[expect(clippy::iter_over_hash_type)]
+                    for id in textures_delta.free.drain() {
+                        renderer.free_texture(&id);
+                    }
                 }
                 return vsync_sec;
             }

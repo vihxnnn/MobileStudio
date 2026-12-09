@@ -414,8 +414,10 @@ impl Renderer {
                     entry_point: Some(if output_color_format.is_srgb() {
                         log::warn!("Detected a linear (sRGBA aware) framebuffer {output_color_format:?}. egui prefers Rgba8Unorm or Bgra8Unorm");
                         "fs_main_linear_framebuffer"
+                    } else if !options.dithering && !options.predictable_texture_filtering {
+                        "fs_main_gamma_fast"
                     } else {
-                        "fs_main_gamma_framebuffer" // this is what we prefer
+                        "fs_main_gamma_framebuffer"
                     }),
                     targets: &[Some(wgpu::ColorTargetState {
                         format: output_color_format,
@@ -501,6 +503,8 @@ impl Renderer {
         // Whether or not we need to reset the render pass because a paint callback has just
         // run.
         let mut needs_reset = true;
+        let mut last_tex: Option<epaint::TextureId> = None;
+        let mut last_scissor: Option<(u32, u32, u32, u32)> = None;
 
         let mut index_buffer_slices = self.index_buffer.slices.iter();
         let mut vertex_buffer_slices = self.vertex_buffer.slices.iter();
@@ -521,6 +525,13 @@ impl Renderer {
                 );
                 render_pass.set_pipeline(&self.pipeline);
                 render_pass.set_bind_group(0, &self.uniform_bind_group, &[]);
+                render_pass.set_index_buffer(
+                    self.index_buffer.buffer.slice(..),
+                    wgpu::IndexFormat::Uint32,
+                );
+                render_pass.set_vertex_buffer(0, self.vertex_buffer.buffer.slice(..));
+                last_tex = None;
+                last_scissor = None;
                 needs_reset = false;
             }
 
@@ -528,9 +539,7 @@ impl Renderer {
                 let rect = ScissorRect::new(clip_rect, pixels_per_point, size_in_pixels);
 
                 if rect.width == 0 || rect.height == 0 {
-                    // Skip rendering zero-sized clip areas.
                     if let Primitive::Mesh(_) = primitive {
-                        // If this is a mesh, we need to advance the index and vertex buffer iterators:
                         index_buffer_slices
                             .next()
                             .expect("You must call .update_buffers() before .render()");
@@ -541,7 +550,11 @@ impl Renderer {
                     continue;
                 }
 
-                render_pass.set_scissor_rect(rect.x, rect.y, rect.width, rect.height);
+                let sc = (rect.x, rect.y, rect.width, rect.height);
+                if last_scissor != Some(sc) {
+                    render_pass.set_scissor_rect(rect.x, rect.y, rect.width, rect.height);
+                    last_scissor = Some(sc);
+                }
             }
 
             match primitive {
@@ -554,20 +567,17 @@ impl Renderer {
                         .expect("You must call .update_buffers() before .render()");
 
                     if let Some(Texture { bind_group, .. }) = self.textures.get(&mesh.texture_id) {
-                        render_pass.set_bind_group(1, bind_group, &[]);
-                        render_pass.set_index_buffer(
-                            self.index_buffer.buffer.slice(
-                                index_buffer_slice.start as u64..index_buffer_slice.end as u64,
-                            ),
-                            wgpu::IndexFormat::Uint32,
+                        if last_tex != Some(mesh.texture_id) {
+                            render_pass.set_bind_group(1, bind_group, &[]);
+                            last_tex = Some(mesh.texture_id);
+                        }
+                        let first_index = (index_buffer_slice.start / core::mem::size_of::<u32>()) as u32;
+                        let base_vertex = (vertex_buffer_slice.start / core::mem::size_of::<epaint::Vertex>()) as i32;
+                        render_pass.draw_indexed(
+                            first_index..first_index + mesh.indices.len() as u32,
+                            base_vertex,
+                            0..1,
                         );
-                        render_pass.set_vertex_buffer(
-                            0,
-                            self.vertex_buffer.buffer.slice(
-                                vertex_buffer_slice.start as u64..vertex_buffer_slice.end as u64,
-                            ),
-                        );
-                        render_pass.draw_indexed(0..mesh.indices.len() as u32, 0, 0..1);
                     } else {
                         log::warn!("Missing texture: {:?}", mesh.texture_id);
                     }
@@ -815,16 +825,14 @@ impl Renderer {
 
         let (texture, origin, bind_group) = if let Some(pos) = image_delta.pos {
             // update the existing texture
-            let Texture {
-                texture,
+            let Some(Texture {
+                texture: Some(texture),
                 bind_group,
-                options,
-            } = self
-                .textures
-                .remove(&id)
-                .expect("Tried to update a texture that has not been allocated yet.");
-            let texture = texture.expect("Tried to update user texture.");
-            let options = options.expect("Tried to update user texture.");
+                options: Some(options),
+            }) = self.textures.remove(&id)
+            else {
+                return;
+            };
             let origin = wgpu::Origin3d {
                 x: pos[0] as u32,
                 y: pos[1] as u32,
@@ -1031,13 +1039,13 @@ impl Renderer {
     ) {
         profiling::function_scope!();
 
-        let Texture {
+        let Some(Texture {
             bind_group: user_texture_binding,
             ..
-        } = self
-            .textures
-            .get_mut(&id)
-            .expect("Tried to update a texture that has not been allocated yet.");
+        }) = self.textures.get_mut(&id)
+        else {
+            return;
+        };
 
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             compare: None,

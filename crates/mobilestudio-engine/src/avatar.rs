@@ -781,6 +781,11 @@ fn put_on_r15_head(
     head: Ref,
     look: &AvatarLook,
 ) -> bool {
+    let src_has_face_decal = pkg.get_by_ref(src).is_some_and(|i| {
+        i.children()
+            .iter()
+            .any(|c| pkg.get_by_ref(*c).is_some_and(|ch| ch.class == "Decal" && ch.name == "face"))
+    });
     put_on_r15_part(doc, pkg, src, head, look);
     let face_controls: Option<Ref> = pkg.get_by_ref(src).and_then(|i| {
         i.children()
@@ -788,8 +793,21 @@ fn put_on_r15_head(
             .copied()
             .find(|c| pkg.get_by_ref(*c).is_some_and(|i| i.class == "FaceControls"))
     });
-    // The head's own children that give way: the old FaceControls, and a
-    // face decal when the new head has its own face.
+    let has_surface_appearance = doc.dom.get_by_ref(head).is_some_and(|h| {
+        h.children()
+            .iter()
+            .any(|c| doc.dom.get_by_ref(*c).is_some_and(|i| i.class == "SurfaceAppearance"))
+    });
+    let has_head_texture = doc.dom.get_by_ref(head).is_some_and(|h| {
+        ["TextureID", "TextureContent"].iter().any(|k| match h.properties.get(&ustr(k)) {
+            Some(Variant::ContentId(c)) => !c.as_str().is_empty(),
+            Some(Variant::Content(c)) => c.as_uri().is_some_and(|u| !u.is_empty()),
+            Some(Variant::String(s)) => !s.is_empty(),
+            _ => false,
+        })
+    });
+    let suppress_classic_face = face_controls.is_some()
+        && (has_surface_appearance || has_head_texture || src_has_face_decal || look.face.is_none());
     let old: Vec<Ref> = doc
         .dom
         .get_by_ref(head)
@@ -799,7 +817,7 @@ fn put_on_r15_head(
         .filter(|c| {
             doc.dom.get_by_ref(*c).is_some_and(|i| {
                 i.class == "FaceControls"
-                    || (face_controls.is_some() && i.class == "Decal" && i.name == "face")
+                    || (suppress_classic_face && !src_has_face_decal && i.class == "Decal" && i.name == "face")
             })
         })
         .collect();
@@ -809,7 +827,7 @@ fn put_on_r15_head(
     if let Some(fc) = face_controls {
         pkg.transfer(fc, &mut doc.dom, head);
     }
-    face_controls.is_some()
+    suppress_classic_face
 }
 
 /// Swaps the character's body parts for the avatar's body part packages
@@ -1005,6 +1023,7 @@ fn put_on_r15_part(
         "TextureID",
         "TextureContent",
         "InitialSize",
+        "DoubleSided",
     ]
     .iter()
     .map(|k| (*k, s.properties.get(&ustr(k)).cloned()))
@@ -1079,6 +1098,39 @@ fn put_on_r15_part(
                     .unwrap_or_default()
                     .into_iter()
                     .filter(|c| doc.dom.get_by_ref(*c).is_some_and(|i| i.class == "WrapTarget"))
+                    .collect();
+                for o in old {
+                    doc.dom.destroy(o);
+                }
+                pkg.transfer(k, &mut doc.dom, dst);
+            }
+            "SurfaceAppearance" => {
+                let old: Vec<Ref> = doc
+                    .dom
+                    .get_by_ref(dst)
+                    .map(|i| i.children().to_vec())
+                    .unwrap_or_default()
+                    .into_iter()
+                    .filter(|c| doc.dom.get_by_ref(*c).is_some_and(|i| i.class == "SurfaceAppearance"))
+                    .collect();
+                for o in old {
+                    doc.dom.destroy(o);
+                }
+                pkg.transfer(k, &mut doc.dom, dst);
+            }
+            "Decal" => {
+                let decal_name = ki.name.clone();
+                let old: Vec<Ref> = doc
+                    .dom
+                    .get_by_ref(dst)
+                    .map(|i| i.children().to_vec())
+                    .unwrap_or_default()
+                    .into_iter()
+                    .filter(|c| {
+                        doc.dom
+                            .get_by_ref(*c)
+                            .is_some_and(|i| i.class == "Decal" && i.name == decal_name)
+                    })
                     .collect();
                 for o in old {
                     doc.dom.destroy(o);

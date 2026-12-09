@@ -1307,7 +1307,7 @@ impl Editor {
             let drag_rects = slot.gui.direct_drag_rects(rect);
             if !drag_rects.is_empty() {
                 ctx.data_mut(|d| {
-                    d.get_temp_mut_or_default::<Vec<egui::Rect>>(egui::Id::new("egui_dock_separator_rects"))
+                    d.get_temp_mut_or_default::<Vec<egui::Rect>>(egui::Id::new("rustudio_plugin_direct_drag_rects"))
                         .extend(drag_rects);
                 });
             }
@@ -1430,7 +1430,8 @@ impl Editor {
         let active_plugin = self.plugins.active_plugin().is_some();
         if let Some(p) = pointer {
             let ray = self.game.cam.ray(rect, p);
-            let xy_rel = [p.x - rect.min.x, p.y - rect.min.y];
+            let core_scale = self.plugin_ui.core.core_scale();
+            let xy_rel = [(p.x - rect.min.x) / core_scale, (p.y - rect.min.y) / core_scale];
             let camera_orbiting = !allow_input
                 || self.game.look_grab.is_some()
                 || self.game.touch.mode() == Some(rustudio_engine::touch_input::Mode::Look);

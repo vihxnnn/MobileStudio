@@ -355,8 +355,17 @@ pub fn fitted(doc: &Document, model: Ref) -> Lookup {
         layers
             .iter()
             .map(|l| format!(
-                "{:?}:{}:{}:{}:{}:{}:{:?}",
-                l.handle, l.mesh, l.inner, l.outer, l.order, l.puffiness, l.auto_skin
+                "{:?}:{}:{}:{}:{}:{}:{:?}:{:.3},{:.3},{:.3}",
+                l.handle,
+                l.mesh,
+                l.inner,
+                l.outer,
+                l.order,
+                l.puffiness,
+                l.auto_skin,
+                l.outer_origin.pos.x,
+                l.outer_origin.pos.y,
+                l.outer_origin.pos.z
             ))
             .collect::<Vec<_>>()
             .join(",")

@@ -320,8 +320,20 @@ struct JointDragState {
     rig_r: Ref,
     motor: Ref,
     part1_name: String,
+    pivot_rot: Mat3,
     start_transform: Xform,
     current_transform: Xform,
+    /// For standalone animated BasePart (`is_part`) drags: `(rest_xf, start_world_xf)`.
+    part_frames: Option<(Xform, Xform)>,
+}
+
+#[derive(Debug, Clone)]
+struct AttachmentDragState {
+    att_r: Ref,
+    parent_xf: Xform,
+    start_local: Xform,
+    start_world: Xform,
+    current_local: Xform,
 }
 
 #[derive(Debug, Clone)]
@@ -351,6 +363,8 @@ pub struct GizmoDrag {
     last_good: f32,
     /// Active Animation Editor joint-space drag (updates Motor6D.Transform + live FK).
     joint_drag: Option<JointDragState>,
+    /// Active Attachment gizmo drag (updates Attachment.CFrame + live Accessory sync).
+    attachment_drag: Option<AttachmentDragState>,
 }
 
 pub fn fly_boost_at(held: f32) -> f32 {
@@ -595,6 +609,13 @@ impl Editor {
     /// When the Animation Editor is open with an active rig, clicking a limb part of that rig
     /// selects the individual limb directly so it can be posed/animated with 3D gizmos.
     fn selection_target(&self, r: Ref) -> Ref {
+        if self.ui.anim.accessory_open {
+            if let Some(parent) = self.game.doc.dom.get_by_ref(r).map(|i| i.parent()) {
+                if parent.is_some() && self.game.doc.class_of(parent).as_deref() == Some("Accessory") {
+                    return r;
+                }
+            }
+        }
         if self.ui.anim.anim_open {
             if self.is_active_rig_part(r) {
                 return r;
@@ -633,9 +654,40 @@ impl Editor {
         target
     }
 
+    fn selected_single_attachment(&self) -> Option<(Ref, Xform, Xform)> {
+        if self.game.doc.selection.len() != 1 {
+            return None;
+        }
+        let att_r = self.game.doc.selection[0];
+        if self.game.doc.class_of(att_r).as_deref() != Some("Attachment") {
+            return None;
+        }
+        let parent_r = self.game.doc.dom.get_by_ref(att_r)?.parent();
+        let parent_xf = self.game.scene.get(parent_r)?.xf;
+        let local_xf = match self.game.doc.prop(att_r, "CFrame") {
+            Some(Variant::CFrame(cf)) => Xform::from_cframe(&cf),
+            _ => Xform {
+                pos: Vec3::ZERO,
+                rot: Mat3::IDENTITY,
+            },
+        };
+        Some((att_r, parent_xf, local_xf))
+    }
+
     fn gizmo_frame(&self) -> Option<(Vec3, Mat3, Vec3)> {
         let parts = self.selected_parts();
         if parts.is_empty() {
+            if matches!(self.tool, Tool::Move | Tool::Rotate | Tool::Transform) {
+                if let Some((_, parent_xf, local_xf)) = self.selected_single_attachment() {
+                    let world = rustudio_core::math::cf_mul(&parent_xf, &local_xf);
+                    let rot = if self.game.local_space {
+                        world.rot
+                    } else {
+                        Mat3::IDENTITY
+                    };
+                    return Some((world.pos, rot, Vec3::splat(0.35)));
+                }
+            }
             return None;
         }
         if self.ui.anim.anim_open
@@ -649,7 +701,8 @@ impl Editor {
                     .get(parts[0])
                     .map(|sp| sp.size * 0.5)
                     .unwrap_or(Vec3::splat(0.5));
-                return Some((pivot_pos, pivot_rot, half));
+                let axes = if self.game.local_space { pivot_rot } else { Mat3::IDENTITY };
+                return Some((pivot_pos, axes, half));
             }
         }
         if self.game.doc.selection.len() == 1 {
@@ -719,6 +772,9 @@ impl Editor {
             return out;
         };
         let bounds = self.selection_bounds();
+        if tool == Tool::Scale && bounds.is_none() && self.selected_single_attachment().is_some() {
+            return out;
+        }
         // Scale handles always sit on the selection bounding-box faces (never floating on an offset pivot).
         if tool == Tool::Scale {
             if let Some((mn, mx)) = bounds {
@@ -916,14 +972,34 @@ impl Editor {
             && matches!(handle.tool, Tool::Rotate | Tool::Move)
             && parts.len() == 1
         {
+            let pivot_rot = self
+                .active_rig_joint_pivot(parts[0].0)
+                .map(|(_, r)| r)
+                .unwrap_or(axes);
             self.begin_rig_joint_drag(parts[0].0)
-                .map(|(rig_r, motor, _part1, part1_name, start_transform)| JointDragState {
+                .map(|(rig_r, motor, _part1, part1_name, start_transform, part_frames)| JointDragState {
                     rig_r,
                     motor,
                     part1_name,
+                    pivot_rot,
                     start_transform,
                     current_transform: start_transform,
+                    part_frames,
                 })
+        } else {
+            None
+        };
+        let attachment_drag = if parts.is_empty() && matches!(handle.tool, Tool::Move | Tool::Rotate) {
+            self.selected_single_attachment().map(|(att_r, parent_xf, start_local)| {
+                let start_world = rustudio_core::math::cf_mul(&parent_xf, &start_local);
+                AttachmentDragState {
+                    att_r,
+                    parent_xf,
+                    start_local,
+                    start_world,
+                    current_local: start_local,
+                }
+            })
         } else {
             None
         };
@@ -992,6 +1068,7 @@ impl Editor {
             amount: 0.0,
             last_good: 0.0,
             joint_drag,
+            attachment_drag,
         });
     }
 
@@ -1036,34 +1113,78 @@ impl Editor {
         };
         drag.amount = wanted;
         if let Some(jd) = drag.joint_drag.clone() {
-            let e_axis = if h.tool == Tool::Rotate {
-                (drag.axes.transpose() * drag.world_axis).normalize_or(Vec3::Z)
-            } else {
-                match h.axis {
-                    0 => Vec3::X,
-                    1 => Vec3::Y,
-                    _ => Vec3::Z,
-                }
-            };
-            let new_xf = match h.tool {
-                Tool::Rotate => {
-                    let r_local = Mat3::from_axis_angle(e_axis, wanted.to_radians());
-                    Xform {
-                        pos: r_local * jd.start_transform.pos,
-                        rot: r_local * jd.start_transform.rot,
+            let new_xf = if let Some((rest_xf, start_world)) = jd.part_frames {
+                let new_world = match h.tool {
+                    Tool::Rotate => {
+                        let r_world = Mat3::from_axis_angle(drag.world_axis, wanted.to_radians());
+                        Xform {
+                            pos: drag.origin + r_world * (start_world.pos - drag.origin),
+                            rot: r_world * start_world.rot,
+                        }
                     }
+                    Tool::Move => Xform {
+                        pos: start_world.pos + drag.world_axis * (h.sign * wanted),
+                        rot: start_world.rot,
+                    },
+                    _ => start_world,
+                };
+                rustudio_engine::ltypes::cf_mul(
+                    &rustudio_engine::ltypes::cf_inv(&rest_xf),
+                    &new_world,
+                )
+            } else {
+                let e_axis = (jd.pivot_rot.transpose() * drag.world_axis).normalize_or(Vec3::Z);
+                match h.tool {
+                    Tool::Rotate => {
+                        let r_local = Mat3::from_axis_angle(e_axis, wanted.to_radians());
+                        Xform {
+                            pos: jd.start_transform.pos,
+                            rot: r_local * jd.start_transform.rot,
+                        }
+                    }
+                    Tool::Move => Xform {
+                        pos: jd.start_transform.pos + e_axis * (h.sign * wanted),
+                        rot: jd.start_transform.rot,
+                    },
+                    _ => jd.start_transform,
                 }
-                Tool::Move => Xform {
-                    pos: jd.start_transform.pos + e_axis * (h.sign * wanted),
-                    rot: jd.start_transform.rot,
-                },
-                _ => jd.start_transform,
             };
             drag.last_good = wanted;
             if let Some(jd_mut) = drag.joint_drag.as_mut() {
                 jd_mut.current_transform = new_xf;
             }
             self.apply_live_joint_transform(jd.rig_r, jd.motor, new_xf);
+            return;
+        }
+        if let Some(ad) = drag.attachment_drag.clone() {
+            let new_world = match h.tool {
+                Tool::Rotate => {
+                    let r_world = Mat3::from_axis_angle(drag.world_axis, wanted.to_radians());
+                    Xform {
+                        pos: drag.origin + r_world * (ad.start_world.pos - drag.origin),
+                        rot: r_world * ad.start_world.rot,
+                    }
+                }
+                Tool::Move => Xform {
+                    pos: ad.start_world.pos + drag.world_axis * (h.sign * wanted),
+                    rot: ad.start_world.rot,
+                },
+                _ => ad.start_world,
+            };
+            let new_local = rustudio_core::math::cf_mul(
+                &rustudio_core::math::cf_inv(&ad.parent_xf),
+                &new_world,
+            );
+            drag.last_good = wanted;
+            if let Some(ad_mut) = drag.attachment_drag.as_mut() {
+                ad_mut.current_local = new_local;
+            }
+            self.game.doc.set_prop_live(
+                ad.att_r,
+                ustr("CFrame"),
+                Variant::CFrame(new_local.to_cframe()),
+            );
+            self.sync_accessory_from_attachment_live(ad.att_r);
             return;
         }
         let drag = drag.clone();
@@ -1097,6 +1218,7 @@ impl Editor {
                     .set_prop_live(r, ustr("Size"), Variant::Vector3(rustudio_core::math::rv3(size)));
             }
         }
+        self.sync_accessory_from_handle_live(&part_refs);
     }
 
     pub(crate) fn duplicate_handle_drag(&mut self, map: &std::collections::HashMap<Ref, Ref>) {
@@ -1119,6 +1241,22 @@ impl Editor {
         if let Some(jd) = drag.joint_drag {
             if drag.amount.abs() > 1e-5 {
                 self.commit_joint_pose_edit(jd.rig_r, &jd.part1_name, jd.current_transform);
+            }
+            if let Some(rend) = self.game.renderer.as_mut() {
+                rend.invalidate_shadows();
+            }
+            self.game.lighting.refresh_lightgrid_now();
+            return;
+        }
+        if let Some(ad) = drag.attachment_drag {
+            if drag.amount.abs() > 1e-5 {
+                let old_cf = Some(Variant::CFrame(ad.start_local.to_cframe()));
+                let new_cf = Variant::CFrame(ad.current_local.to_cframe());
+                self.game.doc.record_props(
+                    "Edit Attachment",
+                    vec![(ad.att_r, ustr("CFrame"), old_cf, new_cf)],
+                );
+                self.sync_accessory_from_attachment_live(ad.att_r);
             }
             if let Some(rend) = self.game.renderer.as_mut() {
                 rend.invalidate_shadows();
@@ -1162,6 +1300,7 @@ impl Editor {
         changes.extend(crate::part_drag::pivot_changes(&self.game.doc, drag.undo_pivots.as_ref().unwrap_or(&drag.pivots)));
         let moved_parts: Vec<Ref> = drag.parts.iter().map(|(r, _, _)| *r).collect();
         self.game.doc.record_props(label, changes);
+        self.sync_accessory_from_handle_live(&moved_parts);
         if matches!(drag.handle.tool, Tool::Rotate | Tool::Move | Tool::Transform | Tool::Scale) {
             self.capture_3d_pose_for_parts(&moved_parts);
         }
@@ -1443,9 +1582,80 @@ impl Editor {
     fn is_on_viewport_overlay(&self, ctx: &egui::Context, p: Pos2) -> bool {
         self.mobile_window_rects.iter().any(|r| r.contains(p))
             || self.ui.collapsed_toolbar_rects.iter().any(|r| r.contains(p))
+            || self.ui.multi_client_bar_rect.is_some_and(|r| r.contains(p))
             || self.game.touch.zones.virtual_mouse_pad.is_some_and(|r| r.contains(p))
             || self.game.touch.zones.virtual_mouse_pill.is_some_and(|r| r.contains(p))
             || ctx.layer_id_at(p).is_some_and(|l| l.order != egui::Order::Background)
+    }
+
+    fn joystick_touch_blocked(
+        &mut self,
+        ctx: &egui::Context,
+        rect: Rect,
+        tid: egui::TouchId,
+        pos: Pos2,
+        modal_open: bool,
+        context_menu_open: bool,
+    ) -> bool {
+        if modal_open || context_menu_open || gui_drag_active() || self.drag.is_some() {
+            return true;
+        }
+        if self.game.touch.is_ui_touch(tid)
+            || self.is_on_viewport_overlay(ctx, pos)
+            || self.mobile_window_rects.iter().any(|r| r.contains(pos))
+            || self.mobile_drag_rects.iter().any(|r| r.contains(pos))
+            || self.plugin_widget_rects().iter().any(|(_, r)| r.contains(pos))
+        {
+            return true;
+        }
+        if self.ui.show_gui {
+            if self.gui_overlay_handle_at(rect, pos).is_some() {
+                return true;
+            }
+            let precise = gui_precise_pointer();
+            if self
+                .selected_gui_objects_oriented(rect)
+                .iter()
+                .any(|(_, ob)| gui_direct_drag_rect(*ob, rect, precise).contains(pos))
+            {
+                return true;
+            }
+            if self.plugin_ui.core_object_at(pos).is_some()
+                || self.plugin_ui.core_pointer_over_interactive_or_opaque(pos)
+            {
+                return true;
+            }
+        }
+        if !self.plugins.is_idle() && self.plugin_touch_hits_adornment_cached(rect, pos) {
+            return true;
+        }
+        rustudio_engine::gui::share().adorn_hot || {
+            let _ch = rustudio_engine::gui::share_channel(1);
+            rustudio_engine::gui::share().adorn_hot
+        }
+    }
+
+    fn has_core_world_gui_roots(&self) -> bool {
+        if self.game.is_playing() || !self.ui.show_gui {
+            return false;
+        }
+        let Some(core_gui) = self.game.doc.find_child(self.game.doc.dom.root_ref(), "CoreGui") else {
+            return false;
+        };
+        let mut stack = vec![core_gui];
+        while let Some(r) = stack.pop() {
+            if let Some(inst) = self.game.doc.dom.get_by_ref(r) {
+                if matches!(inst.class.as_str(), "BillboardGui" | "SurfaceGui") {
+                    let enabled = !matches!(self.game.doc.prop(r, "Enabled"), Some(Variant::Bool(false)));
+                    let always_on_top = matches!(self.game.doc.prop(r, "AlwaysOnTop"), Some(Variant::Bool(true)));
+                    if enabled && !always_on_top {
+                        return true;
+                    }
+                }
+                stack.extend_from_slice(inst.children());
+            }
+        }
+        false
     }
 
     pub fn viewport_ui(&mut self, ui: &mut egui::Ui) {
@@ -1575,20 +1785,28 @@ impl Editor {
         // Editor virtual joystick (left side) & right-side touch camera rotation (Edit mode only).
         self.joystick_config.enabled = rustudio_core::rustudio_settings::joystick_enabled();
         let joystick_cfg = self.joystick_config;
-        let show_joystick = !driving && joystick_cfg.enabled && !rustudio_engine::touch_input::kbm_active();
+        let anim_split_active = self.ui.anim.anim_open && self.ui.anim.split_view;
+        let editing_gui = gui_drag_active() || self.is_editing_2d_gui();
+        let show_joystick = !driving && !anim_split_active && !editing_gui && joystick_cfg.enabled && !rustudio_engine::touch_input::kbm_active();
         if self.editor_joystick.update_fade(show_joystick, dt) {
             ctx.request_repaint();
         }
         let joystick_zone = show_joystick.then(|| crate::editor_joystick::joystick_rect(rect, &joystick_cfg));
-        if driving || over_selector || modal_open {
+        let camera_joystick_zone = (show_joystick && joystick_cfg.camera_joystick_enabled)
+            .then(|| crate::editor_joystick::camera_joystick_rect(rect, &joystick_cfg))
+            .filter(|r| r.is_positive());
+        if driving || editing_gui || over_selector || modal_open || self.editor_joystick.show_customizer {
             self.editor_joystick.reset();
             self.touch_look.reset();
         } else {
-            // Safety guard: if Android lifted/cancelled the joystick finger outside our event
-            // stream, immediately reset so the knob can never get stuck or snapped.
             if let Some(active_id) = self.editor_joystick.active_touch() {
                 if !self.game.touch.is_touch_active(active_id) {
-                    self.editor_joystick.reset();
+                    self.editor_joystick.reset_move();
+                }
+            }
+            if let Some(cam_id) = self.editor_joystick.camera_active_touch() {
+                if !self.game.touch.is_touch_active(cam_id) {
+                    self.editor_joystick.reset_camera();
                 }
             }
             let touch_events: Vec<(egui::TouchId, egui::TouchPhase, Pos2)> = ctx.input(|i| {
@@ -1602,12 +1820,17 @@ impl Editor {
             });
             if show_joystick {
                 for (tid, phase, pos) in touch_events {
-                    // Always deliver Move/End/Cancel to the finger that ALREADY owns the joystick,
-                    // even if the thumb drifted onto a side/bottom panel or floating window.
-                    // Never skip joystick touches for ScreenGui elements or resize handles beneath it.
-                    let owns_joy = self.editor_joystick.active_touch() == Some(tid);
-                    let on_core_gui = self.ui.show_gui && self.plugin_ui.core_object_at(pos).is_some();
-                    if !owns_joy && (self.game.touch.is_ui_touch(tid) || self.is_on_viewport_overlay(&ctx, pos) || on_core_gui) {
+                    let owns_joy = self.editor_joystick.owns_touch(tid);
+                    if !owns_joy
+                        && self.joystick_touch_blocked(
+                            &ctx,
+                            rect,
+                            tid,
+                            pos,
+                            modal_open,
+                            context_menu_open,
+                        )
+                    {
                         continue;
                     }
                     let _ = self.editor_joystick.handle_touch(tid, phase, pos, rect, driving, &joystick_cfg);
@@ -1634,8 +1857,17 @@ impl Editor {
             ) {
                 ctx.request_repaint();
             }
+            if self.editor_joystick.apply_camera_joystick(
+                &mut self.game.cam,
+                dt,
+                driving,
+                &joystick_cfg,
+            ) {
+                ctx.request_repaint();
+            }
         }
         let joystick_or_look_busy = self.editor_joystick.is_active()
+            || self.editor_joystick.show_customizer
             || self.touch_look.is_rotating()
             || self.touch_look.take_consumed_tap();
 
@@ -1870,10 +2102,14 @@ impl Editor {
             let mut ui = Vec::with_capacity(
                 (if game { 8 } else { 0 })
                     + usize::from(joystick_zone.is_some())
+                    + usize::from(camera_joystick_zone.is_some())
                     + if driving { self.mobile_window_rects.len() } else { self.ui.collapsed_toolbar_rects.len() },
             );
             if let Some(jr) = joystick_zone {
                 ui.push(jr);
+            }
+            if let Some(cjr) = camera_joystick_zone {
+                ui.push(cjr);
             }
             ui.extend_from_slice(&self.mobile_window_rects);
             if !driving {
@@ -2004,10 +2240,16 @@ impl Editor {
             .as_ref()
             .is_some_and(|p| p.mode == rustudio_engine::runtime::RunMode::Play);
 
-        let pointer_on_joystick = pointer.is_some_and(|p| joystick_zone.is_some_and(|jr| jr.contains(p)));
+        let pointer_on_joystick = pointer.is_some_and(|p| {
+            joystick_zone.is_some_and(|jr| jr.contains(p))
+                || camera_joystick_zone.is_some_and(|cjr| cjr.contains(p))
+        });
         let press_started_on_joystick = ctx
             .input(|i| i.pointer.press_origin())
-            .is_some_and(|orig| joystick_zone.is_some_and(|jr| jr.contains(orig)));
+            .is_some_and(|orig| {
+                joystick_zone.is_some_and(|jr| jr.contains(orig))
+                    || camera_joystick_zone.is_some_and(|cjr| cjr.contains(orig))
+            });
         let sep_dragged = ctx.data(|d| d.get_temp::<bool>(egui::Id::new("egui_dock_separator_dragged")).unwrap_or(false));
         let pointer_on_mobile_win = pointer.is_some_and(|p| self.mobile_window_rects.iter().any(|r| r.contains(p)));
         let pointer_on_overlay = pointer.is_some_and(|p| self.is_on_viewport_overlay(&ctx, p));
@@ -2067,7 +2309,7 @@ impl Editor {
         if self.game.renderer.as_ref().is_none_or(|r| r.caps().backend == egui_wgpu::wgpu::Backend::Vulkan) {
             crate::arm_3d_renderer_probe();
         }
-        let has_extra_batches = !self.plugin_ui.core_world_batches().is_empty();
+        let has_extra_batches = !self.plugin_ui.core_world_batches().is_empty() || self.has_core_world_gui_roots();
         ctx.data_mut(|d| d.insert_temp(egui::Id::new("rustudio_has_extra_world_batches"), has_extra_batches));
         self.game.draw_world(&ctx, &painter, rect, lines, &overlay, self.harness.run.started);
         if self.game.viewport_drawn {
@@ -2341,6 +2583,9 @@ impl Editor {
         if !self.clean_view {
             let _s = rustudio_core::bench::scope("vp_selection_outline");
             self.draw_selection(&painter, rect);
+            if !self.game.is_playing() {
+                self.draw_light_gizmos(&painter, rect);
+            }
         }
         // Studio's hover outline (DraggerService.HoverThickness); none while
         // dragging (only the Ready state renders hover).
@@ -2460,6 +2705,31 @@ impl Editor {
                 painter.circle_filled(c, 2.5, pal.text_on_accent);
             }
         }
+        if self.ui.anim.accessory_open && !self.clean_view {
+            if let Some((att_pos, att_label)) = self.active_accessory_attachment_world_pos() {
+                if let Some(pt) = self.game.cam.project(rect, att_pos) {
+                    let gold = Color32::from_rgb(255, 210, 64);
+                    let r = 6.0;
+                    painter.add(egui::Shape::convex_polygon(
+                        vec![
+                            pt + Vec2::new(0.0, -r),
+                            pt + Vec2::new(r, 0.0),
+                            pt + Vec2::new(0.0, r),
+                            pt + Vec2::new(-r, 0.0),
+                        ],
+                        Color32::from_rgba_unmultiplied(255, 210, 64, 180),
+                        Stroke::new(1.5, gold),
+                    ));
+                    painter.text(
+                        pt + Vec2::new(9.0, -8.0),
+                        egui::Align2::LEFT_CENTER,
+                        att_label,
+                        egui::FontId::proportional(11.0),
+                        gold,
+                    );
+                }
+            }
+        }
         let marquee_end = ui
             .ctx()
             .input(|i| i.pointer.interact_pos())
@@ -2487,9 +2757,11 @@ impl Editor {
             let _s = rustudio_core::bench::scope("vp_view_selector");
             self.draw_viewport_hud(ui, rect);
             self.draw_gui_selection_overlay(&painter, rect);
-            self.draw_gui_quick_actions_bar(ui, rect);
+            if !anim_split_active {
+                self.draw_gui_quick_actions_bar(ui, rect);
+            }
             self.draw_drag_hotkeys(&painter, rect);
-            if self.ui.ribbon_collapsed {
+            if self.ui.ribbon_collapsed && !anim_split_active {
                 let toolbar_rects = self.collapsed_viewport_toolbar(&ctx, rect, joystick_zone, native_view_selector);
                 self.game.touch.zones.ui.extend_from_slice(&toolbar_rects);
                 self.ui.collapsed_toolbar_rects = toolbar_rects;
@@ -2503,6 +2775,11 @@ impl Editor {
         // overlay, and drag hotkeys so StarterGui elements never paint over it.
         if !self.clean_view {
             self.editor_joystick.draw(&painter, rect, driving, &joystick_cfg);
+            if show_joystick && !driving {
+                let customizer_rects =
+                    self.editor_joystick.draw_customizer(&ctx, rect, &mut self.joystick_config);
+                self.game.touch.zones.ui.extend_from_slice(&customizer_rects);
+            }
         }
         // A Toolbox card dragged here: preview and drop (src/toolbox/glue.rs).
         if !self.game.is_playing()
@@ -2512,11 +2789,224 @@ impl Editor {
         {
             self.toolbox_viewport_drop(ui, rect, &resp);
         }
+        // Multi-Client Split View selector bar over the viewport during Local Server / Play.
+        if self.game.is_playing() && !self.clean_view {
+            self.draw_multi_client_split_bar(&ctx, rect);
+        } else {
+            self.ui.multi_client_bar_rect = None;
+        }
         // A game put back here from a filled screen (app.rs play_full_button):
         // the button that fills the screen with it again.
         if self.game.is_playing() && self.ui.play_full && self.play_full_exit && !self.clean_view && self.play_full_button(ui, false) {
             self.play_full_exit = false;
             ctx.request_repaint();
+        }
+    }
+
+    /// Floating Multi-Client Split View / viewport focus selector bar for Local Server sessions.
+    /// Allows one-tap switching between Server View and Client 1..N (row or 2-column grid)
+    /// plus spawning additional local clients without duplicating full 3D render targets.
+    fn draw_multi_client_split_bar(&mut self, ctx: &egui::Context, rect: Rect) {
+        use rustudio_player::PlayViewTarget;
+        let is_play = self
+            .game
+            .play
+            .as_ref()
+            .is_some_and(|p| p.mode == rustudio_engine::runtime::RunMode::Play);
+        if !is_play || !self.ui.multi_client_split_view || rect.width() < 220.0 {
+            self.ui.multi_client_bar_rect = None;
+            return;
+        }
+
+        let pal = crate::studio_ui::theme::current();
+        let active_target = self
+            .game
+            .pending_play_view_target()
+            .or_else(|| self.game.play_view_target())
+            .unwrap_or(PlayViewTarget::Client(0));
+        let client_count = self.game.play_client_count().max(1);
+        let can_add = self.game.can_add_play_client();
+        let grid_layout = self.ui.multi_client_grid_layout;
+        let compact = rect.width() < 520.0 || cfg!(target_os = "android");
+        let tile_w = if compact { 88.0_f32 } else { 112.0_f32 };
+        let tile_h = if compact { 36.0_f32 } else { 40.0_f32 };
+
+        let mut targets: Vec<PlayViewTarget> = Vec::with_capacity(1 + client_count);
+        targets.push(PlayViewTarget::Server);
+        for idx in 0..client_count {
+            targets.push(PlayViewTarget::Client(idx));
+        }
+
+        let cols = if grid_layout { 2 } else { targets.len() };
+        let est_w = (cols as f32) * (tile_w + 6.0) + 16.0;
+        let bar_w = self
+            .ui
+            .multi_client_bar_rect
+            .map(|r| r.width())
+            .unwrap_or(est_w)
+            .min((rect.width() - 16.0).max(180.0));
+        let x = (rect.center().x - bar_w * 0.5)
+            .clamp(rect.min.x + 8.0, (rect.max.x - bar_w - 8.0).max(rect.min.x + 8.0));
+        let top_offset = if self.ui.play_full && !self.play_full_exit {
+            mech::GUI_TOP_INSET + 6.0
+        } else {
+            8.0
+        };
+        let y = rect.min.y + top_offset;
+
+        let mut picked_target: Option<PlayViewTarget> = None;
+        let mut add_clicked = false;
+        let mut toggle_grid = false;
+        let mut close_clicked = false;
+
+        let draw_tile = |ui: &mut egui::Ui, target: PlayViewTarget, selected: bool| -> egui::Response {
+            let (rect_t, resp) = ui.allocate_exact_size(Vec2::new(tile_w, tile_h), Sense::click());
+            let bg = if selected {
+                pal.accent_soft
+            } else if resp.hovered() {
+                pal.card_hover
+            } else {
+                pal.card
+            };
+            let border = if selected { pal.accent } else { pal.border };
+            let border_w = if selected { 1.5 } else { 1.0 };
+            let p = ui.painter();
+            p.rect_filled(rect_t, 6.0, bg);
+            p.rect_stroke(rect_t, 6.0, Stroke::new(border_w, border), egui::StrokeKind::Inside);
+
+            let dot_col = match target {
+                PlayViewTarget::Server => {
+                    if selected { pal.accent } else { pal.text_dim }
+                }
+                PlayViewTarget::Client(_) => {
+                    if selected { pal.accent } else { pal.success }
+                }
+            };
+            let dot_pos = Pos2::new(rect_t.min.x + 10.0, rect_t.min.y + 12.0);
+            p.circle_filled(dot_pos, 3.5, dot_col);
+
+            let title = match target {
+                PlayViewTarget::Server => "Server".to_string(),
+                PlayViewTarget::Client(i) => format!("Client {}", i + 1),
+            };
+            let subtitle = match target {
+                PlayViewTarget::Server => {
+                    if selected { "Inspecting" } else { "Server view" }
+                }
+                PlayViewTarget::Client(_) => {
+                    if selected { "Controlling" } else { "Tap to focus" }
+                }
+            };
+            let title_fg = if selected { pal.text } else { pal.text_muted };
+            let title_galley = p.layout_no_wrap(title, egui::FontId::proportional(if compact { 11.0 } else { 11.5 }), title_fg);
+            p.galley(Pos2::new(rect_t.min.x + 19.0, rect_t.min.y + 5.0), title_galley, title_fg);
+
+            let sub_fg = if selected { pal.accent } else { pal.text_dim };
+            let sub_galley = p.layout_no_wrap(subtitle.to_owned(), egui::FontId::proportional(9.5), sub_fg);
+            p.galley(Pos2::new(rect_t.min.x + 19.0, rect_t.min.y + 20.0), sub_galley, sub_fg);
+
+            let tip = match target {
+                PlayViewTarget::Server => "Switch viewport & Explorer to Local Server".to_string(),
+                PlayViewTarget::Client(i) => format!("Focus Client {} character & camera", i + 1),
+            };
+            resp.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(tip)
+        };
+
+        let area_resp = egui::Area::new(egui::Id::new("multi_client_split_bar"))
+            .order(egui::Order::Foreground)
+            .fixed_pos(Pos2::new(x, y))
+            .show(ctx, |ui| {
+                egui::Frame::new()
+                    .fill(Color32::from_rgba_unmultiplied(pal.panel.r(), pal.panel.g(), pal.panel.b(), 238))
+                    .stroke(Stroke::new(1.0, pal.border_strong))
+                    .corner_radius(egui::CornerRadius::same(8))
+                    .inner_margin(egui::Margin::symmetric(8, 6))
+                    .show(ui, |ui| {
+                        ui.vertical(|ui| {
+                            ui.horizontal(|ui| {
+                                let header = if client_count == 1 {
+                                    "Local Server · 1 Client".to_string()
+                                } else {
+                                    format!("Local Server · {client_count} Clients")
+                                };
+                                ui.label(
+                                    egui::RichText::new(header)
+                                        .size(11.0)
+                                        .strong()
+                                        .color(pal.text),
+                                );
+                                ui.add_space(6.0);
+                                let layout_lbl = if grid_layout { "Row" } else { "Grid" };
+                                if ui
+                                    .small_button(layout_lbl)
+                                    .on_hover_text("Toggle side-by-side row vs 2-column grid layout")
+                                    .clicked()
+                                {
+                                    toggle_grid = true;
+                                }
+                                let add_btn = ui
+                                    .add_enabled(can_add, egui::Button::new("+ Client").small())
+                                    .on_hover_text(if can_add {
+                                        "Spawn an additional simulated local client (up to 4)"
+                                    } else {
+                                        "Maximum of 4 simulated local clients reached"
+                                    });
+                                if can_add && add_btn.clicked() {
+                                    add_clicked = true;
+                                }
+                                if ui
+                                    .small_button("×")
+                                    .on_hover_text("Hide Multi-Client Split View bar")
+                                    .clicked()
+                                {
+                                    close_clicked = true;
+                                }
+                            });
+                            ui.add_space(4.0);
+                            if grid_layout {
+                                for row in targets.chunks(2) {
+                                    ui.horizontal(|ui| {
+                                        ui.spacing_mut().item_spacing.x = 6.0;
+                                        for &target in row {
+                                            if draw_tile(ui, target, active_target == target).clicked() {
+                                                picked_target = Some(target);
+                                            }
+                                        }
+                                    });
+                                    ui.add_space(4.0);
+                                }
+                            } else {
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 6.0;
+                                    for &target in &targets {
+                                        if draw_tile(ui, target, active_target == target).clicked() {
+                                            picked_target = Some(target);
+                                        }
+                                    }
+                                });
+                            }
+                        });
+                    });
+            });
+
+        let bar_rect = area_resp.response.rect;
+        self.ui.multi_client_bar_rect = Some(bar_rect);
+        self.game.touch.zones.ui.push(bar_rect);
+
+        if toggle_grid {
+            self.ui.multi_client_grid_layout = !self.ui.multi_client_grid_layout;
+        }
+        if close_clicked {
+            self.ui.multi_client_split_view = false;
+            self.ui.multi_client_bar_rect = None;
+        }
+        if add_clicked {
+            let _ = self.add_play_client();
+        }
+        if let Some(target) = picked_target {
+            if target != active_target {
+                self.show_play_target(target);
+            }
         }
     }
 
@@ -2791,10 +3281,10 @@ impl Editor {
         }
     }
 
-    fn cached_rig_overlay_joints(&self, rig_r: Ref) -> std::rc::Rc<Vec<(Ref, Ref, Vec3)>> {
+    fn cached_rig_overlay_joints(&self, rig_r: Ref) -> std::rc::Rc<Vec<(Ref, Ref, Ref, Xform)>> {
         thread_local! {
             static RIG_OVERLAY_CACHE: std::cell::RefCell<
-                Option<((u64, u64, Ref), std::rc::Rc<Vec<(Ref, Ref, Vec3)>>)>
+                Option<((u64, u64, Ref), std::rc::Rc<Vec<(Ref, Ref, Ref, Xform)>>)>
             > = const { std::cell::RefCell::new(None) };
         }
         let key = (self.game.doc.id, self.game.doc.tree_revision, rig_r);
@@ -2806,7 +3296,7 @@ impl Editor {
                 }
             }
             let rig = rustudio_engine::rig::Rig::read(&self.game.doc, rig_r);
-            let list: Vec<(Ref, Ref, Vec3)> = rig
+            let list: Vec<(Ref, Ref, Ref, Xform)> = rig
                 .joints
                 .iter()
                 .filter(|j| {
@@ -2815,12 +3305,27 @@ impl Editor {
                         .class_of(j.motor)
                         .is_some_and(|cl| matches!(cl.as_str(), "Motor6D" | "AnimationConstraint"))
                 })
-                .map(|j| (j.part0, j.part1, j.c0.pos))
+                .map(|j| (j.motor, j.part0, j.part1, j.c0))
                 .collect();
             let rc = std::rc::Rc::new(list);
             *borrow = Some((key, rc.clone()));
             rc
         })
+    }
+
+    /// World-space joint pivot for the skeleton overlay & picking (`Part0.CFrame * C0 * Transform.pos`),
+    /// matching `active_rig_joint_pivot` so the pivot marker moves when a limb is translated.
+    pub(crate) fn rig_overlay_joint_pivot(&self, motor: Ref, p0_xf: Xform, c0: &Xform) -> Vec3 {
+        let base_pivot = rustudio_engine::ltypes::cf_mul(&p0_xf, c0);
+        let tr_pos = match self.game.doc.prop(motor, "Transform") {
+            Some(Variant::CFrame(cf)) => Xform::from_cframe(&cf).pos,
+            _ => Vec3::ZERO,
+        };
+        if tr_pos.length_squared() > 1e-8 {
+            base_pivot.apply(tr_pos)
+        } else {
+            base_pivot.pos
+        }
     }
 
     /// Picks the nearest active rig joint pivot marker within screen-space hit radius (returns `joint.part1`).
@@ -2838,11 +3343,11 @@ impl Editor {
         }
         let hit_r = if cfg!(target_os = "android") { 18.0 } else { 11.0 };
         let mut best: Option<(f32, Ref)> = None;
-        for &(part0, part1, c0_pos) in joints.iter() {
+        for &(motor, part0, part1, c0) in joints.iter() {
             let Some(p0) = self.game.scene.get(part0) else {
                 continue;
             };
-            let pivot = p0.xf.apply(c0_pos);
+            let pivot = self.rig_overlay_joint_pivot(motor, p0.xf, &c0);
             if let Some(sp) = self.game.cam.project(rect, pivot) {
                 let d = (sp - p).length();
                 if d <= hit_r && best.is_none_or(|(bd, _)| d < bd) {
@@ -2873,14 +3378,14 @@ impl Editor {
         let pivot_stroke = Stroke::new(1.0, Color32::from_rgba_unmultiplied(12, 20, 30, 220));
         let pivot_sel_stroke = Stroke::new(1.5, Color32::BLACK);
 
-        for &(part0, part1, c0_pos) in joints.iter() {
+        for &(motor, part0, part1, c0) in joints.iter() {
             let Some(p0) = self.game.scene.get(part0) else {
                 continue;
             };
             let Some(p1) = self.game.scene.get(part1) else {
                 continue;
             };
-            let pivot_w = p0.xf.apply(c0_pos);
+            let pivot_w = self.rig_overlay_joint_pivot(motor, p0.xf, &c0);
             let is_sel = self.game.doc.selection.contains(&part1)
                 || sel_joint_name.is_some_and(|n| {
                     self.game
@@ -2920,6 +3425,261 @@ impl Editor {
             self.draw_rig_skeleton_overlay(painter, rect);
         }
         self.draw_smart_bones_overlay(painter, rect);
+    }
+
+    /// Translucent 3D wireframe range/cone/frustum gizmos for selected lights
+    /// (or lights directly inside a selected BasePart / Attachment) in Edit mode.
+    fn draw_light_gizmos(&self, painter: &egui::Painter, rect: Rect) {
+        let doc = &self.game.doc;
+        if doc.selection.is_empty() {
+            return;
+        }
+        let mut lights: Vec<Ref> = Vec::new();
+        for &sel in &doc.selection {
+            let Some(inst) = doc.dom.get_by_ref(sel) else {
+                continue;
+            };
+            let cls = inst.class.as_str();
+            if matches!(cls, "PointLight" | "SpotLight" | "SurfaceLight") {
+                if !lights.contains(&sel) {
+                    lights.push(sel);
+                }
+            } else if rustudio_core::doc::is_a(cls, "BasePart") || cls == "Attachment" {
+                for &child in inst.children() {
+                    if let Some(cinst) = doc.dom.get_by_ref(child) {
+                        if matches!(
+                            cinst.class.as_str(),
+                            "PointLight" | "SpotLight" | "SurfaceLight"
+                        ) && !lights.contains(&child)
+                        {
+                            lights.push(child);
+                        }
+                    }
+                }
+            }
+        }
+        if lights.is_empty() {
+            return;
+        }
+
+        let vp = self.game.cam.view_proj(rect);
+        let clip_painter = painter.with_clip_rect(rect);
+        let draw_seg = |a: Vec3, b: Vec3, stroke: Stroke| {
+            let ca = vp * a.extend(1.0);
+            let cb = vp * b.extend(1.0);
+            const NEAR_W: f32 = 1e-3;
+            if ca.w <= NEAR_W && cb.w <= NEAR_W {
+                return;
+            }
+            let (ca, cb) = if ca.w <= NEAR_W {
+                let t = (NEAR_W - ca.w) / (cb.w - ca.w);
+                (ca + (cb - ca) * t, cb)
+            } else if cb.w <= NEAR_W {
+                let t = (NEAR_W - cb.w) / (ca.w - cb.w);
+                (ca, cb + (ca - cb) * t)
+            } else {
+                (ca, cb)
+            };
+            let na = ca.truncate() / ca.w;
+            let nb = cb.truncate() / cb.w;
+            let pa = Pos2::new(
+                rect.min.x + (na.x + 1.0) * 0.5 * rect.width(),
+                rect.min.y + (1.0 - na.y) * 0.5 * rect.height(),
+            );
+            let pb = Pos2::new(
+                rect.min.x + (nb.x + 1.0) * 0.5 * rect.width(),
+                rect.min.y + (1.0 - nb.y) * 0.5 * rect.height(),
+            );
+            clip_painter.line_segment([pa, pb], stroke);
+        };
+        let draw_circle =
+            |center: Vec3, axis_u: Vec3, axis_v: Vec3, radius: f32, steps: usize, stroke: Stroke| {
+                if radius <= 1e-4 || steps < 3 {
+                    return;
+                }
+                let mut prev = center + axis_u * radius;
+                for i in 1..=steps {
+                    let a = (i as f32 / steps as f32) * std::f32::consts::TAU;
+                    let (sin_a, cos_a) = a.sin_cos();
+                    let cur = center + (axis_u * cos_a + axis_v * sin_a) * radius;
+                    draw_seg(prev, cur, stroke);
+                    prev = cur;
+                }
+            };
+        // Face (NormalId): Right 0, Top 1, Back 2, Left 3, Bottom 4, Front 5.
+        let face_frame = |fid: u32| -> (Vec3, Vec3, Vec3) {
+            let n = match fid {
+                0 => Vec3::X,
+                1 => Vec3::Y,
+                2 => Vec3::Z,
+                3 => -Vec3::X,
+                4 => -Vec3::Y,
+                _ => -Vec3::Z,
+            };
+            let (u, v) = match fid % 3 {
+                0 => (Vec3::Y, Vec3::Z),
+                1 => (Vec3::X, Vec3::Z),
+                _ => (Vec3::X, Vec3::Y),
+            };
+            (n, u, v)
+        };
+
+        for light_ref in lights {
+            let Some(light_inst) = doc.dom.get_by_ref(light_ref) else {
+                continue;
+            };
+            let class = light_inst.class.as_str();
+            let host = light_inst.parent();
+            let Some(hclass) = doc.class_of(host) else {
+                continue;
+            };
+            let (pos, rot, size) = if rustudio_core::doc::is_a(&hclass, "BasePart") {
+                let Some(xf) = rustudio_core::doc::xform_of(doc, host) else {
+                    continue;
+                };
+                (
+                    xf.pos,
+                    xf.rot,
+                    rustudio_core::doc::vec3_of(doc.prop(host, "Size")).unwrap_or(Vec3::ONE),
+                )
+            } else if rustudio_core::doc::is_a(&hclass, "Attachment") {
+                let Some(xf) = rustudio_core::attachment::world(doc, host, true) else {
+                    continue;
+                };
+                (xf.pos, xf.rot, Vec3::ZERO)
+            } else {
+                continue;
+            };
+
+            let enabled = match doc.prop(light_ref, "Enabled") {
+                Some(Variant::Bool(b)) => b,
+                _ => true,
+            };
+            let default_range = if matches!(class, "SpotLight" | "SurfaceLight") {
+                16.0
+            } else {
+                8.0
+            };
+            let range = rustudio_core::doc::f32_of(doc.prop(light_ref, "Range"))
+                .unwrap_or(default_range)
+                .clamp(0.0, mech::LIGHT_MAX_RANGE);
+            if range <= 1e-3 {
+                continue;
+            }
+            let mut rgb = match doc.prop(light_ref, "Color") {
+                Some(Variant::Color3uint8(c)) => [c.r, c.g, c.b],
+                Some(Variant::Color3(c)) => [
+                    (c.r.clamp(0.0, 1.0) * 255.0).round() as u8,
+                    (c.g.clamp(0.0, 1.0) * 255.0).round() as u8,
+                    (c.b.clamp(0.0, 1.0) * 255.0).round() as u8,
+                ],
+                _ => [255, 255, 255],
+            };
+            if rgb[0] < 12 && rgb[1] < 12 && rgb[2] < 12 {
+                rgb = [140, 140, 140];
+            }
+            let main_alpha = if enabled { 185 } else { 75 };
+            let sub_alpha = if enabled { 115 } else { 45 };
+            let dot_alpha = if enabled { 225 } else { 95 };
+            let main_stroke = Stroke::new(
+                1.5,
+                Color32::from_rgba_unmultiplied(rgb[0], rgb[1], rgb[2], main_alpha),
+            );
+            let sub_stroke = Stroke::new(
+                1.1,
+                Color32::from_rgba_unmultiplied(rgb[0], rgb[1], rgb[2], sub_alpha),
+            );
+            let dot_color = Color32::from_rgba_unmultiplied(rgb[0], rgb[1], rgb[2], dot_alpha);
+
+            match class {
+                "PointLight" => {
+                    let ax = (rot * Vec3::X).normalize_or_zero();
+                    let ay = (rot * Vec3::Y).normalize_or_zero();
+                    let az = (rot * Vec3::Z).normalize_or_zero();
+                    draw_circle(pos, ax, ay, range, 48, main_stroke);
+                    draw_circle(pos, ax, az, range, 48, main_stroke);
+                    draw_circle(pos, ay, az, range, 48, main_stroke);
+                    if let Some(p) = self.game.cam.project(rect, pos) {
+                        clip_painter.circle_filled(p, 3.0, dot_color);
+                    }
+                }
+                "SpotLight" => {
+                    let fid = rustudio_core::doc::enum_u32(doc.prop(light_ref, "Face")).unwrap_or(5);
+                    let angle_deg = rustudio_core::doc::f32_of(doc.prop(light_ref, "Angle"))
+                        .unwrap_or(90.0)
+                        .clamp(0.0, mech::LIGHT_MAX_ANGLE);
+                    let half_rad = (angle_deg * 0.5).to_radians();
+                    let (n, u, v) = face_frame(fid);
+                    let dir = (rot * n).normalize_or_zero();
+                    let wu = (rot * u).normalize_or_zero();
+                    let wv = (rot * v).normalize_or_zero();
+                    let cap_dist = range * half_rad.cos();
+                    let cap_radius = range * half_rad.sin();
+                    let cap_center = pos + dir * cap_dist;
+
+                    draw_circle(cap_center, wu, wv, cap_radius, 48, main_stroke);
+                    if cap_radius > 1e-4 {
+                        for i in 0..8 {
+                            let a = (i as f32 / 8.0) * std::f32::consts::TAU;
+                            let (sin_a, cos_a) = a.sin_cos();
+                            let rim = cap_center + (wu * cos_a + wv * sin_a) * cap_radius;
+                            let stroke = if i % 2 == 0 { main_stroke } else { sub_stroke };
+                            draw_seg(pos, rim, stroke);
+                        }
+                    }
+                    draw_seg(pos, pos + dir * range, sub_stroke);
+                    if let Some(p) = self.game.cam.project(rect, pos) {
+                        clip_painter.circle_filled(p, 3.0, dot_color);
+                    }
+                }
+                "SurfaceLight" => {
+                    let fid = rustudio_core::doc::enum_u32(doc.prop(light_ref, "Face")).unwrap_or(5);
+                    let angle_deg = rustudio_core::doc::f32_of(doc.prop(light_ref, "Angle"))
+                        .unwrap_or(90.0)
+                        .clamp(0.0, mech::LIGHT_MAX_ANGLE);
+                    let half_rad = (angle_deg * 0.5).to_radians();
+                    let (n, u, v) = face_frame(fid);
+                    let dir = (rot * n).normalize_or_zero();
+                    let wu = (rot * u).normalize_or_zero();
+                    let wv = (rot * v).normalize_or_zero();
+                    let h = size * 0.5;
+                    let face_offset = (h * n.abs()).length();
+                    let face_center = pos + rot * (n * face_offset);
+                    let hu = (size.dot(u) * 0.5).max(0.0);
+                    let hv = (size.dot(v) * 0.5).max(0.0);
+
+                    let near_corners = [
+                        face_center + wu * hu + wv * hv,
+                        face_center - wu * hu + wv * hv,
+                        face_center - wu * hu - wv * hv,
+                        face_center + wu * hu - wv * hv,
+                    ];
+                    let forward_dist = range * half_rad.cos();
+                    let spread = range * half_rad.sin();
+                    let far_center = face_center + dir * forward_dist;
+                    let far_hu = hu + spread;
+                    let far_hv = hv + spread;
+                    let far_corners = [
+                        far_center + wu * far_hu + wv * far_hv,
+                        far_center - wu * far_hu + wv * far_hv,
+                        far_center - wu * far_hu - wv * far_hv,
+                        far_center + wu * far_hu - wv * far_hv,
+                    ];
+
+                    for i in 0..4 {
+                        let next = (i + 1) % 4;
+                        draw_seg(near_corners[i], near_corners[next], main_stroke);
+                        draw_seg(far_corners[i], far_corners[next], main_stroke);
+                        draw_seg(near_corners[i], far_corners[i], main_stroke);
+                    }
+                    draw_seg(face_center, face_center + dir * range, sub_stroke);
+                    if let Some(p) = self.game.cam.project(rect, face_center) {
+                        clip_painter.circle_filled(p, 3.0, dot_color);
+                    }
+                }
+                _ => {}
+            }
+        }
     }
 
     /// Releasing the box keeps what it held (with Shift / Ctrl, added to
@@ -4300,7 +5060,64 @@ mod outline_tests {
 
 impl Editor {
     /// Returns all currently selected `GuiObject`s with their oriented screen-space boxes.
+    fn is_editing_2d_gui(&self) -> bool {
+        if !self.ui.show_gui {
+            return false;
+        }
+        self.game.doc.selection.iter().any(|&r| {
+            let Some(class) = self.game.doc.class_of(r) else {
+                return false;
+            };
+            let cs = class.as_str();
+            cs == "StarterGui"
+                || rustudio_core::doc::is_a(cs, "GuiBase2d")
+                || rustudio_core::doc::is_a(cs, "UIBase")
+        })
+    }
+
     fn selected_gui_objects_oriented(&self, viewport: Rect) -> Vec<(Ref, OrientedBox)> {
+        use std::cell::RefCell;
+        type GuiCacheKey = (u64, u64, usize, u64, [u32; 4]);
+        thread_local! {
+            static CACHE: RefCell<Option<(GuiCacheKey, Vec<(Ref, OrientedBox)>)>> = const { RefCell::new(None) };
+        }
+        let mut sel_hash = 0xcbf29ce484222325u64;
+        for &r in &self.game.doc.selection {
+            sel_hash ^= format!("{r:?}").len() as u64;
+            sel_hash = sel_hash.wrapping_mul(0x100000001b3);
+            if let Some(inst) = self.game.doc.dom.get_by_ref(r) {
+                for b in inst.name.as_bytes() {
+                    sel_hash ^= *b as u64;
+                    sel_hash = sel_hash.wrapping_mul(0x100000001b3);
+                }
+            }
+        }
+        let key: GuiCacheKey = (
+            self.game.doc.id,
+            self.game.doc.journal_end(),
+            self.game.doc.selection.len(),
+            sel_hash,
+            [
+                viewport.min.x.to_bits(),
+                viewport.min.y.to_bits(),
+                viewport.max.x.to_bits(),
+                viewport.max.y.to_bits(),
+            ],
+        );
+        if let Some(hit) = CACHE.with(|c| {
+            c.borrow()
+                .as_ref()
+                .filter(|(k, _)| *k == key)
+                .map(|(_, v)| v.clone())
+        }) {
+            return hit;
+        }
+        let result = self.selected_gui_objects_oriented_uncached(viewport);
+        CACHE.with(|c| *c.borrow_mut() = Some((key, result.clone())));
+        result
+    }
+
+    fn selected_gui_objects_oriented_uncached(&self, viewport: Rect) -> Vec<(Ref, OrientedBox)> {
         if self.game.is_playing() || !self.ui.show_gui || self.game.doc.selection.is_empty() {
             return Vec::new();
         }
@@ -5155,7 +5972,7 @@ impl Editor {
         };
         let bottom_gap = if rot_below { rot_stem + 12.0 } else { handle_half + 8.0 };
         let top_gap = if rot_below { handle_half + 8.0 } else { rot_stem + 12.0 };
-        let bar_w = 300.0f32.min((viewport.width() - 12.0).max(120.0));
+        let bar_w = 248.0f32.min((viewport.width() - 12.0).max(120.0));
         let bar_h = 30.0f32;
         let x = (gui_rect.center().x - bar_w * 0.5)
             .clamp(viewport.left() + 6.0, (viewport.right() - bar_w - 6.0).max(viewport.left() + 6.0));
@@ -5179,28 +5996,36 @@ impl Editor {
                     .show(ui, |ui| {
                         ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing.x = 4.0;
-                            if ui.small_button("Scale").on_hover_text("Convert Position & Size to Scale").clicked() {
+                            let icon_btn = |ui: &mut egui::Ui, icon: &str, tip: &str, col: Color32| -> bool {
+                                let (r, resp) = ui.allocate_exact_size(egui::vec2(26.0, 24.0), egui::Sense::click());
+                                if resp.hovered() {
+                                    ui.painter().rect_filled(r, 5.0, pal.hover);
+                                }
+                                rustudio_engine::ti::paint(ui.painter(), Rect::from_center_size(r.center(), egui::Vec2::splat(16.0)), icon, col);
+                                resp.on_hover_text(tip).clicked()
+                            };
+                            if icon_btn(ui, "percentage", "Convert Position & Size to Scale", pal.text) {
                                 self.convert_gui_scale_offset(true);
                             }
-                            if ui.small_button("Px").on_hover_text("Convert Position & Size to Offset (px)").clicked() {
+                            if icon_btn(ui, "ruler", "Convert Position & Size to Offset (px)", pal.text) {
                                 self.convert_gui_scale_offset(false);
                             }
-                            if ui.small_button("Z-").on_hover_text("Send Backward (ZIndex -1)").clicked() {
+                            if icon_btn(ui, "stack-backward", "Send Backward (ZIndex -1)", pal.text) {
                                 self.bump_gui_zindex(-1);
                             }
-                            if ui.small_button("Z+").on_hover_text("Bring Forward (ZIndex +1)").clicked() {
+                            if icon_btn(ui, "stack-forward", "Bring Forward (ZIndex +1)", pal.text) {
                                 self.bump_gui_zindex(1);
                             }
-                            if ui.small_button("Center").on_hover_text("Center in Parent").clicked() {
+                            if icon_btn(ui, "align-box-center-middle", "Center in Parent", pal.text) {
                                 self.center_gui_in_parent();
                             }
-                            if ui.small_button("Fill").on_hover_text("Fill Parent").clicked() {
+                            if icon_btn(ui, "arrows-maximize", "Fill Parent", pal.text) {
                                 self.fill_gui_parent();
                             }
-                            if ui.small_button("Dup").on_hover_text("Duplicate").clicked() {
+                            if icon_btn(ui, "copy", "Duplicate", pal.text) {
                                 self.duplicate();
                             }
-                            if ui.small_button("Del").on_hover_text("Delete").clicked() {
+                            if icon_btn(ui, "trash", "Delete", pal.text) {
                                 self.delete();
                             }
                         });

@@ -1,7 +1,7 @@
 //! Editor camera: fly (WASD + right-drag look) and orbit (around a focus point).
 
 use egui::{Pos2, Rect};
-use glam::{Mat3, Mat4, Vec3, Vec4};
+use glam::{Mat3, Mat4, Vec2, Vec3, Vec4};
 
 use crate::math::Ray;
 use crate::mech;
@@ -33,6 +33,9 @@ pub struct Camera {
     pub ortho: Option<(f32, u32)>,
     pub stretch: f32,
     pub view_transition: Option<(glam::Quat, glam::Quat, f32, f32)>,
+    pub ndc_offset: Vec2,
+    pub target_ndc_offset: Vec2,
+    pub focus_transition: Option<(Vec3, Vec3, Vec3, Vec3, f32)>,
 }
 
 impl Default for Camera {
@@ -50,6 +53,9 @@ impl Default for Camera {
             ortho: None,
             stretch: 1.0,
             view_transition: None,
+            ndc_offset: Vec2::ZERO,
+            target_ndc_offset: Vec2::ZERO,
+            focus_transition: None,
         };
         c.focus = c.pos + c.forward() * pos.length();
         c
@@ -76,15 +82,47 @@ impl Camera {
         self.view_transition = Some((start, end, 0.0, self.pos.distance(self.focus)));
     }
 
+    pub fn animate_focus(&mut self, center: Vec3, radius: f32) {
+        let dist = (radius.max(1.0) * mech::FOCUS_DISTANCE_FACTOR)
+            / (self.fov_deg.to_radians() * 0.5).tan();
+        let end_focus = center;
+        let end_pos = center - self.forward() * dist;
+        self.focus_transition = Some((self.pos, end_pos, self.focus, end_focus, 0.0));
+    }
+
+    pub fn tick(&mut self, dt: f32) -> bool {
+        self.advance_view(dt)
+    }
+
     pub fn advance_view(&mut self, dt: f32) -> bool {
-        let Some((start,end,time,distance)) = self.view_transition else {return false};
-        let time = (time + dt / 0.2).min(1.0);
-        let t = time*time*(3.0-2.0*time);
-        let rot = Mat3::from_quat(start.slerp(end,t));
-        self.set_rotation(rot);
-        self.pos = self.focus + rot.z_axis*distance;
-        self.view_transition = (time < 1.0).then_some((start,end,time,distance));
-        true
+        let mut moved = false;
+        if let Some((start, end, time, distance)) = self.view_transition {
+            let time = (time + dt / 0.2).min(1.0);
+            let t = time * time * (3.0 - 2.0 * time);
+            let rot = Mat3::from_quat(start.slerp(end, t));
+            self.set_rotation(rot);
+            self.pos = self.focus + rot.z_axis * distance;
+            self.view_transition = (time < 1.0).then_some((start, end, time, distance));
+            moved = true;
+        }
+        if let Some((start_pos, end_pos, start_focus, end_focus, time)) = self.focus_transition {
+            let time = (time + dt / 0.24).min(1.0);
+            let t = time * time * (3.0 - 2.0 * time);
+            self.pos = start_pos.lerp(end_pos, t);
+            self.focus = start_focus.lerp(end_focus, t);
+            self.focus_transition = (time < 1.0).then_some((start_pos, end_pos, start_focus, end_focus, time));
+            moved = true;
+        }
+        let diff = self.target_ndc_offset - self.ndc_offset;
+        if diff.length_squared() > 1e-6 {
+            let alpha = (1.0 - (-dt.max(0.0) * 14.0).exp()).clamp(0.0, 1.0);
+            self.ndc_offset = self.ndc_offset.lerp(self.target_ndc_offset, alpha);
+            if (self.target_ndc_offset - self.ndc_offset).length_squared() <= 1e-6 {
+                self.ndc_offset = self.target_ndc_offset;
+            }
+            moved = true;
+        }
+        moved
     }
 
     fn forward_yp(&self) -> Vec3 {
@@ -168,16 +206,21 @@ impl Camera {
     }
 
     pub fn proj(&self, aspect: f32) -> Mat4 {
-        if let Some((w, h)) = self.ortho_half(aspect) {
-            // The near plane is the camera's own (nothing behind it draws).
-            return Mat4::orthographic_rh(-w, w, -h, h, 0.0, mech::FAR);
+        let base = if let Some((w, h)) = self.ortho_half(aspect) {
+            Mat4::orthographic_rh(-w, w, -h, h, 0.0, mech::FAR)
+        } else {
+            Mat4::perspective_rh(
+                self.fov_deg.to_radians(),
+                aspect.max(0.01),
+                mech::NEAR,
+                mech::FAR,
+            )
+        };
+        if self.ndc_offset != Vec2::ZERO {
+            Mat4::from_translation(Vec3::new(self.ndc_offset.x, self.ndc_offset.y, 0.0)) * base
+        } else {
+            base
         }
-        Mat4::perspective_rh(
-            self.fov_deg.to_radians(),
-            aspect.max(0.01),
-            mech::NEAR,
-            mech::FAR,
-        )
     }
 
     pub fn view_proj(&self, rect: Rect) -> Mat4 {
@@ -188,12 +231,17 @@ impl Camera {
     /// which keeps depth precise far away and stops distant flicker.
     pub fn view_proj_reverse_z(&self, rect: Rect) -> Mat4 {
         let aspect = (rect.width() / rect.height().max(1.0)).max(0.01);
-        if let Some((w, h)) = self.ortho_half(aspect) {
-            // Reverse-Z: the camera plane at 1, FAR at 0.
-            return Mat4::orthographic_rh(-w, w, -h, h, mech::FAR, 0.0) * self.view();
-        }
-        Mat4::perspective_infinite_reverse_rh(self.fov_deg.to_radians(), aspect, mech::NEAR)
-            * self.view()
+        let base = if let Some((w, h)) = self.ortho_half(aspect) {
+            Mat4::orthographic_rh(-w, w, -h, h, mech::FAR, 0.0)
+        } else {
+            Mat4::perspective_infinite_reverse_rh(self.fov_deg.to_radians(), aspect, mech::NEAR)
+        };
+        let proj = if self.ndc_offset != Vec2::ZERO {
+            Mat4::from_translation(Vec3::new(self.ndc_offset.x, self.ndc_offset.y, 0.0)) * base
+        } else {
+            base
+        };
+        proj * self.view()
     }
 
     pub fn focus_distance(&self) -> f32 {
@@ -203,6 +251,7 @@ impl Camera {
     /// Mouse look (fly) or orbit around the focus point. Dragging right turns
     /// the view right; dragging down tilts it down.
     pub fn rotate(&mut self, dx: f32, dy: f32) {
+        self.focus_transition = None;
         let d = mech::LOOK_DEG_PER_PX.to_radians();
         let dist = self.focus_distance();
         // forward = (-sin yaw, _, -cos yaw): turning right (toward +right) needs yaw to decrease.
@@ -222,6 +271,7 @@ impl Camera {
     }
 
     pub fn pan(&mut self, dx: f32, dy: f32) {
+        self.focus_transition = None;
         // Studio Settings > Camera > Pan Speed scales it (default 1).
         let k = self.focus_distance() * mech::PAN_FRACTION_PER_PX * crate::studio_settings::camera_pan_speed();
         let delta = -self.right() * dx * k + self.up() * dy * k;
@@ -236,6 +286,7 @@ impl Camera {
     /// is on, else straight ahead. No slow-down near what's under the cursor:
     /// the camera can pass through it. The view direction stays.
     pub fn zoom_toward(&mut self, dir: Vec3, notches: f32, shift: bool) {
+        self.focus_transition = None;
         // Studio Settings > Camera: Scroll Speed, Shift Speed, Scroll
         // Towards Cursor Position (src/studio_settings.rs).
         let speed = if shift {
@@ -259,6 +310,7 @@ impl Camera {
         if dir == Vec3::ZERO {
             return;
         }
+        self.focus_transition = None;
         // Studio Settings > Camera > Camera Speed / Shift Speed.
         let speed = crate::studio_settings::fly_speed()
             * boost
@@ -278,6 +330,7 @@ impl Camera {
 
     /// Frames a bounding sphere.
     pub fn frame(&mut self, center: Vec3, radius: f32) {
+        self.focus_transition = None;
         let dist = (radius.max(1.0) * mech::FOCUS_DISTANCE_FACTOR)
             / (self.fov_deg.to_radians() * 0.5).tan();
         self.focus = center;
@@ -341,5 +394,26 @@ mod view_selector_tests {
             assert!(cam.view().is_finite());
             assert!(cam.view().transform_point3(focus).truncate().length() < 1e-4);
         }
+    }
+
+    #[test]
+    fn ndc_offset_shifts_projection_and_smooth_transitions_converge() {
+        let mut cam = Camera::default();
+        let rect = Rect::from_min_size(Pos2::ZERO, egui::Vec2::new(1000.0, 600.0));
+        cam.frame(Vec3::ZERO, 4.0);
+        let p0 = cam.project(rect, Vec3::ZERO).unwrap();
+        cam.ndc_offset = Vec2::new(0.5, 0.0);
+        let p1 = cam.project(rect, Vec3::ZERO).unwrap();
+        assert!((p1.x - (p0.x + 250.0)).abs() < 1.0);
+        let ray = cam.ray(rect, p1);
+        let to_origin = (Vec3::ZERO - ray.origin).normalize();
+        assert!(ray.dir.dot(to_origin) > 0.9999);
+        cam.target_ndc_offset = Vec2::new(0.25, -0.1);
+        cam.animate_focus(Vec3::new(10.0, 2.0, -3.0), 5.0);
+        for _ in 0..60 {
+            cam.tick(1.0 / 60.0);
+        }
+        assert!((cam.ndc_offset - cam.target_ndc_offset).length() < 1e-3);
+        assert!((cam.focus - Vec3::new(10.0, 2.0, -3.0)).length() < 1e-3);
     }
 }

@@ -42,6 +42,10 @@ pub fn prewarm_once(device: &wgpu::Device, queue: &wgpu::Queue, key: Key) {
 }
 
 fn prewarm_inner(device: &wgpu::Device, queue: &wgpu::Queue, key: Key, once: bool) {
+    if cfg!(target_os = "android") {
+        let _ = (device, queue, key, once);
+        return;
+    }
     {
         let mut p = pool();
         if p.making.contains(&key) || p.ready.iter().any(|(k, _)| *k == key) || (once && p.served.contains(&key)) {
@@ -145,13 +149,5 @@ pub fn drop_later<T: Send + 'static>(value: T) {
 /// frees the memory there, instead of when wgpu next collects resources on
 /// the thread that submits. Only for textures nothing will draw with again.
 pub fn destroy_later<T: Send + 'static>(textures: Vec<wgpu::Texture>, rest: T) {
-    struct Destroy(Vec<wgpu::Texture>);
-    impl Drop for Destroy {
-        fn drop(&mut self) {
-            for t in &self.0 {
-                t.destroy();
-            }
-        }
-    }
-    drop_later((Destroy(textures), rest));
+    drop_later((textures, rest));
 }
