@@ -624,6 +624,7 @@ pub struct TeamCreateFallback {
     pub document_id: Option<u64>,
     pub preserve_next_doc_reset: bool,
     pub dismissed: bool,
+    pub reconnect_revision: Option<u64>,
     pub stage: TeamCreateFallbackStage,
 }
 
@@ -644,6 +645,7 @@ impl TeamCreateFallback {
             document_id: None,
             preserve_next_doc_reset: true,
             dismissed: false,
+            reconnect_revision: None,
             stage: TeamCreateFallbackStage::DownloadingLocalCopy,
         }
     }
@@ -665,6 +667,7 @@ impl TeamCreateFallback {
             document_id: Some(document_id),
             preserve_next_doc_reset: false,
             dismissed: false,
+            reconnect_revision: None,
             stage: TeamCreateFallbackStage::ScheduledAutoEnable {
                 attempt: 1,
                 retry_at: now + TC_FALLBACK_FIRST_RETRY_DELAY,
@@ -753,6 +756,20 @@ impl TeamCreateFallback {
             TeamCreateFallbackStage::RetryAvailable { attempts, .. } => attempts,
             TeamCreateFallbackStage::DownloadingLocalCopy => 1,
         };
+        if self.reconnect_revision.is_some() {
+            // Never retry incompatible or explicitly rejected sessions indefinitely.
+            let lower = error.to_ascii_lowercase();
+            if ["unsupported version", "protocol mismatch", "same account", "permission", "forbidden", "unauthorized", "invalid ticket", "not allowed", "rejected", "401", "403"].iter().any(|s| lower.contains(*s)) {
+                self.stage = TeamCreateFallbackStage::RetryAvailable { attempts: attempt, last_error: error };
+                return;
+            }
+            let next = attempt.saturating_add(1);
+            self.stage = TeamCreateFallbackStage::ScheduledAutoEnable {
+                attempt: next,
+                retry_at: now + std::time::Duration::from_secs((6u64 * (1u64 << next.saturating_sub(2).min(4))).min(60)),
+            };
+            return;
+        }
         if attempt < TC_FALLBACK_MAX_AUTO_ATTEMPTS {
             let next = attempt + 1;
             let delay = if next == 2 {
@@ -1652,6 +1669,24 @@ mod studio_parity_tests {
 
         // Subsequent doc reset (user opened a different place) clears fallback.
         assert!(!fb.on_document_reset());
+    }
+
+    #[test]
+    fn tc_established_reconnect_keeps_retrying_transient_failures_but_not_rejections() {
+        let t0 = std::time::Instant::now();
+        let mut fb = TeamCreateFallback::begin_for_open_doc(42, 1001, "Place".into(), 77, "connection reset".into(), t0);
+        fb.reconnect_revision = Some(9);
+        for attempt in 1..=8 {
+            fb.mark_enabling(attempt);
+            fb.on_reconnect_failed("network timeout".into(), t0);
+            assert_eq!(fb.due_auto_attempt(t0), None);
+            assert_eq!(fb.due_auto_attempt(t0 + std::time::Duration::from_secs(60)), Some(attempt + 1));
+            assert_eq!(fb.reconnect_revision, Some(9));
+        }
+        fb.mark_enabling(9);
+        fb.on_reconnect_failed("403 Forbidden".into(), t0);
+        assert!(matches!(fb.stage, TeamCreateFallbackStage::RetryAvailable { attempts: 9, .. }));
+        assert_eq!(fb.due_auto_attempt(t0 + std::time::Duration::from_secs(600)), None);
     }
 
     #[test]

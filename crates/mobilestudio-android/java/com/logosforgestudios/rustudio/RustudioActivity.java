@@ -843,6 +843,15 @@ public class RustudioActivity extends NativeActivity {
             return;
         }
         mcpServiceRunning = active;
+        if (active) McpForegroundService.allowStart();
+        updateMcpForegroundService(active);
+    }
+
+    public boolean isMcpForegroundServiceRunning() {
+        return McpForegroundService.isForegroundActive();
+    }
+
+    private void updateMcpForegroundService(final boolean active) {
         try {
             Intent intent = new Intent(this, McpForegroundService.class);
             if (active) {
@@ -857,7 +866,7 @@ public class RustudioActivity extends NativeActivity {
                 stopService(intent);
             }
         } catch (Throwable t) {
-            mcpServiceRunning = false;
+            // Retain requested state so the next foreground resume can retry.
             android.util.Log.w("RustudioMcp", "Failed to update McpForegroundService (active=" + active + ")", t);
         }
     }
@@ -1024,6 +1033,10 @@ public class RustudioActivity extends NativeActivity {
     protected void onResume() {
         super.onResume();
         nativeOnLifecycle(3);
+        if (mcpServiceRunning && !McpForegroundService.wasUserStopped()
+                && !McpForegroundService.isForegroundActive()) {
+            updateMcpForegroundService(true);
+        }
         applyDarkFullscreenWindow();
         unlockMaxRefreshRate();
         maybeResumePendingInstall();

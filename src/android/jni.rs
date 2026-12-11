@@ -1218,7 +1218,12 @@ static MCP_FOREGROUND_SERVICE_ACTIVE: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
 pub fn is_mcp_foreground_service_active() -> bool {
-    MCP_FOREGROUND_SERVICE_ACTIVE.load(std::sync::atomic::Ordering::Acquire)
+    if !MCP_FOREGROUND_SERVICE_ACTIVE.load(std::sync::atomic::Ordering::Acquire) {
+        return false;
+    }
+    with_activity(|env, activity| {
+        env.call_method(activity, jni_str!("isMcpForegroundServiceRunning"), jni_sig!("()Z"), &[])?.z()
+    }).unwrap_or(false)
 }
 
 pub fn set_mcp_foreground_service_active(active: bool) {

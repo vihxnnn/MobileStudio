@@ -54,6 +54,17 @@ function extractJsonRpcId(rawBody?: Buffer): string | number | null {
   return null;
 }
 
+function canRetryRequest(method: string | undefined, rawBody?: Buffer): boolean {
+  if (method === "GET") return true;
+  if (method !== "POST" || !rawBody) return false;
+  try {
+    const message = JSON.parse(rawBody.toString("utf8"));
+    return ["ping", "tools/list", "resources/list", "prompts/list"].includes(message?.method);
+  } catch {
+    return false;
+  }
+}
+
 function getHeaderValue(
   value: string | string[] | undefined
 ): string | undefined {
@@ -215,7 +226,7 @@ export default async function handler(
       invalidateCachedTunnel(keyCheck.key);
       const freshRecord = await getTunnel(keyCheck.key, { bypassCache: true }).catch(() => null);
       if (
-        freshRecord &&
+        freshRecord && canRetryRequest(req.method, rawBody) &&
         (freshRecord.tunnelUrl !== record.tunnelUrl || freshRecord.token !== record.token)
       ) {
         if (upstream?.body) {
@@ -308,7 +319,7 @@ export default async function handler(
         id: rpcId,
         error: {
           code: -32002,
-          message: `Could not reach your Rustudio device (${detail}). Toggle MCP OFF and ON in Rustudio to refresh the tunnel.`,
+          message: `Could not reach your MobileStudio device (${detail}). The bridge can recover automatically. If this was a tool call, verify its outcome before retrying; it may already have executed.`,
         },
       });
     } else {

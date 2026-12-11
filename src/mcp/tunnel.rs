@@ -1,5 +1,5 @@
 use std::io;
-use std::net::TcpStream;
+use std::net::{TcpStream, ToSocketAddrs};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -86,10 +86,29 @@ impl PublicTunnel {
         let rereg_bg = reregister_now.clone();
         let state_bg = state.clone();
         let relay_bg = relay.clone();
-        thread::Builder::new()
+        let result = thread::Builder::new()
             .name("mcp-public-tunnel".into())
-            .spawn(move || run_tunnel(local_port, stop_bg, rereg_bg, state_bg, relay_bg))
-            .ok();
+            .spawn(move || {
+                let report = state_bg.clone();
+                let worker_stop = stop_bg.clone();
+                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(||
+                    run_tunnel(local_port, stop_bg, rereg_bg, state_bg, relay_bg)));
+                worker_stop.store(true, Ordering::Release);
+                if let Ok(mut g) = report.lock() {
+                    g.running = false;
+                    g.connecting = false;
+                    g.relay_registered = false;
+                    g.public_url = None;
+                    g.error = Some("Public tunnel worker exited".into());
+                }
+            });
+        if let Err(e) = result {
+            if let Ok(mut g) = state.lock() {
+                g.running = false;
+                g.connecting = false;
+                g.error = Some(format!("Could not start public tunnel: {e}"));
+            }
+        }
 
         Self {
             stop,
@@ -142,6 +161,13 @@ impl PublicTunnel {
         }
 
         self.reregister_now.store(true, Ordering::Relaxed);
+    }
+
+    /// During automatic recovery the old DELETE must not race the new registration.
+    /// Explicit user shutdown still unregisters the active URL normally.
+    pub fn stop_for_recovery(&self) {
+        self.unregistered.store(true, Ordering::Release);
+        self.stop();
     }
 
     pub fn stop(&self) {
@@ -218,7 +244,7 @@ fn enable_tcp_keepalive(stream: &TcpStream) {
     }
 }
 
-fn probe_tunnel_health(base_url: &str) -> bool {
+fn probe_tunnel_health(base_url: &str, token: &str) -> bool {
     let url = format!("{}/mcp", base_url.trim_end_matches('/'));
     let agent: ureq::Agent = ureq::Agent::config_builder()
         .timeout_global(Some(HEALTH_PROBE_TIMEOUT))
@@ -226,13 +252,16 @@ fn probe_tunnel_health(base_url: &str) -> bool {
         .build()
         .into();
     match agent
-        .get(&url)
+        .post(&url)
         .header("bypass-tunnel-reminder", "true")
-        .call()
+        .header("Authorization", &format!("Bearer {token}"))
+        .header("Content-Type", "application/json")
+        .send(r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#)
     {
-        Ok(resp) => {
-            let status = resp.status().as_u16();
-            !matches!(status, 502 | 503 | 504)
+        Ok(mut resp) => {
+            resp.status().as_u16() == 200 && resp.body_mut().read_json::<serde_json::Value>().is_ok_and(|v|
+                v.get("jsonrpc").and_then(|v| v.as_str()) == Some("2.0") &&
+                v.get("id").and_then(|v| v.as_u64()) == Some(1) && v.get("result").is_some_and(|v| v.is_object()))
         }
         Err(_) => false,
     }
@@ -257,10 +286,18 @@ fn run_tunnel(
             run_relay_keeper(&url_relay, &stop_relay, &rereg_relay, &state_relay, &relay_cfg)
         })
         .ok();
+    if relay_handle.is_none() {
+        log::warn!("MCP relay keeper could not start");
+        return;
+    }
 
     let mut reg_backoff_idx = 0usize;
 
     while !stop.load(Ordering::Relaxed) {
+        if relay_handle.as_ref().is_some_and(|h| h.is_finished()) {
+            log::warn!("MCP relay keeper stopped unexpectedly");
+            return;
+        }
         if let Ok(mut g) = state.lock() {
             g.connecting = true;
         }
@@ -308,7 +345,12 @@ fn run_tunnel(
             let host_w = host.clone();
             workers.push(thread::spawn(move || {
                 while !stop_w.load(Ordering::Relaxed) && !gen_stop_w.load(Ordering::Relaxed) {
-                    match TcpStream::connect((host_w.as_str(), remote_port)) {
+                    let remote = (host_w.as_str(), remote_port).to_socket_addrs()
+                        .and_then(|mut addrs| {
+                            let addr = addrs.next().ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "No tunnel address"))?;
+                            TcpStream::connect_timeout(&addr, Duration::from_secs(5))
+                        });
+                    match remote {
                         Ok(remote) => {
                             fail_w.store(0, Ordering::Relaxed);
                             let _ = remote.set_nodelay(true);
@@ -339,7 +381,8 @@ fn run_tunnel(
             }
             if last_probe.elapsed() >= HEALTH_PROBE_INTERVAL {
                 last_probe = Instant::now();
-                if probe_tunnel_health(&url) {
+                let token = relay.lock().ok().map(|c| c.bearer_token.clone()).unwrap_or_default();
+                if !token.is_empty() && probe_tunnel_health(&url, &token) {
                     probe_failures = 0;
                 } else {
                     probe_failures += 1;
@@ -352,8 +395,17 @@ fn run_tunnel(
         }
 
         gen_stop.store(true, Ordering::Relaxed);
-        for w in workers {
-            let _ = w.join();
+        if let Ok(mut u) = current_mcp_url.lock() { u.clear(); }
+        if let Ok(mut g) = state.lock() {
+            g.public_url = None;
+            g.relay_registered = false;
+            g.connecting = !stop.load(Ordering::Relaxed);
+        }
+        for w in workers { let _ = w.join(); }
+        // Avoid rapid tunnel churn during an outage.
+        for _ in 0..12 {
+            if stop.load(Ordering::Relaxed) { break; }
+            thread::sleep(Duration::from_millis(250));
         }
     }
 
@@ -382,6 +434,7 @@ fn run_relay_keeper(
                 Err(_) => break,
             };
             if mcp_url.is_empty() {
+                next_retry = Some(Instant::now() + Duration::from_secs(2));
                 thread::sleep(Duration::from_millis(250));
                 continue;
             }
@@ -390,6 +443,13 @@ fn run_relay_keeper(
                 Err(_) => break,
             };
             let res = register_with_relay(&cfg, &mcp_url);
+            // A registration response for an older generation must not mark the new tunnel online.
+            let current = current_mcp_url.lock().ok().is_some_and(|u| *u == mcp_url)
+                && relay.lock().ok().is_some_and(|r| r.relay_url == cfg.relay_url && r.connect_code == cfg.connect_code && r.bearer_token == cfg.bearer_token);
+            if !current {
+                reregister_now.store(true, Ordering::Release);
+                continue;
+            }
             if !stop.load(Ordering::Relaxed) {
                 if let Ok(mut g) = state.lock() {
                     g.permanent_url = Some(cfg.permanent_url());
@@ -451,6 +511,14 @@ fn register_with_relay(cfg: &RelayConfig, mcp_url: &str) -> Result<(), String> {
         .map_err(|e| format!("Relay unreachable ({endpoint}): {e}"))?;
     let status = resp.status().as_u16();
     if (200..300).contains(&status) {
+        let body: serde_json::Value = resp.body_mut().read_json()
+            .map_err(|_| "Relay returned a non-JSON success response (check Vercel deployment protection)".to_string())?;
+        if body.get("ok").and_then(|v| v.as_bool()) != Some(true) {
+            return Err("Relay did not confirm registration".into());
+        }
+        if body.get("storage").and_then(|v| v.as_str()) == Some("memory") {
+            return Err("Relay has no persistent database; configure Turso or Upstash on Vercel".into());
+        }
         Ok(())
     } else {
         let detail = resp
@@ -571,7 +639,9 @@ fn bridge_once(
         }
     };
     let _ = remote.set_read_timeout(Some(Duration::from_secs(1)));
-    let mut local = TcpStream::connect(("127.0.0.1", local_port))?;
+    remote.set_write_timeout(Some(Duration::from_secs(5)))?;
+    let mut local = TcpStream::connect_timeout(&([127, 0, 0, 1], local_port).into(), Duration::from_secs(3))?;
+    local.set_write_timeout(Some(Duration::from_secs(5)))?;
     let _ = local.set_nodelay(true);
     let _ = local.set_read_timeout(Some(Duration::from_secs(1)));
     local.write_all(&first[..first_n])?;

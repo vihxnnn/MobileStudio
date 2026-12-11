@@ -5737,15 +5737,18 @@ impl RustudioApp {
     fn hidden_mcp_tick(&mut self, now: Instant) -> Option<Instant> {
         let ctx = self.egui_ctx.clone()?;
         self.ed.mcp_tick(&ctx);
-        self.ed.mcp.has_work().then(|| now + HIDDEN_MCP_INTERVAL)
+        if self.ed.mcp.has_work() {
+            Some(now + HIDDEN_MCP_INTERVAL)
+        } else {
+            self.ed.mcp.wanted().then(|| now + std::time::Duration::from_millis(200))
+        }
     }
 
     /// What keeps running in a hidden window (Performance > Hidden window).
     /// Fixed-step and harness runs stay frame-driven, so they replay the same.
     fn hidden_interval(&self) -> Option<std::time::Duration> {
         let ed = &self.ed;
-        if rustudio_core::rustudio_settings::performance_value("background") == "pause"
-            || ed.game.fixed_dt.is_some()
+        if ed.game.fixed_dt.is_some()
             || ed.harness.run.screenshot.is_some()
             || ed.harness.run.bench.is_some()
             || ed.harness.selftest.is_some()
@@ -5753,10 +5756,10 @@ impl RustudioApp {
         {
             return None;
         }
-        if ed.game.play.is_some() {
+        if ed.game.play.is_some() && rustudio_core::rustudio_settings::performance_value("background") != "pause" {
             Some(HIDDEN_PLAY_INTERVAL)
         } else {
-            ed.live_session_open().then_some(HIDDEN_LIVE_INTERVAL)
+            ed.cloud_background_work().then_some(HIDDEN_LIVE_INTERVAL)
         }
     }
 
@@ -5774,7 +5777,7 @@ impl RustudioApp {
             ed.last_frame = now;
             ed.game.poll_assets();
             ed.flush_output_changes();
-            if ed.game.play.is_some() {
+            if ed.game.play.is_some() && rustudio_core::rustudio_settings::performance_value("background") != "pause" {
                 let step = ed.game.play_step(dt);
                 ed.play_tick_hidden(step);
             }

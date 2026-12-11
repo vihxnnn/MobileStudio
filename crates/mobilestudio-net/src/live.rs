@@ -442,7 +442,7 @@ struct SharedProgress {
 pub struct LiveSession {
     pub events: mpsc::Receiver<LiveEvent>,
     cancel: Arc<AtomicBool>,
-    commands: mpsc::Sender<LiveEdit>,
+    commands: mpsc::SyncSender<LiveEdit>,
     next_id: Arc<AtomicU64>,
     progress: Arc<SharedProgress>,
     diag: DiagLog,
@@ -478,9 +478,10 @@ impl LiveSession {
         // Bound pending model work: a large place cannot enqueue its entire
         // DataModel while the editor is applying a previous batch.
         let (tx, events) = mpsc::sync_channel(256);
-        // Unbounded: every queued edit must reach the worker in order (a
-        // dropped one leaves the server half-edited); the worker paces them.
-        let (commands, command_rx) = mpsc::channel();
+        // Bound queued edits to avoid an OOM on a stalled mobile connection.
+        // Full queues reject explicitly; the editor marks sync_failed, retains
+        // local edits, and blocks cloud saves rather than pretending they synced.
+        let (commands, command_rx) = mpsc::sync_channel(4096);
         let cancel = Arc::new(AtomicBool::new(false));
         let worker_cancel = cancel.clone();
         let next_id = Arc::new(AtomicU64::new(0));
@@ -587,8 +588,11 @@ impl LiveSession {
     }
     fn send_edit(&self, edit: LiveEdit) -> Result<()> {
         self.commands
-            .send(edit)
-            .map_err(|_| NetError::Other("Team Create edit queue is unavailable".into()))
+            .try_send(edit)
+            .map_err(|e| match e {
+                mpsc::TrySendError::Full(_) => NetError::Other("Team Create edit queue is full; local edit was not synchronized".into()),
+                mpsc::TrySendError::Disconnected(_) => NetError::Other("Team Create edit queue is unavailable".into()),
+            })
     }
     pub fn send_create(
         &self,
@@ -2110,6 +2114,19 @@ impl EditGate {
 mod tests {
     use super::*;
     use crate::replicator::{SchemaClass, SchemaProp};
+
+    #[test]
+    fn full_edit_queue_reports_failure_without_blocking() {
+        let (commands, _reader) = mpsc::sync_channel(1);
+        let (_writer, events) = mpsc::sync_channel(1);
+        let session = LiveSession {
+            events, commands, cancel: Arc::new(AtomicBool::new(false)),
+            next_id: Arc::new(AtomicU64::new(0)), progress: Arc::new(SharedProgress::default()),
+            diag: DiagLog::new(),
+        };
+        assert!(session.send_delete(1).is_ok());
+        assert!(session.send_delete(2).unwrap_err().to_string().contains("queue is full"));
+    }
 
     #[test]
     fn initial_stream_request_matches_studio() {

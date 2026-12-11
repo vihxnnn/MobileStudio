@@ -256,7 +256,7 @@ export async function checkStorageHealth(): Promise<{
       await upstashCommand(["PING"]);
       return { backend, ok: true };
     }
-    return { backend, ok: true };
+    return { backend, ok: false, error: "Persistent relay storage is not configured" };
   } catch (err) {
     return {
       backend,

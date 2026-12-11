@@ -24,6 +24,12 @@ public class McpForegroundService extends Service {
     private static final String CHANNEL_NAME = "MobileStudio MCP Server";
     private static final String CHANNEL_DESC = "MCP server running in background";
     private static final int NOTIFICATION_ID = 0x52534D43;
+    private static volatile boolean foregroundActive = false;
+    private static volatile boolean userStopped = false;
+
+    public static boolean isForegroundActive() { return foregroundActive; }
+    public static boolean wasUserStopped() { return userStopped; }
+    public static void allowStart() { userStopped = false; }
 
     @Override
     public void onCreate() {
@@ -34,11 +40,12 @@ public class McpForegroundService extends Service {
     @Override
     public int onStartCommand(Intent intent, int flags, int startId) {
         if (intent != null && ACTION_STOP.equals(intent.getAction())) {
+            userStopped = true;
             stopForegroundSafe();
             stopSelf();
             return START_NOT_STICKY;
         }
-        if (!startForegroundSafe()) {
+        if (userStopped || !startForegroundSafe()) {
             stopSelf();
         }
         return START_NOT_STICKY;
@@ -155,14 +162,17 @@ public class McpForegroundService extends Service {
             } else {
                 startForeground(NOTIFICATION_ID, notification);
             }
+            foregroundActive = true;
             return true;
         } catch (Throwable t) {
+            foregroundActive = false;
             Log.w(TAG, "Unable to promote McpForegroundService to foreground", t);
             return false;
         }
     }
 
     private void stopForegroundSafe() {
+        foregroundActive = false;
         try {
             stopForeground(STOP_FOREGROUND_REMOVE);
         } catch (Throwable ignored) {

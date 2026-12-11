@@ -15,7 +15,7 @@
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -24,6 +24,11 @@ use serde_json::{json, Value as J};
 
 pub const PROTOCOL_VERSIONS: [&str; 3] = ["2025-06-18", "2025-03-26", "2024-11-05"];
 const MAX_BODY: usize = 64 << 20;
+const MAX_CONNECTIONS: usize = 32;
+struct ConnectionSlot(Arc<AtomicUsize>);
+impl Drop for ConnectionSlot {
+    fn drop(&mut self) { self.0.fetch_sub(1, Ordering::AcqRel); }
+}
 /// How long a connection's thread waits for the editor to answer a call.
 const CALL_TIMEOUT: Duration = Duration::from_secs(20 * 60);
 /// A client not heard from for this long no longer counts as connected.
@@ -96,6 +101,7 @@ pub struct Server {
     pub jobs: Receiver<Job>,
     pub shared: Arc<Mutex<Shared>>,
     stop: Arc<AtomicBool>,
+    listener: std::thread::JoinHandle<()>,
 }
 
 impl Drop for Server {
@@ -112,30 +118,44 @@ impl Server {
         let mut last = String::new();
         for p in port..port.saturating_add(tries.max(1)) {
             match TcpListener::bind(("127.0.0.1", p)) {
-                Ok(listener) => return Ok(Self::serve(listener, p, shared)),
+                Ok(listener) => return Self::serve(listener, p, shared),
                 Err(e) => last = format!("127.0.0.1:{p}: {e}"),
             }
         }
         Err(format!("no free port from {port} ({last})"))
     }
 
-    fn serve(listener: TcpListener, port: u16, shared: Arc<Mutex<Shared>>) -> Server {
+    fn serve(listener: TcpListener, port: u16, shared: Arc<Mutex<Shared>>) -> Result<Server, String> {
         let (tx, jobs) = channel::<Job>();
         let stop = Arc::new(AtomicBool::new(false));
         let stop2 = stop.clone();
         let shared2 = shared.clone();
-        let _ = std::thread::Builder::new().name("mcp-listen".into()).spawn(move || {
+        let active = Arc::new(AtomicUsize::new(0));
+        let listener = std::thread::Builder::new().name("mcp-listen".into()).spawn(move || {
             for stream in listener.incoming() {
                 if stop2.load(Ordering::Acquire) {
                     break;
                 }
-                let Ok(stream) = stream else { continue };
+                let Ok(mut stream) = stream else { continue };
+                if active.fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| (n < MAX_CONNECTIONS).then_some(n + 1)).is_err() {
+                    let _ = stream.set_write_timeout(Some(Duration::from_millis(250)));
+                    let _ = respond(&mut stream, "503 Service Unavailable", &[("Retry-After", "2".into())], b"MCP connection limit reached; retry later");
+                    continue;
+                }
+                let slot = ConnectionSlot(active.clone());
                 let (tx, shared, stop) = (tx.clone(), shared2.clone(), stop2.clone());
-                let _ = std::thread::Builder::new().name("mcp-conn".into()).spawn(move || connection(stream, &tx, &shared, &stop));
+                let _ = std::thread::Builder::new().name("mcp-conn".into()).spawn(move || {
+                    let _slot = slot;
+                    connection(stream, &tx, &shared, &stop);
+                });
             }
-        });
+        }).map_err(|e| format!("Could not start MCP listener: {e}"))?;
         log::info!("MCP server listening on 127.0.0.1:{port}");
-        Server { port, jobs, shared, stop }
+        Ok(Server { port, jobs, shared, stop, listener })
+    }
+
+    pub fn is_running(&self) -> bool {
+        !self.listener.is_finished()
     }
 }
 
@@ -183,7 +203,7 @@ fn read_request(r: &mut BufReader<TcpStream>) -> Result<Option<Request>, String>
             let mut size = String::new();
             r.read_line(&mut size).map_err(|e| e.to_string())?;
             let n = usize::from_str_radix(size.trim().split(';').next().unwrap_or("0"), 16).map_err(|e| e.to_string())?;
-            if req.body.len() + n > MAX_BODY {
+            if n > MAX_BODY.saturating_sub(req.body.len()) {
                 return Err("body too large".into());
             }
             let start = req.body.len();
@@ -246,6 +266,7 @@ fn endpoint(path: &str) -> Option<Option<&str>> {
 
 fn connection(stream: TcpStream, tx: &Sender<Job>, shared: &Arc<Mutex<Shared>>, stop: &AtomicBool) {
     let _ = stream.set_read_timeout(Some(Duration::from_secs(120)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(15)));
     let Ok(mut out) = stream.try_clone() else { return };
     let mut reader = BufReader::new(stream);
     loop {
@@ -554,6 +575,19 @@ mod tests {
         assert_eq!(endpoint("/mcp/"), None);
         assert_eq!(endpoint("/mcp/abc/def"), None);
         assert_eq!(endpoint("/.well-known/oauth-protected-resource"), None);
+    }
+
+    #[test]
+    fn listener_reports_worker_exit() {
+        let server = Server::start(47200, 50, Arc::new(Mutex::new(Shared::default()))).unwrap();
+        assert!(server.is_running());
+        server.stop.store(true, Ordering::Release);
+        let _ = TcpStream::connect(("127.0.0.1", server.port));
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while server.is_running() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(!server.is_running());
     }
 
     #[test]

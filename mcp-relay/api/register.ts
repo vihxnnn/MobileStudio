@@ -43,6 +43,10 @@ export default async function handler(
   }
 
   if (req.method === "POST") {
+    if (getStorageBackend() === "memory") {
+      res.status(503).json({ ok: false, error: "Persistent relay storage is not configured. Configure Turso or Upstash." });
+      return;
+    }
     const body = parseJsonBody(req);
 
     const keyCheck = validateKey(body.key);

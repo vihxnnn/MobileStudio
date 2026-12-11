@@ -161,6 +161,8 @@ pub struct Mcp {
     shared: Arc<Mutex<Shared>>,
     /// Why the server isn't listening (port taken, …).
     pub error: Option<String>,
+    retry_at: Option<Instant>,
+    restore_tunnel: bool,
     pub activity: VecDeque<Activity>,
     pub(crate) pending: Vec<Pending>,
     /// Calls waiting for the person: (job, activity id, asked at).
@@ -192,6 +194,8 @@ impl Default for Mcp {
             server: None,
             shared: Arc::new(Mutex::new(Shared::default())),
             error: None,
+            retry_at: None,
+            restore_tunnel: false,
             activity: VecDeque::new(),
             pending: Vec::new(),
             confirm: VecDeque::new(),
@@ -281,6 +285,7 @@ impl Mcp {
     }
 
     pub fn toggle_public_tunnel(&mut self) {
+        self.restore_tunnel = false;
         if self.tunnel.is_some() {
             self.tunnel = None;
             self.sync_android_foreground_service();
@@ -361,26 +366,57 @@ impl Mcp {
         }
         // A port change restarts it.
         if self.server.as_ref().is_some_and(|s| !(port..port.saturating_add(settings::PORT_TRIES)).contains(&s.port)) {
+            self.restore_tunnel |= self.tunnel.is_some();
             self.stop_server();
         }
-        if want && self.server.is_none() && self.error.is_none() {
+        if want && self.server.as_ref().is_some_and(|s| !s.is_running()) {
+            self.restore_tunnel |= self.tunnel.is_some();
+            self.stop_server();
+            self.error = Some("MCP listener stopped; retrying".into());
+            self.retry_at = Some(Instant::now() + Duration::from_secs(3));
+        }
+        if want && self.server.is_none() && self.retry_at.is_none_or(|at| Instant::now() >= at) {
             match Server::start(port, settings::PORT_TRIES, self.shared.clone()) {
                 Ok(s) => {
                     self.error = None;
                     self.server = Some(s);
+                    self.retry_at = None;
+                    if std::mem::take(&mut self.restore_tunnel) { self.toggle_public_tunnel(); }
                     self.sync_android_foreground_service();
                 }
-                Err(e) => self.error = Some(e),
+                Err(e) => {
+                    self.error = Some(e);
+                    self.retry_at = Some(Instant::now() + Duration::from_secs(5));
+                }
             }
         } else if !want && self.server.is_some() {
+            self.restore_tunnel = false;
             self.stop_server();
         }
         if !want {
             self.error = None;
+            self.retry_at = None;
+            self.restore_tunnel = false;
+        } else {
+            if self.tunnel.as_ref().is_some_and(|t| !t.snapshot().running) {
+                if let Some(t) = &self.tunnel { t.stop_for_recovery(); }
+                self.tunnel = None;
+                self.restore_tunnel = true;
+                self.retry_at = Some(Instant::now() + Duration::from_secs(5));
+            }
+            if self.restore_tunnel && self.server.is_some() && self.retry_at.is_none_or(|at| Instant::now() >= at) {
+                self.restore_tunnel = false;
+                self.retry_at = None;
+                self.toggle_public_tunnel();
+            }
+            ctx.request_repaint_after(Duration::from_secs(1));
         }
     }
 
     fn stop_server(&mut self) {
+        if self.restore_tunnel {
+            if let Some(t) = &self.tunnel { t.stop_for_recovery(); }
+        }
         self.tunnel = None;
         self.server = None;
         self.sync_android_foreground_service();
@@ -401,6 +437,8 @@ impl Mcp {
     /// Retries listening after an error (the panel's button, a port change).
     pub fn retry(&mut self) {
         self.error = None;
+        self.retry_at = None;
+        self.restore_tunnel |= self.tunnel.is_some();
         self.stop_server();
     }
 
@@ -484,7 +522,8 @@ impl crate::app::Editor {
         if self.mcp.server.is_none() {
             return;
         }
-        let jobs: Vec<Job> = self.mcp.server.as_ref().map(|s| s.jobs.try_iter().collect()).unwrap_or_default();
+        let jobs: Vec<Job> = self.mcp.server.as_ref().map(|s| s.jobs.try_iter().take(8).collect()).unwrap_or_default();
+        if jobs.len() == 8 { ctx.request_repaint(); }
         for job in jobs {
             let act = self.mcp.log_start(&job);
             match self.mcp_gate(&job) {

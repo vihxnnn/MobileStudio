@@ -458,6 +458,8 @@ struct LiveView {
     universe: u64,
     document_id: Option<u64>,
     requested_document_id: u64,
+    requested_revision: u64,
+    background_join: bool,
     owner_user: Option<u64>,
     own_player: Option<u64>,
     publish_service: Option<u64>,
@@ -2780,7 +2782,7 @@ impl Editor {
                 self.cloud.open_error = None;
                 self.cloud.live = Some(LiveView {
                     session, model: rustudio_net::model::LiveModel::new(),
-                    origin: self.cloud.live_origin.take().or(existing_origin), place, universe, document_id: None, requested_document_id: self.game.doc.id,
+                    origin: self.cloud.live_origin.take().or(existing_origin), place, universe, document_id: None, requested_document_id: self.game.doc.id, requested_revision: self.game.doc.revision, background_join: background,
                     owner_user: None, own_player: None, publish_service: None, save_pending: None, save_confirmation_uncertain: false, sync_failed: false, backlogged: false, drafts: crate::live_drafts::DraftStore::for_place(place), script_service: None, script_configuration_sent: false, next_script_request: 1, script_commits: HashMap::new(),
                     last_presence: std::time::Instant::now(), last_camera: None, labels: HashMap::new(), deleted: HashMap::new(), sent: Default::default(), unsynced: Vec::new(), sync_issues: Vec::new(), sync_dialog_debounce: None, sync_dialog_ack_count: 0, created_ids: HashSet::new(), collaborators: HashSet::new(), players: HashMap::new(), selections: HashMap::new(), last_selection: None, last_activity: std::time::Instant::now(), last_active: None, saved_terrain: None, terrain_lods: HashMap::new(), last_terrain: None,
                 });
@@ -2924,9 +2926,30 @@ impl Editor {
                 return;
             }
         }
+        if self.game.play_saved_doc().is_some() {
+            ctx.request_repaint_after(std::time::Duration::from_millis(500));
+            return;
+        }
+        if fb.reconnect_revision.is_some_and(|r| r != self.game.doc.revision || self.game.doc.dirty()) {
+            if self.cloud.live.as_ref().is_some_and(|l| l.document_id.is_none() && l.background_join && l.place == fb.place_id && l.requested_document_id == self.game.doc.id) {
+                self.cloud.drop_live();
+                self.cloud.join = None;
+            }
+            self.cloud.tc_fallback = None;
+            self.autosave.request_recovery(&self.game.doc);
+            self.warn("Automatic Team Create reconnect paused to protect your local edits.");
+            return;
+        }
         let now = std::time::Instant::now();
         if let Some(attempt) = fb.due_auto_attempt(now) {
             if self.cloud.network_quality.quality.is_offline() {
+                if fb.reconnect_revision.is_some() {
+                    fb.stage = crate::live_sync::TeamCreateFallbackStage::ScheduledAutoEnable {
+                        attempt, retry_at: now + std::time::Duration::from_secs(10),
+                    };
+                    ctx.request_repaint_after(std::time::Duration::from_secs(1));
+                    return;
+                }
                 let name = fb.display_name();
                 fb.on_offline_defer(attempt);
                 self.warn(format!(
@@ -2935,8 +2958,13 @@ impl Editor {
             } else {
                 let universe_id = fb.universe_id;
                 let place_id = fb.place_id;
+                let reconnect = fb.reconnect_revision.is_some();
                 fb.mark_enabling(attempt);
-                self.start_tc_fallback_enable(universe_id, place_id, attempt);
+                if reconnect {
+                    self.open_team_create_inner(universe_id, place_id, true);
+                } else {
+                    self.start_tc_fallback_enable(universe_id, place_id, attempt);
+                }
             }
         }
         if self.cloud.tc_fallback.as_ref().is_some_and(|fb| {
@@ -3005,6 +3033,13 @@ impl Editor {
 
     /// A Team Create session is open (joining or joined).
     pub fn live_session_open(&self)->bool { self.cloud.live.is_some() }
+
+    pub fn cloud_background_work(&self) -> bool {
+        self.cloud.live.is_some() || self.cloud.tc_fallback.as_ref().is_some_and(|fb| {
+            matches!(fb.stage, crate::live_sync::TeamCreateFallbackStage::ScheduledAutoEnable { .. }
+                | crate::live_sync::TeamCreateFallbackStage::EnablingTeamCreate { .. })
+        })
+    }
 
     pub fn live_team_create_place(&self)->Option<u64> {
         self.cloud.live.as_ref().filter(|l|l.document_id==Some(self.game.doc.id)).map(|l|l.place)
@@ -3718,6 +3753,18 @@ impl Editor {
                     }
                 }
                 LiveEvent::Ready => {
+                    if live.document_id.is_none()
+                        && live.background_join
+                        && (self.game.doc.dirty() || self.game.doc.revision != live.requested_revision
+                            || self.cloud.tc_fallback.as_ref().and_then(|fb| fb.reconnect_revision).is_some_and(|r| r != self.game.doc.revision))
+                    {
+                        self.autosave.request_recovery(&self.game.doc);
+                        self.cloud.tc_fallback = None;
+                        self.cloud.join = None;
+                        self.warn("Team Create reconnected, but local edits were made while offline. Kept your document; save a local copy before reopening the live place.");
+                        keep = false;
+                        break;
+                    }
                     self.cloud.join = None;
                     if self
                         .cloud
@@ -4036,11 +4083,38 @@ impl Editor {
             ctx.request_repaint_after(std::time::Duration::from_millis(interval_ms));
         } else {
             self.cloud.sync_dialog = None;
+            let reconnect_clean = live.document_id == Some(self.game.doc.id)
+                && !self.game.doc.dirty()
+                && !live.sync_failed && live.unsynced.is_empty()
+                && !live.sent.iter().any(|(at, _)| at.elapsed() <= UNCONFIRMED_WINDOW)
+                && live.drafts.ids().next().is_none()
+                && live.script_commits.is_empty() && live.save_pending.is_none()
+                && !live.save_confirmation_uncertain
+                && self.cloud.ended_live.as_ref().is_some_and(|ended| {
+                    let reason = ended.reason.to_ascii_lowercase();
+                    !["unsupported version", "protocol mismatch", "could not read an edit",
+                        "same account joined", "error processing ticket", "rejected"]
+                        .iter().any(|s| reason.contains(*s))
+                });
             self.fail_live_save(&mut live, "Team Create disconnected before confirming the save; check Version History before retrying");
             if live.document_id == Some(self.game.doc.id)
                 && (self.game.doc.dirty() || live.sync_failed || !live.unsynced.is_empty() || !live.sent.is_empty())
             {
                 self.autosave.request_recovery(&self.game.doc);
+            }
+            if reconnect_clean {
+                let name = live.origin.as_ref().map(|o| o.name.clone()).unwrap_or_default();
+                let mut fb = crate::live_sync::TeamCreateFallback::begin_for_open_doc(
+                    live.universe, live.place, name, self.game.doc.id,
+                    "Connection ended".into(), std::time::Instant::now());
+                fb.reconnect_revision = Some(self.game.doc.revision);
+                // Give transient network failures a moment to recover.
+                fb.stage = crate::live_sync::TeamCreateFallbackStage::ScheduledAutoEnable {
+                    attempt: 1, retry_at: std::time::Instant::now() + std::time::Duration::from_secs(3),
+                };
+                self.cloud.tc_fallback = Some(fb);
+                self.info("Team Create disconnected; reconnecting the clean document in the background");
+                ctx.request_repaint_after(std::time::Duration::from_millis(500));
             }
         }
     }
@@ -5986,8 +6060,13 @@ impl Editor {
             if let Some(fb) = self.cloud.tc_fallback.as_mut() {
                 let universe_id = fb.universe_id;
                 let place_id = fb.place_id;
+                let reconnect = fb.reconnect_revision.is_some();
                 let attempt = fb.request_manual_retry();
-                self.start_tc_fallback_enable(universe_id, place_id, attempt);
+                if reconnect {
+                    self.open_team_create_inner(universe_id, place_id, true);
+                } else {
+                    self.start_tc_fallback_enable(universe_id, place_id, attempt);
+                }
             }
         } else if dismiss {
             if let Some(fb) = self.cloud.tc_fallback.as_mut() {
