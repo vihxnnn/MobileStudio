@@ -181,7 +181,8 @@ impl AsyncUdpSocket for RuppSocket {
         }
         let mut raw = [0u8; 2048];
         let mut count = 0usize;
-        while count < max_batch {
+        let mut inspected = 0usize;
+        while count < max_batch && inspected < 64 {
             let (n, from) = if count == 0 {
                 let mut rb = tokio::io::ReadBuf::new(&mut raw);
                 match self.io.poll_recv_from(cx, &mut rb) {
@@ -196,6 +197,7 @@ impl AsyncUdpSocket for RuppSocket {
                     Err(_) => break,
                 }
             };
+            inspected += 1;
             let d = &raw[..n];
             if from != self.relay {
                 continue;
@@ -220,6 +222,11 @@ impl AsyncUdpSocket for RuppSocket {
         if count > 0 {
             self.stats.lock().unwrap().0 += count as u64;
             return Poll::Ready(Ok(count));
+        }
+        // A burst of invalid packets may exhaust the budget without
+        // registering a fresh readiness waiter. Re-poll cooperatively.
+        if inspected >= 64 {
+            cx.waker().wake_by_ref();
         }
         Poll::Pending
     }

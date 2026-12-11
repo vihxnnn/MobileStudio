@@ -1171,6 +1171,9 @@ mod tests {
         assert!(v("v0.3.3") > v("v0.3.3-alpha.1"));
         assert!(v("v0.4.0") > v("v0.3.3-alpha.1"));
         assert!(v("v0.3.2") <= v("v0.3.2"));
+        assert!(v("v1.0.8-r1") > v("v1.0.8"));
+        assert!(v("v1.0.8-r2") > v("v1.0.8-r1"));
+        assert_eq!(v("v1.0.8r1"), v("v1.0.8-r1"));
         // This build's own version parses, whatever its suffix.
         assert!(version_of(env!("CARGO_PKG_VERSION")).is_some());
     }

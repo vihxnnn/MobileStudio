@@ -17,7 +17,7 @@ serde_json = { version = "1", features = ["preserve_order"] }
 # the SessionCrypto-over-TLS layer.
 quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "rustls-ring"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
-tokio = { version = "1", features = ["rt", "net", "time", "macros"] }
+tokio = { version = "1", features = ["rt-multi-thread", "net", "time", "macros"] }
 # replicator payloads (schema, initial-stream chunks, instance batches) are zstd frames
 zstd = "0.13"
 base64 = "0.23"

@@ -4386,6 +4386,9 @@ impl Editor {
     fn save_linked_cloud(&mut self, vt: VersionType, overwrite: bool, from_dialog: bool) -> Result<(), String> {
         self.check_cloud_submission()?;
         if let Some(live) = self.cloud.live.as_mut().filter(|live| live.document_id == Some(self.game.doc.id)) {
+            if live.model.parked_count() != 0 {
+                return Err(format!("Team Create still has {} instances waiting for missing parents. Save a local copy and reopen the live place before publishing.", live.model.parked_count()));
+            }
             if live.sync_failed {
                 return Err("Some local edits have not synchronized; retain a local copy and reopen the live place before saving".into());
             }
@@ -6472,7 +6475,7 @@ impl Editor {
             ui.horizontal_wrapped(|ui| {
                 if ui
                     .button("Continue Anyway")
-                    .on_hover_text("Dismiss this warning and allow saving despite the listed sync issues")
+                    .on_hover_text("Dismiss this warning; unresolved missing parents still block publishing")
                     .clicked()
                 {
                     action = Some(0);
@@ -6500,14 +6503,27 @@ impl Editor {
                 if let Some(live) = self.cloud.live.as_mut() {
                     live.sync_dialog_ack_count = live.total_sync_issue_count();
                     live.sync_dialog_debounce = None;
-                    live.sync_failed = false;
-                    live.unsynced.clear();
-                    let _ = live.session.reset_failed(Vec::new(), true);
+                    // Acknowledging the warning is not repairing missing parents.
+                    // Preserve other failures too while the snapshot is incomplete.
+                    if live.model.parked_count() == 0 {
+                        live.sync_failed = false;
+                        live.unsynced.clear();
+                        let _ = live.session.reset_failed(Vec::new(), true);
+                    }
                 }
                 self.cloud.sync_dialog = None;
                 self.info("Team Create: continuing despite sync warnings; click the status bar badge to review them");
             }
             Some(1) => {
+                // Never retry an incomplete join by replacing a dirty document.
+                if self.cloud.live.as_ref().is_some_and(|live| live.model.parked_count() > 0
+                    && (self.game.doc.dirty() || live.queued_since_save != 0 || !live.unsynced.is_empty()
+                        || live.drafts.ids().next().is_some() || !live.script_commits.is_empty()
+                        || live.save_pending.is_some() || live.save_confirmation_uncertain)) {
+                    self.autosave.request_recovery(&self.game.doc);
+                    self.warn("Team Create: retained local edits. Save a local copy before retrying the incomplete join.");
+                    return;
+                }
                 // Retry: clear failed IDs on the worker and re-mark affected instances for re-sync.
                 let mut rejoin: Option<(u64, u64)> = None;
                 let mut retry_marks: Vec<(rbx_types::Ref, Option<String>)> = Vec::new();

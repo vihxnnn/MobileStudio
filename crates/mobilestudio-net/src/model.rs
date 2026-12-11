@@ -176,6 +176,20 @@ impl LiveModel {
         inst.properties.insert("Attributes".into(), Variant::Attributes(attributes));
     }
 
+    // Parked children still have server IDs. A subsequent reparent/delete
+    // must affect that record rather than silently leaving a stale orphan.
+    fn take_parked(&mut self, id: u64) -> Option<PendingInstance> {
+        let (parent, index) = self.pending.iter().find_map(|(&parent, children)| {
+            children.iter().position(|c| c.id == id).map(|index| (parent, index))
+        })?;
+        let children = self.pending.get_mut(&parent)?;
+        let child = children.remove(index);
+        if children.is_empty() {
+            self.pending.remove(&parent);
+        }
+        Some(child)
+    }
+
     /// Apply one op. Unknown/undecoded ops are ignored safely.
     pub fn apply(&mut self, op: RepOp) {
         match op {
@@ -189,6 +203,10 @@ impl LiveModel {
             RepOp::ChangeProperty { id, name, value } => {
                 if let Some(r) = self.refs.get(id) {
                     self.apply_props(r, &[(name, value)]);
+                } else if let Some(child) = self.pending.values_mut()
+                    .flatten().find(|child| child.id == id) {
+                    child.props.retain(|(key, _)| key != &name);
+                    child.props.push((name, value));
                 }
             }
             RepOp::ChangeAttribute { id, name, value } => {
@@ -197,7 +215,14 @@ impl LiveModel {
                 }
             }
             RepOp::DeleteInstance { id } => {
-                self.pending.remove(&id);
+                self.take_parked(id);
+                // Remove parked descendants as well, without recursion.
+                let mut pending_deletes = vec![id];
+                while let Some(parent) = pending_deletes.pop() {
+                    if let Some(children) = self.pending.remove(&parent) {
+                        pending_deletes.extend(children.into_iter().map(|c| c.id));
+                    }
+                }
                 if let Some(r) = self.refs.get(id) {
                     if r != self.dom.root_ref() && self.dom.get_by_ref(r).is_some() {
                         let mut doomed = vec![r];
@@ -212,6 +237,11 @@ impl LiveModel {
                 }
             }
             RepOp::Reparent { id, parent } => {
+                if id == parent { return; }
+                if let Some(child) = self.take_parked(id) {
+                    self.new_instance(child.id, child.class, (parent != 0).then_some(parent), child.props);
+                    return;
+                }
                 if let (Some(r), Some(p)) = (
                     self.refs.get(id).filter(|r| self.dom.get_by_ref(*r).is_some()),
                     if parent == 0 {
@@ -1508,6 +1538,32 @@ mod tests {
             .collect();
         assert_eq!(kids, vec![("SpecialMesh".to_string(), "Mesh".to_string()), ("StringValue".to_string(), "Named".to_string())]);
         assert_eq!(m.dom().get_by_ref(m.reference(5).unwrap()).unwrap().name, "Wedge");
+        assert_eq!(m.parked_count(), 0);
+    }
+
+    #[test]
+    fn parked_child_reparent_and_property_update_are_not_lost() {
+        let mut m = LiveModel::new();
+        m.apply(RepOp::NewInstance { id: 1, class: "DataModel".into(), parent: None, props: vec![] });
+        m.apply(RepOp::NewInstance { id: 2, class: "Folder".into(), parent: Some(1), props: vec![] });
+        m.apply(RepOp::NewInstance { id: 3, class: "Part".into(), parent: Some(99), props: vec![] });
+        m.apply(RepOp::ChangeProperty { id: 3, name: "Name".into(), value: PropValue::String("Updated".into()) });
+        m.apply(RepOp::Reparent { id: 3, parent: 2 });
+        let child = m.dom().get_by_ref(m.reference(3).unwrap()).unwrap();
+        assert_eq!(child.parent(), m.reference(2).unwrap());
+        assert_eq!(child.name, "Updated");
+        assert_eq!(m.parked_count(), 0);
+    }
+
+    #[test]
+    fn deleted_parked_child_does_not_reappear() {
+        let mut m = LiveModel::new();
+        m.apply(RepOp::NewInstance { id: 3, class: "Part".into(), parent: Some(99), props: vec![] });
+        m.apply(RepOp::NewInstance { id: 4, class: "Attachment".into(), parent: Some(3), props: vec![] });
+        m.apply(RepOp::DeleteInstance { id: 3 });
+        m.apply(RepOp::NewInstance { id: 99, class: "Folder".into(), parent: None, props: vec![] });
+        assert!(m.reference(3).is_none());
+        assert!(m.reference(4).is_none());
         assert_eq!(m.parked_count(), 0);
     }
 

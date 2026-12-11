@@ -774,7 +774,12 @@ fn prepare_and_run(
         let shared_cache = handshake::shared_string_cache_message(&[])?;
         let sync_bytes = handshake::protocol_sync(&sync, &raw);
         let ticket_bytes = handshake::submit_ticket(&ticket, &joined.join, &raw);
-        let runtime = tokio::runtime::Builder::new_current_thread()
+        // Packet decoding is synchronous inside the receive task. A single
+        // runtime thread lets a large compressed frame delay QUIC timers and
+        // the ping worker together. Keep two workers even on mobile.
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .thread_name("team-create-net")
             .enable_all()
             .build()
             .map_err(|_| NetError::Other("Could not start Team Create network runtime".into()))?;
@@ -1728,8 +1733,9 @@ async fn run(
                         tokio::spawn(receive_lane(place, stream, tx.clone(), cancel.clone(), seen_sync.clone(), initial.clone(), lane_ended.clone(), shared_schema.clone(), next_id.clone(), progress.clone(), diag.clone()));
                     }
                     Err(e) => {
-                        let msg = format!("The Team Create connection ended: {e}");
                         let stats = connection.stats();
+                        let msg = format!("The Team Create connection ended: {e} (RTT={}ms, sent_packets={}, lost_packets={}, cwnd={})",
+                            stats.path.rtt.as_millis(), stats.path.sent_packets, stats.path.lost_packets, stats.path.cwnd);
                         diag.log_line(format!("QUIC connection ended (accept_uni): {e}; stats={stats:?}"));
                         log::warn!("Team Create transport ended (place={place}): {e}; RTT={}ms sent_packets={} lost_packets={} cwnd={}",
                             stats.path.rtt.as_millis(), stats.path.sent_packets, stats.path.lost_packets, stats.path.cwnd);
