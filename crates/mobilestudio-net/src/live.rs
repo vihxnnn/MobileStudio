@@ -85,8 +85,14 @@ const SEND_TIMEOUT: Duration = Duration::from_secs(30);
 /// Edits written to the replication stream per 20 ms tick, at most: a
 /// plugin's burst (hundreds of creates, megabytes of Source) goes out over
 /// several ticks, so pings and replication control keep their turn.
-const EDITS_PER_TICK: usize = 64;
-const BYTES_PER_TICK: usize = 1 << 20;
+#[cfg(target_os = "android")]
+const EDITS_PER_TICK: usize = 8;
+#[cfg(not(target_os = "android"))]
+const EDITS_PER_TICK: usize = 32;
+#[cfg(target_os = "android")]
+const BYTES_PER_TICK: usize = 128 << 10;
+#[cfg(not(target_os = "android"))]
+const BYTES_PER_TICK: usize = 512 << 10;
 /// Written edits kept for the log line a server-ended session prints.
 const RECENT_EDITS: usize = 32;
 
@@ -1205,6 +1211,9 @@ async fn receive_lane(
             use std::io::Write;
             let _ = file.write_all(&rtcio::frame(&frame));
         }
+        // Buffered frames can be immediately ready for a long burst. Give
+        // the independent heartbeat and QUIC driver scheduling opportunities.
+        tokio::task::yield_now().await;
         if !primary || frame.is_empty() {
             continue;
         }
@@ -1503,6 +1512,60 @@ async fn wait_cancelled(cancel: &AtomicBool) {
     }
 }
 
+// The application ping has its own QUIC lane. A blocked replication write
+// must never hold up this heartbeat. Dropping the guard stops the worker on
+// every exit, including a retry before Ready.
+struct PingWorker(tokio::task::JoinHandle<()>);
+impl Drop for PingWorker {
+    fn drop(&mut self) { self.0.abort(); }
+}
+
+fn spawn_ping_worker(
+    mut ping: quinn::SendStream,
+    connection: quinn::Connection,
+    cancel: Arc<AtomicBool>,
+    diag: DiagLog,
+) -> PingWorker {
+    PingWorker(tokio::spawn(async move {
+        // Prefer the small heartbeat over queued model data. Both lanes still
+        // use the same authenticated connection and congestion controller.
+        let _ = ping.set_priority(10);
+        let mut ticks = tokio::time::interval(Duration::from_secs(1));
+        ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        ticks.tick().await;
+        loop {
+            tokio::select! {
+                _ = connection.closed() => break,
+                _ = wait_cancelled(&cancel) => break,
+                _ = ticks.tick() => {}
+            }
+            let timestamp = SystemTime::now().duration_since(UNIX_EPOCH)
+                .unwrap_or_default().as_micros() as u64;
+            let message = rtcio::ping_message(timestamp);
+            let result = tokio::select! {
+                _ = connection.closed() => break,
+                _ = wait_cancelled(&cancel) => break,
+                result = tokio::time::timeout(SEND_TIMEOUT, rtcio::send(&mut ping, &message)) => result,
+            };
+            match result {
+                Ok(Ok(())) => {}
+                Ok(Err(e)) => {
+                    diag.log_line(format!("Independent Team Create ping failed: {e}"));
+                    connection.close(0u32.into(), b"ping write failed");
+                    break;
+                }
+                Err(_) => {
+                    // A timed-out write_all may have sent a partial frame.
+                    // Never retry on that stream: reconnect instead.
+                    diag.log_line("Independent Team Create ping write timed out");
+                    connection.close(0u32.into(), b"ping write timeout");
+                    break;
+                }
+            }
+        }
+    }))
+}
+
 async fn run(
     place: u64,
     targets: &[QuicTarget],
@@ -1599,7 +1662,7 @@ async fn run(
             return Ok(RunOutcome::Finished);
         }
     };
-    let (_held_lanes, mut replication, _replication_control, _ping_control, _zero_control, mut ping) = match setup_result {
+    let (_held_lanes, mut replication, _replication_control, _ping_control, _zero_control, ping) = match setup_result {
         Ok(Ok((held, rep, rep_ctrl, ping_ctrl, zero_ctrl, ping, opening_count, opening_bytes))) => {
             diag.log_line(format!(
                 "Lanes opened and handshake sent ({opening_count} msgs, {opening_bytes} bytes, {}ms)",
@@ -1627,7 +1690,9 @@ async fn run(
     initial.lock().unwrap_or_else(|e| e.into_inner()).handshake_at = Instant::now();
     let mut interval = tokio::time::interval(Duration::from_millis(20));
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-    let mut last_ping = Instant::now();
+    let _ping_worker = spawn_ping_worker(ping, connection.clone(), cancel.clone(), diag.clone());
+    let mut last_rep_control = Instant::now();
+    let mut last_transport_diag = Instant::now();
     let mut last_diag_tick = Instant::now();
     let mut control_started = false;
     let mut ready = false;
@@ -1664,7 +1729,10 @@ async fn run(
                     }
                     Err(e) => {
                         let msg = format!("The Team Create connection ended: {e}");
-                        diag.log_line(format!("QUIC connection ended (accept_uni): {e}"));
+                        let stats = connection.stats();
+                        diag.log_line(format!("QUIC connection ended (accept_uni): {e}; stats={stats:?}"));
+                        log::warn!("Team Create transport ended (place={place}): {e}; RTT={}ms sent_packets={} lost_packets={} cwnd={}",
+                            stats.path.rtt.as_millis(), stats.path.sent_packets, stats.path.lost_packets, stats.path.cwnd);
                         if !ready && !cancel.load(Ordering::Acquire) {
                             connection.close(0u32.into(), b"retry");
                             return Ok(RunOutcome::RetryableBeforeReady(msg));
@@ -1720,21 +1788,21 @@ async fn run(
                         sent_stream_request = true;
                     }
                 }
-                if send_err.is_none() && last_ping.elapsed() >= Duration::from_secs(1) {
-                    let timestamp = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_micros() as u64;
-                    match tokio::time::timeout(SEND_TIMEOUT, rtcio::send(&mut ping, &rtcio::ping_message(timestamp))).await {
+                // Replication control remains ordered on its original lane;
+                // independent pings do not need to wait for it.
+                if send_err.is_none() && control_started && last_rep_control.elapsed() >= Duration::from_secs(1) {
+                    match tokio::time::timeout(SEND_TIMEOUT, rtcio::send(&mut replication, &REP_CONTROL)).await {
                         Ok(Ok(())) => {}
-                        Ok(Err(e)) => send_err = Some(format!("The Team Create connection ended during keepalive: {e}")),
-                        Err(_) => send_err = Some("Team Create keepalive timed out".into()),
+                        Ok(Err(e)) => send_err = Some(format!("The Team Create connection ended during replication keepalive: {e}")),
+                        Err(_) => send_err = Some("Team Create replication keepalive timed out".into()),
                     }
-                    if send_err.is_none() && control_started {
-                        match tokio::time::timeout(SEND_TIMEOUT, rtcio::send(&mut replication, &REP_CONTROL)).await {
-                            Ok(Ok(())) => {}
-                            Ok(Err(e)) => send_err = Some(format!("The Team Create connection ended during replication keepalive: {e}")),
-                            Err(_) => send_err = Some("Team Create keepalive timed out".into()),
-                        }
-                    }
-                    last_ping = Instant::now();
+                    last_rep_control = Instant::now();
+                }
+                if ready && last_transport_diag.elapsed() >= Duration::from_secs(5) {
+                    let stats = connection.stats();
+                    diag.log_line(format!("Live QUIC: RTT={}ms sent_packets={} lost_packets={} cwnd={}",
+                        stats.path.rtt.as_millis(), stats.path.sent_packets, stats.path.lost_packets, stats.path.cwnd));
+                    last_transport_diag = Instant::now();
                 }
                 let mut written = 0;
                 let edit_slice = Instant::now();
@@ -1819,6 +1887,7 @@ async fn run(
                     }
                 }
                 if let Some(err) = send_err {
+                    diag.log_line(format!("Replication write failure: {err}; stats={:?}", connection.stats()));
                     if !ready {
                         connection.close(0u32.into(), b"send failed before ready");
                         return Ok(RunOutcome::RetryableBeforeReady(err));

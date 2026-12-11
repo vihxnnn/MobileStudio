@@ -447,6 +447,7 @@ struct LiveSave {
     vt: VersionType,
     from_dialog: bool,
     sent: Option<std::time::Instant>,
+    queued_at_request: u64,
     requested: std::time::Instant,
 }
 
@@ -485,6 +486,8 @@ struct LiveView {
     /// Document edits queued, newest last: (when, what), for the report a
     /// disconnect gives of edits the server may not have applied.
     sent: std::collections::VecDeque<(std::time::Instant,String)>,
+    /// Queued document operations not covered by a confirmed save.
+    queued_since_save: u64,
     /// Edits that were not sent at all this session.
     unsynced: Vec<String>,
     /// Structured deduplicated sync issues for the Sync Warning Dialog.
@@ -2784,7 +2787,7 @@ impl Editor {
                     session, model: rustudio_net::model::LiveModel::new(),
                     origin: self.cloud.live_origin.take().or(existing_origin), place, universe, document_id: None, requested_document_id: self.game.doc.id, requested_revision: self.game.doc.revision, background_join: background,
                     owner_user: None, own_player: None, publish_service: None, save_pending: None, save_confirmation_uncertain: false, sync_failed: false, backlogged: false, drafts: crate::live_drafts::DraftStore::for_place(place), script_service: None, script_configuration_sent: false, next_script_request: 1, script_commits: HashMap::new(),
-                    last_presence: std::time::Instant::now(), last_camera: None, labels: HashMap::new(), deleted: HashMap::new(), sent: Default::default(), unsynced: Vec::new(), sync_issues: Vec::new(), sync_dialog_debounce: None, sync_dialog_ack_count: 0, created_ids: HashSet::new(), collaborators: HashSet::new(), players: HashMap::new(), selections: HashMap::new(), last_selection: None, last_activity: std::time::Instant::now(), last_active: None, saved_terrain: None, terrain_lods: HashMap::new(), last_terrain: None,
+                    last_presence: std::time::Instant::now(), last_camera: None, labels: HashMap::new(), deleted: HashMap::new(), sent: Default::default(), queued_since_save: 0, unsynced: Vec::new(), sync_issues: Vec::new(), sync_dialog_debounce: None, sync_dialog_ack_count: 0, created_ids: HashSet::new(), collaborators: HashSet::new(), players: HashMap::new(), selections: HashMap::new(), last_selection: None, last_activity: std::time::Instant::now(), last_active: None, saved_terrain: None, terrain_lods: HashMap::new(), last_terrain: None,
                 });
                 self.info(if background {
                     format!("Reconnecting Team Create for place {place} in the background…")
@@ -3225,7 +3228,11 @@ impl Editor {
                 }
             };
             match result {
-                Ok(()) => live.sent.push_back((std::time::Instant::now(), label)),
+                Ok(()) => {
+                    live.queued_since_save = live.queued_since_save.saturating_add(1);
+                    live.sent.push_back((std::time::Instant::now(), label));
+                    if live.sent.len() > 4096 { live.sent.pop_front(); }
+                },
                 Err(error) => {
                     live.sync_failed = true;
                     self.warn(format!("Team Create: {label} was not sent: {error}"));
@@ -3261,7 +3268,7 @@ impl Editor {
     /// edits; a reset drops whatever it had not processed).
     fn report_live_loss(&mut self, live: &LiveView) {
         let recent: Vec<&String> = live.sent.iter().filter(|(at, _)| at.elapsed() <= UNCONFIRMED_WINDOW).map(|(_, l)| l).collect();
-        if live.unsynced.is_empty() && recent.is_empty() { return; }
+        if live.unsynced.is_empty() && live.queued_since_save == 0 { return; }
         let list = |items: &[&String]| {
             let mut text = items.iter().take(12).map(|l| format!("\n  • {l}")).collect::<String>();
             if items.len() > 12 { text += &format!("\n  … and {} more (all in the log)", items.len() - 12); }
@@ -3272,8 +3279,11 @@ impl Editor {
             let items: Vec<&String> = live.unsynced.iter().collect();
             message += &format!("\n{} local edit(s) never reached the server:{}", items.len(), list(&items));
         }
+        if live.queued_since_save != 0 {
+            message += &format!("\n{} edit(s) queued since the last confirmed save have uncertain server status.", live.queued_since_save);
+        }
         if !recent.is_empty() {
-            message += &format!("\n{} edit(s) sent in the last {} s before the disconnect may not have been applied:{}", recent.len(), UNCONFIRMED_WINDOW.as_secs(), list(&recent));
+            message += &format!("\nRecent queued operations (not server acknowledgments):{}", list(&recent));
         }
         message += "\nKeep a local copy (File > Save As), then reopen the live place and compare.";
         for label in live.unsynced.iter().chain(recent.iter().copied()) { log::warn!("Team Create edit possibly not on the server (place={}): {label}", live.place); }
@@ -3337,6 +3347,7 @@ impl Editor {
                     match live.session.send_event(service,"TeamCreatePublishService".into(),"TeamCreatePlaceUploadRequest".into(),vec![options]) {
                         Ok(()) => {
                             save.sent = Some(std::time::Instant::now());
+                            save.queued_at_request = live.queued_since_save;
                             save.revision = self.game.doc.revision;
                         },
                         Err(error) => self.fail_live_save(&mut live, error.to_string()),
@@ -3575,6 +3586,10 @@ impl Editor {
                                             origin.version = version;
                                         }
                                         self.cloud.last_saved = Some((version, save.vt));
+                                    }
+                                    live.queued_since_save = live.queued_since_save.saturating_sub(save.queued_at_request);
+                                    if let Some(at) = save.sent {
+                                        live.sent.retain(|(queued, _)| *queued > at);
                                     }
                                     self.game.doc.mark_saved_at(save.revision);
                                     // Never discard a recovery snapshot for edits made after the save request.
@@ -4086,7 +4101,7 @@ impl Editor {
             let reconnect_clean = live.document_id == Some(self.game.doc.id)
                 && !self.game.doc.dirty()
                 && !live.sync_failed && live.unsynced.is_empty()
-                && !live.sent.iter().any(|(at, _)| at.elapsed() <= UNCONFIRMED_WINDOW)
+                && live.queued_since_save == 0
                 && live.drafts.ids().next().is_none()
                 && live.script_commits.is_empty() && live.save_pending.is_none()
                 && !live.save_confirmation_uncertain
@@ -4098,7 +4113,7 @@ impl Editor {
                 });
             self.fail_live_save(&mut live, "Team Create disconnected before confirming the save; check Version History before retrying");
             if live.document_id == Some(self.game.doc.id)
-                && (self.game.doc.dirty() || live.sync_failed || !live.unsynced.is_empty() || !live.sent.is_empty())
+                && (self.game.doc.dirty() || live.sync_failed || !live.unsynced.is_empty() || live.queued_since_save != 0)
             {
                 self.autosave.request_recovery(&self.game.doc);
             }
@@ -4380,7 +4395,7 @@ impl Editor {
             if live.drafts.has_unsubmitted() || !live.script_commits.is_empty() {
                 return Err("Commit or discard script drafts and wait for server confirmation before saving the live place".into());
             }
-            live.save_pending = Some(LiveSave { revision: self.game.doc.revision, vt, from_dialog, sent: None, requested: std::time::Instant::now() });
+            live.save_pending = Some(LiveSave { revision: self.game.doc.revision, vt, from_dialog, sent: None, queued_at_request: 0, requested: std::time::Instant::now() });
             if from_dialog {
                 self.cloud.upload_result = None;
             }
