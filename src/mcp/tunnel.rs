@@ -100,7 +100,7 @@ impl PublicTunnel {
                     g.relay_registered = false;
                     g.public_url = None;
                     g.error = Some("Public tunnel worker exited".into());
-                }
+                };
             });
         if let Err(e) = result {
             if let Ok(mut g) = state.lock() {
