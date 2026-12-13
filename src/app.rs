@@ -7534,6 +7534,28 @@ impl RustudioApp {
         ed.ui_shots_tick(&ctx);
         let work_ms = frame_start.elapsed().as_secs_f32() * 1000.0;
         ed.last_work_ms = work_ms;
+        // A rate-limited diagnostic in Output, not a fake FPS measurement.
+        // A user can copy it without needing ADB or a working crash dialog.
+        if ed.game.large_mobile_edit() && ed.live_session_open() && !ed.place_loading() {
+            thread_local! {
+                static LAST_LARGE_PREVIEW_LOG: std::cell::Cell<Option<Instant>> = const { std::cell::Cell::new(None) };
+            }
+            let due = LAST_LARGE_PREVIEW_LOG.with(|last| {
+                let now = Instant::now();
+                if last.get().is_none_or(|at| now.duration_since(at).as_secs() >= 15) {
+                    last.set(Some(now));
+                    true
+                } else { false }
+            });
+            if due {
+                let gpu = rustudio_render::gpu_timing::last_scene_ms()
+                    .map(|v| format!("{v:.1} ms"))
+                    .unwrap_or_else(|| "unavailable".into());
+                let line = format!("Large-map preview: parts={}, frame={:.1} ms, CPU work={work_ms:.1} ms, GPU={gpu}, pending assets={}, scale={:.2}",
+                    ed.game.scene.parts.len(), dt * 1000.0, ed.game.assets.pending_count(), ed.game.last_render_scale);
+                ed.info(line);
+            }
+        }
         if rustudio_core::rustudio_settings::perf_overlay_enabled() {
             ed.perf_overlay.set_render_target(
                 ed.game.last_render_scale,
@@ -7591,7 +7613,7 @@ impl RustudioApp {
             || ed.game.textures.decoding()
             || ed.game.gui.has_pending_images()
             || ed.game.asset_gen != ed.game.draws_asset_gen
-            || ed.game.lighting.lightgrid_pending()
+            || (!ed.game.large_mobile_edit() && ed.game.lighting.lightgrid_pending())
             || ed.game.renderer.as_ref().is_some_and(|r| r.has_stale_shadows())
             || has_input
             || ed.harness.run.screenshot.is_some()

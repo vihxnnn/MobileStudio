@@ -2584,7 +2584,22 @@ impl Editor {
         self.game.extra_adorn.clear();
         self.game.extra_highlights.clear();
         self.cloud.collaborator_labels.clear();
+        let sync_started = std::time::Instant::now();
         self.poll_live_team_create(ctx);
+        let sync_elapsed = sync_started.elapsed();
+        if cfg!(target_os = "android") && self.game.large_mobile_edit()
+            && sync_elapsed >= std::time::Duration::from_millis(30) {
+            thread_local! {
+                static LAST_SYNC_SLOW_LOG: std::cell::Cell<Option<std::time::Instant>> = const { std::cell::Cell::new(None) };
+            }
+            let due = LAST_SYNC_SLOW_LOG.with(|last| {
+                let now = std::time::Instant::now();
+                if last.get().is_none_or(|at| now.duration_since(at).as_secs() >= 10) {
+                    last.set(Some(now)); true
+                } else { false }
+            });
+            if due { self.info(format!("Team Create slow synchronization frame: {:.1} ms", sync_elapsed.as_secs_f64() * 1000.0)); }
+        }
         self.poll_tc_fallback(ctx);
         self.poll_network_quality();
         self.collect_debug_collaborators();

@@ -10,12 +10,12 @@ use rustudio_render::{render::{Frame, LineVertex, PartDraw, vf::Request}, scene}
 use crate::game::Game;
 
 // Keep large Android editor loads interactive while the draw cache fills.
-const LARGE_EDIT_PARTS: usize = 20_000;
-const MOBILE_DRAW_BATCH: usize = 512;
-const MOBILE_DRAW_BUDGET: std::time::Duration = std::time::Duration::from_millis(8);
+const LARGE_EDIT_PARTS: usize = 10_000;
+const MOBILE_DRAW_BATCH: usize = 128;
+const MOBILE_DRAW_BUDGET: std::time::Duration = std::time::Duration::from_millis(4);
 
 impl Game {
-    fn large_mobile_edit(&self) -> bool {
+    pub fn large_mobile_edit(&self) -> bool {
         cfg!(target_os = "android") && !self.is_playing()
             && !rustudio_core::sim_clock::on()
             && self.scene.parts.len() >= LARGE_EDIT_PARTS
@@ -2295,10 +2295,14 @@ impl Game {
         rustudio_core::terrain::set_use2022(use2022);
         let cube = |m: u8| rustudio_core::terrain_mat::material(m, use2022).is_some_and(|t| t.cube);
         let start = std::time::Instant::now();
-        let mut batch = Vec::with_capacity(24);
-        while !self.terrain_pending_chunks.is_empty() && start.elapsed() < std::time::Duration::from_millis(8) {
+        let paced = cfg!(target_os = "android") && !rustudio_core::sim_clock::on()
+            && self.play.is_none() && self.scene.parts.len() >= LARGE_EDIT_PARTS;
+        let chunk_batch = if paced { 4 } else { 24 };
+        let budget = std::time::Duration::from_millis(if paced { 4 } else { 8 });
+        let mut batch = Vec::with_capacity(chunk_batch);
+        while !self.terrain_pending_chunks.is_empty() && start.elapsed() < budget {
             batch.clear();
-            for _ in 0..24 {
+            for _ in 0..chunk_batch {
                 if let Some(k) = self.terrain_pending_chunks.pop() {
                     batch.push(k);
                 } else {
@@ -2345,10 +2349,12 @@ impl Game {
             return;
         };
         let terrain = *terrain;
-        let detail = self.quality_profile().map_or_else(
-            || rustudio_core::rustudio_settings::performance_choice("grass"),
-            |profile| profile.grass(),
-        );
+        let detail = if self.large_mobile_edit() { 2 } else {
+            self.quality_profile().map_or_else(
+                || rustudio_core::rustudio_settings::performance_choice("grass"),
+                |profile| profile.grass(),
+            )
+        };
         let radius_scale = if detail == 1 { 0.5 } else { 1.0 };
         let on = detail != 2 && matches!(self.doc.prop(terrain, "Decoration"), Some(Variant::Bool(true)));
         let length = match self.doc.prop(terrain, "GrassLength") {
@@ -2547,7 +2553,7 @@ impl Game {
     fn quality_profile(&self) -> Option<rustudio_render::quality::Profile> {
         // Large-map edit preview only: no change to place Lighting or Play settings.
         if self.large_mobile_edit() {
-            return Some(rustudio_render::quality::Profile::at(3));
+            return Some(rustudio_render::quality::Profile::at(1));
         }
         if self.is_playing() {
             if let Some(level) = rustudio_engine::gui::share().saved_quality {
@@ -2584,6 +2590,7 @@ impl Game {
         started: std::time::Instant,
     ) {
         let playing = self.is_playing();
+        let large_preview = self.large_mobile_edit();
         let quality_start = self.quality_profile().map(|_| std::time::Instant::now());
         if let Some(now) = quality_start {
             let gpu_ms = rustudio_render::gpu_timing::last_scene_ms();
@@ -2663,7 +2670,7 @@ impl Game {
             }
         }
         if self.large_mobile_edit() {
-            scale = scale.min(0.60);
+            scale = scale.min(0.50);
         }
         let desired_size = size.map(|n| (n as f32 * scale).round().max(1.0) as u32);
         let sep_dragged = ctx.data(|d| d.get_temp::<bool>(egui::Id::new("egui_dock_separator_dragged")).unwrap_or(false));
@@ -2738,7 +2745,7 @@ impl Game {
             });
             let no_world_gui_or_fx = !has_extra_world_batches
                 && self.gui.world_batches.is_empty()
-                && self.effects.drawn().is_none_or(|f| f.draws.is_empty());
+                && (large_preview || self.effects.drawn().is_none_or(|f| f.draws.is_empty()));
             let has_highlights = !self.extra_highlights.is_empty()
                 || {
                     let index = self
@@ -3184,7 +3191,8 @@ impl Game {
         // the GUIs (round 25).
         // (RUSTUDIO_NO_FX leaves them out, to measure their cost.)
         static NO_FX: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        if self.renderer.is_some() && !*NO_FX.get_or_init(|| std::env::var_os("RUSTUDIO_NO_FX").is_some()) {
+        let large_preview = self.large_mobile_edit();
+        if !large_preview && self.renderer.is_some() && !*NO_FX.get_or_init(|| std::env::var_os("RUSTUDIO_NO_FX").is_some()) {
             let quality = self.quality_profile();
             let doc_dir = self.doc.path.as_ref().and_then(|p| p.parent()).map(|p| p.to_path_buf());
             let Game { doc, cam, scene, assets, play, fixed_dt, gui, effects, lighting, .. } = self;
@@ -3229,12 +3237,12 @@ impl Game {
             // The same tone curve rule as the 3D view (lighting::tone_curve_on).
             let curve = rustudio_render::lighting::tone_curve_on(&self.doc).then_some(mech::TONE_CURVE);
             if extra_world_batches.is_empty() {
-                r.draw_world_gui(rs, ctx.font_texture_update(), &self.gui.world_batches, self.effects.drawn(), curve);
+                r.draw_world_gui(rs, ctx.font_texture_update(), &self.gui.world_batches, if large_preview { None } else { self.effects.drawn() }, curve);
             } else {
                 let mut combined = Vec::with_capacity(self.gui.world_batches.len() + extra_world_batches.len());
                 combined.extend_from_slice(&self.gui.world_batches);
                 combined.extend_from_slice(extra_world_batches);
-                r.draw_world_gui(rs, ctx.font_texture_update(), &combined, self.effects.drawn(), curve);
+                r.draw_world_gui(rs, ctx.font_texture_update(), &combined, if large_preview { None } else { self.effects.drawn() }, curve);
             }
             // 3D viewport adornments (Team Create collaborator camera gizmos, adorn.rs).
             r.draw_adorn(rs, &self.extra_adorn);
@@ -4071,7 +4079,8 @@ impl Game {
             let _s = rustudio_core::bench::scope("lt_sky");
             self.sync_sky();
         }
-        {
+        let large_preview = self.large_mobile_edit();
+        if !large_preview {
             let _s = rustudio_core::bench::scope("lt_indoor");
             self.sync_indoor();
         }
@@ -4133,13 +4142,13 @@ impl Game {
             fl.globals.bloom[1] = -1.0;
             fl.postfx.bloom_allowed = false;
         }
-        // Do not build collision hulls and lighting voxel fields while a
-        // large Android edit preview is still streaming its first draws.
-        let building_preview = self.large_mobile_edit() && !self.draw_cache.pending_draws.is_empty();
-        fl.globals.lightgrid = if building_preview { [0.0; 4] } else {
+        // Do not launch expensive voxel lighting jobs for large Android
+        // edit previews, even after the initial draw queue has finished.
+        // Leave dirty state intact so normal preview/Play can rebuild it.
+        fl.globals.lightgrid = if large_preview { [0.0; 4] } else {
             self.sync_lightgrid(&lights, fl.sun_true, grid_sun, voxel_lights)
         };
-        fl.globals.lightocc = if voxel_lights || building_preview { [0.0; 4] } else {
+        fl.globals.lightocc = if voxel_lights || large_preview { [0.0; 4] } else {
             let _s = rustudio_core::bench::scope("lt_occ");
             self.sync_lightocc(&lights)
         };
