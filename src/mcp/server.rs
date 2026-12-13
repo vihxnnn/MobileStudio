@@ -23,8 +23,15 @@ use std::time::{Duration, Instant};
 use serde_json::{json, Value as J};
 
 pub const PROTOCOL_VERSIONS: [&str; 3] = ["2025-06-18", "2025-03-26", "2024-11-05"];
-const MAX_BODY: usize = 64 << 20;
-const MAX_CONNECTIONS: usize = 32;
+const MAX_BODY: usize = if cfg!(target_os = "android") { 16 << 20 } else { 64 << 20 };
+const MAX_CONNECTIONS: usize = if cfg!(target_os = "android") { 12 } else { 32 };
+const MAX_HEADER_LINE: usize = 16 << 10;
+
+fn bounded_line(r: &mut impl BufRead, line: &mut String) -> Result<usize, String> {
+    let n = r.take((MAX_HEADER_LINE + 1) as u64).read_line(line).map_err(|e| e.to_string())?;
+    if n > MAX_HEADER_LINE { return Err("HTTP header line too large".into()); }
+    Ok(n)
+}
 struct ConnectionSlot(Arc<AtomicUsize>);
 impl Drop for ConnectionSlot {
     fn drop(&mut self) { self.0.fetch_sub(1, Ordering::AcqRel); }
@@ -174,7 +181,7 @@ impl Request {
 
 fn read_request(r: &mut BufReader<TcpStream>) -> Result<Option<Request>, String> {
     let mut line = String::new();
-    if r.read_line(&mut line).map_err(|e| e.to_string())? == 0 {
+    if bounded_line(r, &mut line)? == 0 {
         return Ok(None);
     }
     let mut parts = line.split_whitespace();
@@ -183,7 +190,7 @@ fn read_request(r: &mut BufReader<TcpStream>) -> Result<Option<Request>, String>
     let mut headers = Vec::new();
     loop {
         let mut h = String::new();
-        if r.read_line(&mut h).map_err(|e| e.to_string())? == 0 {
+        if bounded_line(r, &mut h)? == 0 {
             return Ok(None);
         }
         let h = h.trim_end();
@@ -201,7 +208,7 @@ fn read_request(r: &mut BufReader<TcpStream>) -> Result<Option<Request>, String>
     if req.header("transfer-encoding").is_some_and(|t| t.eq_ignore_ascii_case("chunked")) {
         loop {
             let mut size = String::new();
-            r.read_line(&mut size).map_err(|e| e.to_string())?;
+            bounded_line(r, &mut size)?;
             let n = usize::from_str_radix(size.trim().split(';').next().unwrap_or("0"), 16).map_err(|e| e.to_string())?;
             if n > MAX_BODY.saturating_sub(req.body.len()) {
                 return Err("body too large".into());
@@ -210,7 +217,7 @@ fn read_request(r: &mut BufReader<TcpStream>) -> Result<Option<Request>, String>
             req.body.resize(start + n, 0);
             r.read_exact(&mut req.body[start..]).map_err(|e| e.to_string())?;
             let mut crlf = String::new();
-            r.read_line(&mut crlf).map_err(|e| e.to_string())?;
+            bounded_line(r, &mut crlf)?;
             if n == 0 {
                 break;
             }
@@ -621,5 +628,17 @@ mod tests {
         assert!(body.contains("ran session_info"), "{body}");
         let (head, _) = post(Some("t0k"), r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#);
         assert!(head.starts_with("HTTP/1.1 202"), "{head}");
+    }
+}
+
+#[cfg(test)]
+mod request_limit_tests {
+    use super::*;
+    #[test]
+    fn rejects_oversized_http_lines() {
+        let mut input = std::io::Cursor::new(vec![b'A'; MAX_HEADER_LINE + 10]);
+        let mut line = String::new();
+        assert!(bounded_line(&mut input, &mut line).is_err());
+        assert!(line.len() <= MAX_HEADER_LINE + 1);
     }
 }

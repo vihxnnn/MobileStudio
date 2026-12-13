@@ -486,14 +486,14 @@ impl Editor {
                 });
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if self.mcp.port().is_some() {
-                        let (lbl, fill, fg) = if ts.running {
+                        let (lbl, fill, fg) = if self.mcp.settings.public_tunnel_enabled {
                             ("Stop Tunnel", alpha_tint(t.danger, 30), t.danger)
                         } else {
                             ("Start Tunnel", t.accent, t.text_on_accent)
                         };
                         let btn = egui::Button::new(RichText::new(lbl).size(12.0).strong().color(fg))
                             .fill(fill)
-                            .stroke(if ts.running { Stroke::new(1.0, t.danger) } else { Stroke::NONE })
+                            .stroke(if self.mcp.settings.public_tunnel_enabled { Stroke::new(1.0, t.danger) } else { Stroke::NONE })
                             .corner_radius(CornerRadius::same(6))
                             .min_size(Vec2::new(92.0, 28.0));
                         if ui.add(btn).clicked() {
@@ -659,7 +659,6 @@ impl Editor {
     }
 
     fn mcp_compact_permanent_summary(&mut self, ui: &mut egui::Ui, t: &ThemePalette) {
-        let ts = self.mcp.tunnel_state();
         let perm_url = self.mcp.settings.permanent_mcp_url();
         let masked_url = mask_permanent_url(&self.mcp.settings.relay_url, &self.mcp.settings.connect_code);
         let code = self.mcp.settings.connect_code.clone();
@@ -677,7 +676,7 @@ impl Editor {
                         self.mcp.tab = Tab::Connect;
                     }
                     if self.mcp.port().is_some() {
-                        let lbl = if ts.running { "Stop Tunnel" } else { "Start Tunnel" };
+                        let lbl = if self.mcp.settings.public_tunnel_enabled { "Stop Tunnel" } else { "Start Tunnel" };
                         let btn = egui::Button::new(RichText::new(lbl).size(11.5).color(t.text))
                             .fill(t.pill_bg)
                             .stroke(Stroke::new(1.0, t.border))
@@ -1103,7 +1102,9 @@ impl Editor {
             ui.horizontal(|ui| {
                 ui.label(RichText::new("Bearer Token").small().strong().color(t.text_muted));
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if toggle_switch(ui, &mut self.mcp.settings.require_token, t.accent, t).changed() {
+                    if self.mcp.settings.public_tunnel_enabled {
+                        ui.label("Required for public tunnel");
+                    } else if toggle_switch(ui, &mut self.mcp.settings.require_token, t.accent, t).changed() {
                         changed = true;
                     }
                     ui.label(RichText::new("Required").small().color(t.text_dim));

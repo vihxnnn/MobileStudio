@@ -3780,6 +3780,22 @@ impl Editor {
                         keep = false;
                         break;
                     }
+                    if live.document_id.is_none() && live.model.parked_count() > 0 {
+                        let parked = live.model.parked_count();
+                        let sample = live.model.parked_sample(3).join(", ");
+                        let reason = format!("Incomplete live snapshot: {parked} instances awaiting missing parents ({sample}); refusing to install an incomplete live map");
+                        self.warn(reason.clone());
+                        if self.game.doc.dirty() {
+                            self.autosave.request_recovery(&self.game.doc);
+                            self.cloud.join = None;
+                            self.cloud.tc_fallback = None;
+                        } else {
+                            let name = live.origin.as_ref().map(|o| o.name.clone()).unwrap_or_default();
+                            self.handle_team_create_join_failure(live.universe, live.place, name, reason);
+                        }
+                        keep = false;
+                        break;
+                    }
                     self.cloud.join = None;
                     if self
                         .cloud
@@ -3986,6 +4002,10 @@ impl Editor {
                         self.handle_team_create_join_failure(live.universe, live.place, place_name, reason);
                     } else {
                         self.warn(format!("Team Create disconnected: {reason}"));
+                        let lines = live.session.diag_log().lines();
+                        for line in lines.iter().filter(|line| line.contains("Live QUIC:") || line.contains("Join Ready") || line.contains("QUIC connection ended") || line.contains("Primary replication lane ended") || line.contains("ping write")).rev().take(6).collect::<Vec<_>>().into_iter().rev() {
+                            self.info(format!("Team Create diagnostic: {line}"));
+                        }
                         self.note_live_ended(&live, &reason);
                         self.report_live_loss(&live);
                     }
@@ -6503,13 +6523,8 @@ impl Editor {
                 if let Some(live) = self.cloud.live.as_mut() {
                     live.sync_dialog_ack_count = live.total_sync_issue_count();
                     live.sync_dialog_debounce = None;
-                    // Acknowledging the warning is not repairing missing parents.
-                    // Preserve other failures too while the snapshot is incomplete.
-                    if live.model.parked_count() == 0 {
-                        live.sync_failed = false;
-                        live.unsynced.clear();
-                        let _ = live.session.reset_failed(Vec::new(), true);
-                    }
+                    // Acknowledgment changes presentation only, never the
+                    // synchronization state or the server's failed-ID gate.
                 }
                 self.cloud.sync_dialog = None;
                 self.info("Team Create: continuing despite sync warnings; click the status bar badge to review them");

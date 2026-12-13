@@ -119,6 +119,18 @@ impl RuppSocket {
     /// Bind an ephemeral UDP socket for a relay. Must run inside a tokio runtime.
     pub fn bind(relay: SocketAddr, rcc: (Ipv4Addr, u16), join_token: [u8; 16]) -> io::Result<Arc<RuppSocket>> {
         let std = std::net::UdpSocket::bind(if relay.is_ipv6() { "[::]:0" } else { "0.0.0.0:0" })?;
+        // This wrapper bypasses Quinn's usual UDP socket setup. Request bounded
+        // buffers explicitly; Android/Linux may cap them, which is not fatal.
+        let socket = socket2::SockRef::from(&std);
+        if let Err(e) = socket.set_recv_buffer_size(2 << 20) {
+            log::warn!("Team Create UDP receive buffer: {e}");
+        }
+        if let Err(e) = socket.set_send_buffer_size(1 << 20) {
+            log::warn!("Team Create UDP send buffer: {e}");
+        }
+        log::info!("Team Create UDP buffers: recv={:?}, send={:?}",
+            socket.recv_buffer_size(), socket.send_buffer_size());
+        drop(socket);
         std.set_nonblocking(true)?;
         Ok(Arc::new(RuppSocket {
             io: tokio::net::UdpSocket::from_std(std)?,

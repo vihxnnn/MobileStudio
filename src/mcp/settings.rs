@@ -16,7 +16,8 @@ pub const DEFAULT_PORT: u16 = 44755;
 /// window listens there).
 pub const PORT_TRIES: u16 = 20;
 /// Default public relay base URL used for permanent MCP links and ChatGPT Connect Codes.
-pub const DEFAULT_RELAY_URL: &str = "https://rustudio-mcp.vercel.app";
+pub const DEFAULT_RELAY_URL: &str = "https://mobilestudio-mcp-git-main-vihxnnn.vercel.app";
+const LEGACY_RELAY_URL: &str = "https://rustudio-mcp.vercel.app";
 /// Exact character length of a generated permanent connect code (`rs_` + 97 alphanumeric chars).
 pub const CONNECT_CODE_LEN: usize = 100;
 /// Prefix for generated permanent connect codes.
@@ -142,6 +143,8 @@ impl Groups {
 #[serde(default)]
 pub struct McpSettings {
     pub enabled: bool,
+    /// Explicit opt-in to public access; retained across app restarts.
+    pub public_tunnel_enabled: bool,
     pub port: u16,
     /// Calls must carry `Authorization: Bearer <token>`.
     pub require_token: bool,
@@ -149,7 +152,7 @@ pub struct McpSettings {
     /// Permanent 100-character URL-safe connect code (`rs_` + 97 random alphanumeric chars).
     #[serde(default)]
     pub connect_code: String,
-    /// Base URL of the Rustudio MCP relay (e.g. `https://rustudio-mcp.vercel.app`).
+    /// Base URL of the configured MCP relay.
     #[serde(default = "default_relay_url")]
     pub relay_url: String,
     pub groups: Groups,
@@ -164,6 +167,7 @@ impl Default for McpSettings {
     fn default() -> Self {
         McpSettings {
             enabled: false,
+            public_tunnel_enabled: false,
             port: DEFAULT_PORT,
             require_token: true,
             token: String::new(),
@@ -204,6 +208,7 @@ impl McpSettings {
             s.connect_code = new_connect_code();
         }
         s.relay_url = normalize_relay_url(&s.relay_url);
+        if s.public_tunnel_enabled { s.require_token = true; }
         s
     }
 
@@ -238,7 +243,7 @@ impl McpSettings {
 /// `DEFAULT_RELAY_URL` if empty.
 pub fn normalize_relay_url(raw: &str) -> String {
     let trimmed = raw.trim().trim_end_matches('/');
-    if trimmed.is_empty() {
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case(LEGACY_RELAY_URL) {
         DEFAULT_RELAY_URL.to_string()
     } else {
         trimmed.to_string()
@@ -321,6 +326,8 @@ mod tests {
     fn defaults_keep_live_writes_off_and_make_a_token() {
         let s = McpSettings::load(None);
         assert!(!s.enabled);
+        assert!(!s.public_tunnel_enabled);
+        assert_eq!(normalize_relay_url("https://rustudio-mcp.vercel.app/"), DEFAULT_RELAY_URL);
         assert!(s.groups.read && s.groups.edit && !s.groups.live);
         assert_eq!(s.confirm, Confirm::Live);
         assert_eq!(s.token.len(), 32);
@@ -368,6 +375,7 @@ mod tests {
         let file = dir.join("mcp.json");
         let mut s = McpSettings::load(None);
         s.enabled = true;
+        s.public_tunnel_enabled = true;
         s.port = 45000;
         s.groups.live = true;
         s.confirm = Confirm::Writes;

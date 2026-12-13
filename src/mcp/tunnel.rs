@@ -14,7 +14,19 @@ const RELAY_BACKOFF_SECS: [u64; 4] = [5, 10, 30, 60];
 const HEALTH_PROBE_INTERVAL: Duration = Duration::from_secs(45);
 const HEALTH_PROBE_TIMEOUT: Duration = Duration::from_secs(8);
 const MAX_CONSECUTIVE_CONNECT_FAILURES: usize = 3;
-const MAX_CONSECUTIVE_PROBE_FAILURES: usize = 2;
+const MAX_CONSECUTIVE_PROBE_FAILURES: usize = 3;
+
+// An in-flight request is not evidence that the public tunnel is dead.
+struct BusyBridge(Arc<AtomicUsize>);
+impl BusyBridge {
+    fn new(count: &Arc<AtomicUsize>) -> Self {
+        count.fetch_add(1, Ordering::AcqRel);
+        Self(count.clone())
+    }
+}
+impl Drop for BusyBridge {
+    fn drop(&mut self) { self.0.fetch_sub(1, Ordering::AcqRel); }
+}
 
 #[derive(Clone, Debug, Default)]
 pub struct TunnelState {
@@ -338,30 +350,39 @@ fn run_tunnel(
         let consecutive_failures = Arc::new(AtomicUsize::new(0));
         let pool_size = max_conn.clamp(1, 6);
         let mut workers = Vec::with_capacity(pool_size);
+        let busy = Arc::new(AtomicUsize::new(0));
         for _ in 0..pool_size {
             let stop_w = stop.clone();
             let gen_stop_w = gen_stop.clone();
             let fail_w = consecutive_failures.clone();
             let host_w = host.clone();
-            workers.push(thread::spawn(move || {
+            let busy_w = busy.clone();
+            let worker = thread::Builder::new().name("mcp-tunnel-socket".into()).spawn(move || {
                 while !stop_w.load(Ordering::Relaxed) && !gen_stop_w.load(Ordering::Relaxed) {
                     let remote = (host_w.as_str(), remote_port).to_socket_addrs()
-                        .and_then(|mut addrs| {
-                            let addr = addrs.next().ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "No tunnel address"))?;
-                            TcpStream::connect_timeout(&addr, Duration::from_secs(5))
+                        .and_then(|addrs| {
+                            let mut last = io::Error::new(io::ErrorKind::NotFound, "No tunnel address");
+                            for addr in addrs.take(4) {
+                                if stop_w.load(Ordering::Relaxed) || gen_stop_w.load(Ordering::Relaxed) { break; }
+                                match TcpStream::connect_timeout(&addr, Duration::from_secs(3)) {
+                                    Ok(stream) => return Ok(stream),
+                                    Err(err) => last = err,
+                                }
+                            }
+                            Err(last)
                         });
                     match remote {
                         Ok(remote) => {
                             fail_w.store(0, Ordering::Relaxed);
                             let _ = remote.set_nodelay(true);
                             enable_tcp_keepalive(&remote);
-                            if bridge_once(remote, local_port, &stop_w, &gen_stop_w).is_err() {
+                            if bridge_once(remote, local_port, &stop_w, &gen_stop_w, &busy_w).is_err() {
                                 thread::sleep(Duration::from_millis(250));
                             }
                         }
                         Err(_) => {
                             let fails = fail_w.fetch_add(1, Ordering::Relaxed) + 1;
-                            if fails >= MAX_CONSECUTIVE_CONNECT_FAILURES {
+                            if fails >= MAX_CONSECUTIVE_CONNECT_FAILURES && busy_w.load(Ordering::Acquire) == 0 {
                                 gen_stop_w.store(true, Ordering::Relaxed);
                                 break;
                             }
@@ -369,8 +390,13 @@ fn run_tunnel(
                         }
                     }
                 }
-            }));
+            });
+            match worker {
+                Ok(handle) => workers.push(handle),
+                Err(err) => log::warn!("MCP tunnel socket worker could not start: {err}"),
+            }
         }
+        if workers.is_empty() { gen_stop.store(true, Ordering::Release); }
 
         let mut last_probe = Instant::now();
         let mut probe_failures = 0usize;
@@ -379,12 +405,20 @@ fn run_tunnel(
             if stop.load(Ordering::Relaxed) || gen_stop.load(Ordering::Relaxed) {
                 break;
             }
+            if workers.iter().all(|w| w.is_finished()) || relay_handle.as_ref().is_some_and(|h| h.is_finished()) {
+                log::warn!("MCP tunnel workers exited; recreating tunnel");
+                gen_stop.store(true, Ordering::Release);
+                break;
+            }
             if last_probe.elapsed() >= HEALTH_PROBE_INTERVAL {
                 last_probe = Instant::now();
+                if busy.load(Ordering::Acquire) != 0 { continue; }
                 let token = relay.lock().ok().map(|c| c.bearer_token.clone()).unwrap_or_default();
                 if !token.is_empty() && probe_tunnel_health(&url, &token) {
                     probe_failures = 0;
                 } else {
+                    // A request may have started during the probe. Do not interrupt it.
+                    if busy.load(Ordering::Acquire) != 0 { continue; }
                     probe_failures += 1;
                     if probe_failures >= MAX_CONSECUTIVE_PROBE_FAILURES {
                         gen_stop.store(true, Ordering::Relaxed);
@@ -594,21 +628,19 @@ fn register_tunnel() -> Result<(String, u16, String, usize), String> {
                         continue;
                     }
                 };
-                let url = body
-                    .get("url")
-                    .and_then(|v| v.as_str())
-                    .ok_or_else(|| "Tunnel response missing url".to_string())?
-                    .to_string();
-                let port = body
-                    .get("port")
-                    .and_then(|v| v.as_u64())
-                    .and_then(|p| u16::try_from(p).ok())
-                    .ok_or_else(|| "Tunnel response missing port".to_string())?;
+                let Some(url) = body.get("url").and_then(|v| v.as_str()).filter(|u| u.starts_with("https://")) else {
+                    last_err = format!("{endpoint}: tunnel response missing HTTPS url");
+                    continue;
+                };
+                let Some(port) = body.get("port").and_then(|v| v.as_u64()).and_then(|p| u16::try_from(p).ok()).filter(|p| *p != 0) else {
+                    last_err = format!("{endpoint}: tunnel response missing valid port");
+                    continue;
+                };
                 let max_conn = body
                     .get("max_conn_count")
                     .and_then(|v| v.as_u64())
                     .unwrap_or(4) as usize;
-                return Ok((host.to_string(), port, url, max_conn));
+                return Ok((host.to_string(), port, url.to_string(), max_conn));
             }
             Err(e) => {
                 last_err = format!("{endpoint}: {e}");
@@ -623,6 +655,7 @@ fn bridge_once(
     local_port: u16,
     stop: &Arc<AtomicBool>,
     gen_stop: &Arc<AtomicBool>,
+    busy: &Arc<AtomicUsize>,
 ) -> io::Result<()> {
     use std::io::{Read, Write};
     let _ = remote.set_read_timeout(Some(Duration::from_millis(500)));
@@ -638,6 +671,7 @@ fn bridge_once(
             Err(e) => return Err(e),
         }
     };
+    let _busy = BusyBridge::new(busy);
     let _ = remote.set_read_timeout(Some(Duration::from_secs(1)));
     remote.set_write_timeout(Some(Duration::from_secs(5)))?;
     let mut local = TcpStream::connect_timeout(&([127, 0, 0, 1], local_port).into(), Duration::from_secs(3))?;
@@ -653,11 +687,12 @@ fn bridge_once(
     let done_t = done.clone();
     let stop_t = stop.clone();
     let gen_t = gen_stop.clone();
-    let t = thread::spawn(move || {
-        copy_interruptible(&mut r_in, &mut l_out, &stop_t, &gen_t, &done_t);
-        done_t.store(true, Ordering::Relaxed);
+    let t = thread::Builder::new().name("mcp-tunnel-copy".into()).spawn(move || {
+        // A clean inbound half-close still allows the local HTTP response to finish.
+        let clean_eof = copy_interruptible(&mut r_in, &mut l_out, &stop_t, &gen_t, &done_t);
+        if !clean_eof { done_t.store(true, Ordering::Release); }
         let _ = l_out.shutdown(std::net::Shutdown::Write);
-    });
+    })?;
     copy_interruptible(&mut l_in, &mut r_out, stop, gen_stop, &done);
     done.store(true, Ordering::Relaxed);
     let _ = r_out.shutdown(std::net::Shutdown::Write);
@@ -671,7 +706,7 @@ fn copy_interruptible(
     stop: &AtomicBool,
     gen_stop: &AtomicBool,
     peer_done: &AtomicBool,
-) {
+) -> bool {
     use std::io::{Read, Write};
     let mut buf = [0u8; 8192];
     loop {
@@ -682,7 +717,7 @@ fn copy_interruptible(
             break;
         }
         match reader.read(&mut buf) {
-            Ok(0) => break,
+            Ok(0) => return true,
             Ok(n) => {
                 if writer.write_all(&buf[..n]).is_err() {
                     break;
@@ -693,5 +728,45 @@ fn copy_interruptible(
             }
             Err(_) => break,
         }
+    }
+    false
+}
+
+#[cfg(test)]
+mod bridge_tests {
+    use super::*;
+    use std::io::{Read, Write};
+    use std::net::{Shutdown, TcpListener};
+
+    #[test]
+    fn bridge_preserves_response_after_request_half_close() {
+        let external = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let mut client = TcpStream::connect(external.local_addr().unwrap()).unwrap();
+        client.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let (remote, _) = external.accept().unwrap();
+        let local = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = local.local_addr().unwrap().port();
+        let local_worker = thread::spawn(move || {
+            let (mut conn, _) = local.accept().unwrap();
+            conn.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            let mut request = Vec::new();
+            conn.read_to_end(&mut request).unwrap();
+            assert_eq!(request, b"request");
+            conn.write_all(b"response").unwrap();
+        });
+        let stop = Arc::new(AtomicBool::new(false));
+        let gen_stop = Arc::new(AtomicBool::new(false));
+        let busy = Arc::new(AtomicUsize::new(0));
+        let stop_worker = stop.clone();
+        let bridge = thread::spawn(move || bridge_once(remote, port, &stop_worker, &gen_stop, &busy));
+        client.write_all(b"request").unwrap();
+        client.shutdown(Shutdown::Write).unwrap();
+        let mut response = Vec::new();
+        let result = client.read_to_end(&mut response);
+        stop.store(true, Ordering::Release);
+        bridge.join().unwrap().unwrap();
+        local_worker.join().unwrap();
+        result.unwrap();
+        assert_eq!(response, b"response");
     }
 }

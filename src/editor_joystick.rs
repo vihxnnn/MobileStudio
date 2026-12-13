@@ -68,7 +68,7 @@ impl Default for JoystickConfig {
             move_speed: DEFAULT_MOVE_SPEED,
             look_sensitivity: DEFAULT_LOOK_SENSITIVITY,
             anchor_offset: DEFAULT_ANCHOR_OFFSET,
-            dynamic_mode: true,
+            dynamic_mode: false,
             camera_joystick_enabled: false,
             camera_joystick_offset: DEFAULT_CAMERA_JOYSTICK_OFFSET,
             camera_joystick_size: DEFAULT_CAMERA_JOYSTICK_SIZE,
@@ -120,7 +120,7 @@ impl JoystickConfig {
                 LOOK_SENSITIVITY_RANGE,
             ),
             anchor_offset: sanitize_offset(self.anchor_offset, DEFAULT_ANCHOR_OFFSET),
-            dynamic_mode: self.dynamic_mode,
+            dynamic_mode: false,
             camera_joystick_enabled: self.camera_joystick_enabled,
             camera_joystick_offset: sanitize_offset(
                 self.camera_joystick_offset,
@@ -1155,14 +1155,8 @@ impl EditorJoystick {
                                         .show_value(false),
                                 );
                             }
-                            let mode_label = if config.dynamic_mode {
-                                "Dynamic"
-                            } else {
-                                "Classic"
-                            };
-                            if ui.button(mode_label).clicked() {
-                                config.dynamic_mode = !config.dynamic_mode;
-                            }
+                            config.dynamic_mode = false;
+                            ui.label("Classic");
                             let cam_label = if config.camera_joystick_enabled {
                                 "Cam Stick: On"
                             } else {
@@ -1423,7 +1417,8 @@ mod tests {
         assert_eq!(def.move_speed, DEFAULT_MOVE_SPEED);
         assert_eq!(def.look_sensitivity, DEFAULT_LOOK_SENSITIVITY);
         assert_eq!(def.anchor_offset, DEFAULT_ANCHOR_OFFSET);
-        assert!(def.dynamic_mode);
+        assert!(!def.dynamic_mode);
+        assert!(!(JoystickConfig { dynamic_mode: true, ..def }).clamped().dynamic_mode);
         assert!(!def.camera_joystick_enabled);
         assert_eq!(def.camera_joystick_offset, DEFAULT_CAMERA_JOYSTICK_OFFSET);
         assert_eq!(def.camera_joystick_size, DEFAULT_CAMERA_JOYSTICK_SIZE);

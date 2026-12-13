@@ -244,7 +244,7 @@ impl Mcp {
         self.settings = McpSettings::load(file.as_deref());
         // Persist newly generated token / permanent connect code so snippets and links stay valid.
         if let Some(f) = &file {
-            if needs_persist {
+            if needs_persist || std::fs::read_to_string(f).ok().is_some_and(|raw| raw.contains("rustudio-mcp.vercel.app")) {
                 let _ = self.settings.save(f);
             }
         }
@@ -285,17 +285,28 @@ impl Mcp {
     }
 
     pub fn toggle_public_tunnel(&mut self) {
+        self.settings.public_tunnel_enabled = !self.settings.public_tunnel_enabled;
         self.restore_tunnel = false;
-        if self.tunnel.is_some() {
+        if !self.settings.public_tunnel_enabled {
             self.tunnel = None;
+            self.save_settings();
             self.sync_android_foreground_service();
             return;
         }
+        self.settings.require_token = true;
+        self.save_settings();
+        self.start_public_tunnel();
+    }
+
+    fn start_public_tunnel(&mut self) {
+        if self.tunnel.is_some() || !self.settings.public_tunnel_enabled { return; }
         if let Some(port) = self.port() {
-            if !self.settings.require_token {
-                self.settings.require_token = true;
-                self.save_settings();
-            }
+            // Enforce authentication before exposing the listener to the internet.
+            self.settings.require_token = true;
+            if let Ok(mut shared) = self.shared.lock() {
+                shared.require_token = true;
+                shared.token = self.settings.token.clone();
+            } else { return; }
             self.tunnel = Some(tunnel::PublicTunnel::start(
                 port,
                 self.settings.relay_url.clone(),
@@ -358,6 +369,7 @@ impl Mcp {
     fn sync_server(&mut self, ctx: &egui::Context) {
         let want = self.wanted();
         let port = self.env_port.unwrap_or(self.settings.port);
+        if self.settings.public_tunnel_enabled { self.settings.require_token = true; }
         {
             let mut s = self.shared.lock().unwrap();
             s.token = self.settings.token.clone();
@@ -381,7 +393,8 @@ impl Mcp {
                     self.error = None;
                     self.server = Some(s);
                     self.retry_at = None;
-                    if std::mem::take(&mut self.restore_tunnel) { self.toggle_public_tunnel(); }
+                    self.restore_tunnel = false;
+                    self.start_public_tunnel();
                     self.sync_android_foreground_service();
                 }
                 Err(e) => {
@@ -404,10 +417,10 @@ impl Mcp {
                 self.restore_tunnel = true;
                 self.retry_at = Some(Instant::now() + Duration::from_secs(5));
             }
-            if self.restore_tunnel && self.server.is_some() && self.retry_at.is_none_or(|at| Instant::now() >= at) {
+            if self.settings.public_tunnel_enabled && self.tunnel.is_none() && self.server.is_some() && self.retry_at.is_none_or(|at| Instant::now() >= at) {
                 self.restore_tunnel = false;
                 self.retry_at = None;
-                self.toggle_public_tunnel();
+                self.start_public_tunnel();
             }
             ctx.request_repaint_after(Duration::from_secs(1));
         }
@@ -565,7 +578,9 @@ impl crate::app::Editor {
 
     /// Runs a call (allowed, confirmed).
     pub(crate) fn mcp_run(&mut self, job: Job, act: u64) {
+        crate::crash::note(format!("MCP tool {} started (activity {act})", job.tool));
         let step = self.mcp_call(&job.tool, &job.args);
+        crate::crash::note(format!("MCP tool {} dispatched (activity {act})", job.tool));
         match step {
             Step::Done(r) => self.mcp_finish(job.reply, act, r),
             Step::Wait(op, limit) => self.mcp.pending.push(Pending { reply: job.reply, act, op, deadline: Instant::now() + limit }),

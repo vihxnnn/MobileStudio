@@ -1784,7 +1784,8 @@ impl Editor {
         }
         // Editor virtual joystick (left side) & right-side touch camera rotation (Edit mode only).
         self.joystick_config.enabled = rustudio_core::rustudio_settings::joystick_enabled();
-        let joystick_cfg = self.joystick_config;
+        self.joystick_config.dynamic_mode = false;
+        let joystick_cfg = self.joystick_config.clamped();
         let anim_split_active = self.ui.anim.anim_open && self.ui.anim.split_view;
         let editing_gui = gui_drag_active() || self.is_editing_2d_gui();
         let show_joystick = !driving && !anim_split_active && !editing_gui && joystick_cfg.enabled && !rustudio_engine::touch_input::kbm_active();

@@ -885,6 +885,9 @@ struct InitialState {
     skipped_items: HashMap<u8, usize>,
     last_milestone_instances: usize,
     delivering: bool,
+    ping_sent: u64,
+    ping_echoes: u64,
+    last_ping_echo: Option<Instant>,
 }
 
 impl Default for InitialState {
@@ -914,6 +917,9 @@ impl Default for InitialState {
             skipped_items: HashMap::new(),
             last_milestone_instances: 0,
             delivering: false,
+            ping_sent: 0,
+            ping_echoes: 0,
+            last_ping_echo: None,
         }
     }
 }
@@ -1219,6 +1225,13 @@ async fn receive_lane(
         // Buffered frames can be immediately ready for a long burst. Give
         // the independent heartbeat and QUIC driver scheduling opportunities.
         tokio::task::yield_now().await;
+        // Channel 6 echoes the 77-byte heartbeat. Observe it without changing
+        // the protocol or interpreting unrelated lanes as replication data.
+        if channel == CH_PING && tag == lane_tag(1) && frame.len() == 77 {
+            let mut state = initial.lock().unwrap_or_else(|e| e.into_inner());
+            state.ping_echoes += 1;
+            state.last_ping_echo = Some(Instant::now());
+        }
         if !primary || frame.is_empty() {
             continue;
         }
@@ -1530,6 +1543,7 @@ fn spawn_ping_worker(
     connection: quinn::Connection,
     cancel: Arc<AtomicBool>,
     diag: DiagLog,
+    initial: Arc<Mutex<InitialState>>,
 ) -> PingWorker {
     PingWorker(tokio::spawn(async move {
         // Prefer the small heartbeat over queued model data. Both lanes still
@@ -1553,7 +1567,9 @@ fn spawn_ping_worker(
                 result = tokio::time::timeout(SEND_TIMEOUT, rtcio::send(&mut ping, &message)) => result,
             };
             match result {
-                Ok(Ok(())) => {}
+                Ok(Ok(())) => {
+                    initial.lock().unwrap_or_else(|e| e.into_inner()).ping_sent += 1;
+                }
                 Ok(Err(e)) => {
                     diag.log_line(format!("Independent Team Create ping failed: {e}"));
                     connection.close(0u32.into(), b"ping write failed");
@@ -1695,7 +1711,7 @@ async fn run(
     initial.lock().unwrap_or_else(|e| e.into_inner()).handshake_at = Instant::now();
     let mut interval = tokio::time::interval(Duration::from_millis(20));
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-    let _ping_worker = spawn_ping_worker(ping, connection.clone(), cancel.clone(), diag.clone());
+    let _ping_worker = spawn_ping_worker(ping, connection.clone(), cancel.clone(), diag.clone(), initial.clone());
     let mut last_rep_control = Instant::now();
     let mut last_transport_diag = Instant::now();
     let mut last_diag_tick = Instant::now();
@@ -1710,6 +1726,13 @@ async fn run(
     let mut dgram_capture = std::env::var("RUSTUDIO_TC_LANES_OUT").ok().and_then(|dir| {
         std::fs::File::create(std::path::Path::new(&dir).join("datagrams.bin")).ok()
     });
+    let transport_summary = || {
+        let (received, sent, token_switches) = *_socket.stats.lock().unwrap_or_else(|e| e.into_inner());
+        let state = initial.lock().unwrap_or_else(|e| e.into_inner());
+        let age = |at: Option<Instant>| at.map(|t| format!("{:.1}s", t.elapsed().as_secs_f32())).unwrap_or_else(|| "never".into());
+        format!("relay_rx={received}, relay_tx={sent}, token_switches={token_switches}, ping_sent={}, ping_echoes={}, last_echo={}, last_replication={}, tag13={}, decode_errors={}",
+            state.ping_sent, state.ping_echoes, age(state.last_ping_echo), age(state.last_activity), state.initial_data_complete, state.recovered_errors)
+    };
     let mut dgram_open = true;
     loop {
         tokio::select! {
@@ -1734,8 +1757,8 @@ async fn run(
                     }
                     Err(e) => {
                         let stats = connection.stats();
-                        let msg = format!("The Team Create connection ended: {e} (RTT={}ms, sent_packets={}, lost_packets={}, cwnd={})",
-                            stats.path.rtt.as_millis(), stats.path.sent_packets, stats.path.lost_packets, stats.path.cwnd);
+                        let msg = format!("The Team Create connection ended: {e} (RTT={}ms, sent_packets={}, lost_packets={}, cwnd={}; {})",
+                            stats.path.rtt.as_millis(), stats.path.sent_packets, stats.path.lost_packets, stats.path.cwnd, transport_summary());
                         diag.log_line(format!("QUIC connection ended (accept_uni): {e}; stats={stats:?}"));
                         log::warn!("Team Create transport ended (place={place}): {e}; RTT={}ms sent_packets={} lost_packets={} cwnd={}",
                             stats.path.rtt.as_millis(), stats.path.sent_packets, stats.path.lost_packets, stats.path.cwnd);
@@ -1753,6 +1776,7 @@ async fn run(
                 if lane_ended.load(Ordering::Acquire) {
                     let err = initial.lock().unwrap_or_else(|e| e.into_inner()).lane_error.take()
                         .unwrap_or_else(|| "Primary replication lane ended".into());
+                    let err = format!("{err}; {}", transport_summary());
                     if !ready {
                         connection.close(0u32.into(), b"retry");
                         return Ok(RunOutcome::RetryableBeforeReady(err));
@@ -1806,8 +1830,8 @@ async fn run(
                 }
                 if ready && last_transport_diag.elapsed() >= Duration::from_secs(5) {
                     let stats = connection.stats();
-                    diag.log_line(format!("Live QUIC: RTT={}ms sent_packets={} lost_packets={} cwnd={}",
-                        stats.path.rtt.as_millis(), stats.path.sent_packets, stats.path.lost_packets, stats.path.cwnd));
+                    diag.log_line(format!("Live QUIC: RTT={}ms sent_packets={} lost_packets={} cwnd={}; {}",
+                        stats.path.rtt.as_millis(), stats.path.sent_packets, stats.path.lost_packets, stats.path.cwnd, transport_summary()));
                     last_transport_diag = Instant::now();
                 }
                 let mut written = 0;
