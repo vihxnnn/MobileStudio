@@ -30,9 +30,26 @@ struct Watch {
     read: Instant,
     /// The size the last line reported, and when.
     logged: Option<(u64, Instant)>,
+    device_read: Option<Instant>,
+    device: Option<DeviceMemory>,
 }
 
 static WATCH: Mutex<Option<Watch>> = Mutex::new(None);
+static PRESSURE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn take_pressure() -> bool {
+    PRESSURE.swap(false, std::sync::atomic::Ordering::Relaxed)
+}
+
+fn checkpoint(mb: u64, doing: &str, device: Option<DeviceMemory>) {
+    let dir = super::files_dir().join("crashes");
+    if std::fs::create_dir_all(&dir).is_err() { return; }
+    let text = format!("Resident MB: {mb}\nActivity: {doing}\nDevice memory: {device:?}\n");
+    let tmp = dir.join("last_memory.tmp");
+    if std::fs::write(&tmp, text).is_ok() {
+        let _ = std::fs::rename(tmp, dir.join("last_memory.txt"));
+    }
+}
 
 /// Resident set size in MB, from `/proc/self/statm` (pages).
 pub fn resident_mb() -> Option<u64> {
@@ -126,12 +143,20 @@ pub fn tick(doing: &str) {
         );
     }
     let mut w = WATCH.lock().unwrap_or_else(|e| e.into_inner());
-    let w = w.get_or_insert_with(|| Watch { read: now - EVERY, logged: None });
+    let w = w.get_or_insert_with(|| Watch { read: now - EVERY, logged: None, device_read: None, device: None });
     if now.duration_since(w.read) < EVERY {
         return;
     }
     w.read = now;
     let Some(mb) = resident_mb() else { return };
+    if w.device_read.is_none_or(|t| now.duration_since(t) >= Duration::from_secs(5)) {
+        w.device_read = Some(now);
+        w.device = device_memory();
+        if w.device.is_some_and(|d| d.low || d.available_mb < d.threshold_mb.saturating_add(256)) {
+            PRESSURE.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+    checkpoint(mb, doing, w.device);
     let first = w.logged.is_none();
     let line = match w.logged {
         None => true,

@@ -9,7 +9,18 @@ use rustudio_render::{render::{Frame, LineVertex, PartDraw, vf::Request}, scene}
 
 use crate::game::Game;
 
+// Keep large Android editor loads interactive while the draw cache fills.
+const LARGE_EDIT_PARTS: usize = 20_000;
+const MOBILE_DRAW_BATCH: usize = 512;
+const MOBILE_DRAW_BUDGET: std::time::Duration = std::time::Duration::from_millis(8);
+
 impl Game {
+    fn large_mobile_edit(&self) -> bool {
+        cfg!(target_os = "android") && !self.is_playing()
+            && !rustudio_core::sim_clock::on()
+            && self.scene.parts.len() >= LARGE_EDIT_PARTS
+    }
+
     /// This frame's Highlight instances (highlight.rs): enabled, adorning
     /// (Adornee, else the parent) something in the Workspace; the parts
     /// they cover are the adornee and its descendant parts. The list of
@@ -641,6 +652,10 @@ impl Game {
     fn sync_draws_of(&mut self, layered: bool, live_redo: &[Ref]) {
         use rustudio_core::assets::{clothing_role, composite_over, template_box, ClothingLayer};
         use rustudio_render::render::{PartDraw, TexMode};
+        let paced = cfg!(target_os = "android") && !layered && !self.is_playing()
+            && !rustudio_core::sim_clock::on()
+            && (self.scene.parts.len() >= LARGE_EDIT_PARTS || !self.draw_cache.pending_draws.is_empty());
+        let camera_pos = self.cam.pos;
         let mut changes = self.scene.take_changes();
         changes.changed.extend(live_redo.iter().copied().filter(|r| self.scene.get(*r).is_some()));
         if layered {
@@ -667,6 +682,7 @@ impl Game {
             && changes.moved.is_empty()
             && changes.restyled.is_empty()
             && !regen
+            && self.draw_cache.pending_draws.is_empty()
         {
             return;
         }
@@ -784,8 +800,37 @@ impl Game {
         todo.extend(drawers);
         let mut seen = std::collections::HashSet::new();
         todo.retain(|r| seen.insert(*r));
+        // Initial draw resolution used to decode meshes, resolve materials and
+        // upload every part in the same UI frame. Keep a deduplicated backlog
+        // and always resolve against the current scene (including live edits).
+        if !paced && !draw_cache.pending_draws.is_empty() {
+            let count = draw_cache.pending_draws.len();
+            todo.extend(draw_cache.take_draw_batch(count));
+            let mut seen = std::collections::HashSet::new();
+            todo.retain(|r| seen.insert(*r));
+        }
+        if paced {
+            if changes.full {
+                todo.sort_by_cached_key(|r| scene.get(*r).map_or(u32::MAX, |p| {
+                    let d = p.xf.pos.distance_squared(camera_pos);
+                    if d.is_finite() { d.to_bits() } else { u32::MAX }
+                }));
+            }
+            for r in todo.drain(..) {
+                draw_cache.enqueue_draw(r);
+            }
+            todo = draw_cache.take_draw_batch(MOBILE_DRAW_BATCH);
+        }
         let mut refresh_skin_deps: Vec<Ref> = Vec::new();
-        for r in todo {
+        let started_draws = std::time::Instant::now();
+        let mut todo = todo.into_iter();
+        let mut processed = 0usize;
+        while let Some(r) = todo.next() {
+            if paced && processed > 0 && started_draws.elapsed() >= MOBILE_DRAW_BUDGET {
+                draw_cache.defer_draw_batch(std::iter::once(r).chain(todo));
+                break;
+            }
+            processed += 1;
             let Some(sp) = scene.get(r) else { continue };
             renderer.set_layer(r, sp.layer);
             // Layered garments are drawn with the body parts they fit.
@@ -2479,6 +2524,9 @@ impl Game {
             let _s = rustudio_core::bench::scope("vp_sync_draws");
             self.sync_draws();
         }
+        if !self.draw_cache.pending_draws.is_empty() || !self.vf_draw_cache.pending_draws.is_empty() {
+            ctx.request_repaint();
+        }
         if self.scene.terrain_dirty && self.renderer.is_some() && self.render_state.is_some() {
             self.scene.terrain_dirty = false;
             self.sync_terrain();
@@ -2497,6 +2545,10 @@ impl Game {
     }
 
     fn quality_profile(&self) -> Option<rustudio_render::quality::Profile> {
+        // Large-map edit preview only: no change to place Lighting or Play settings.
+        if self.large_mobile_edit() {
+            return Some(rustudio_render::quality::Profile::at(3));
+        }
         if self.is_playing() {
             if let Some(level) = rustudio_engine::gui::share().saved_quality {
                 return match level {
@@ -2609,6 +2661,9 @@ impl Game {
                     scale = (scale * q_scale).clamp(min_scale, 1.0);
                 }
             }
+        }
+        if self.large_mobile_edit() {
+            scale = scale.min(0.60);
         }
         let desired_size = size.map(|n| (n as f32 * scale).round().max(1.0) as u32);
         let sep_dragged = ctx.data(|d| d.get_temp::<bool>(egui::Id::new("egui_dock_separator_dragged")).unwrap_or(false));
@@ -4078,8 +4133,13 @@ impl Game {
             fl.globals.bloom[1] = -1.0;
             fl.postfx.bloom_allowed = false;
         }
-        fl.globals.lightgrid = self.sync_lightgrid(&lights, fl.sun_true, grid_sun, voxel_lights);
-        fl.globals.lightocc = if voxel_lights { [0.0; 4] } else {
+        // Do not build collision hulls and lighting voxel fields while a
+        // large Android edit preview is still streaming its first draws.
+        let building_preview = self.large_mobile_edit() && !self.draw_cache.pending_draws.is_empty();
+        fl.globals.lightgrid = if building_preview { [0.0; 4] } else {
+            self.sync_lightgrid(&lights, fl.sun_true, grid_sun, voxel_lights)
+        };
+        fl.globals.lightocc = if voxel_lights || building_preview { [0.0; 4] } else {
             let _s = rustudio_core::bench::scope("lt_occ");
             self.sync_lightocc(&lights)
         };
@@ -4145,6 +4205,8 @@ impl Game {
 pub struct DrawCache {
     pub xf: rustc_hash::FxHashMap<Ref, Xform>,
     pub waiting: rustc_hash::FxHashSet<Ref>,
+    pending_draws: std::collections::VecDeque<Ref>,
+    pending_draw_set: rustc_hash::FxHashSet<Ref>,
     flags: rustc_hash::FxHashMap<Ref, [u32; 4]>,
     style: rustc_hash::FxHashMap<Ref, ([f32; 3], bool)>,
     wait_tex: rustc_hash::FxHashMap<Ref, Vec<String>>,
@@ -4153,6 +4215,31 @@ pub struct DrawCache {
 }
 
 impl DrawCache {
+    fn enqueue_draw(&mut self, r: Ref) {
+        if self.pending_draw_set.insert(r) {
+            self.pending_draws.push_back(r);
+        }
+    }
+
+    fn take_draw_batch(&mut self, max: usize) -> Vec<Ref> {
+        let mut batch = Vec::with_capacity(max.min(self.pending_draws.len()));
+        for _ in 0..max {
+            let Some(r) = self.pending_draws.pop_front() else { break };
+            self.pending_draw_set.remove(&r);
+            batch.push(r);
+        }
+        batch
+    }
+
+    fn defer_draw_batch(&mut self, refs: impl Iterator<Item = Ref>) {
+        let remaining: Vec<_> = refs.collect();
+        for r in remaining.into_iter().rev() {
+            if self.pending_draw_set.insert(r) {
+                self.pending_draws.push_front(r);
+            }
+        }
+    }
+
     fn set(&mut self, r: Ref, xf: Xform, flags: [u32; 4], waiting: bool) {
         if let Some(old) = self.flags.insert(r, flags) {
             for i in 0..4 {
@@ -5154,4 +5241,24 @@ fn draw_device_emulator_chrome(
         bar_took = true;
     }
     bar_took
+}
+
+#[cfg(test)]
+mod mobile_draw_queue_tests {
+    use super::*;
+
+    #[test]
+    fn mobile_draw_queue_preserves_deferred_work_and_deduplicates() {
+        let mut cache = DrawCache::default();
+        let (a, b, c) = (Ref::new(), Ref::new(), Ref::new());
+        for r in [a, b, a, c] { cache.enqueue_draw(r); }
+        assert_eq!(cache.take_draw_batch(2), vec![a, b]);
+        cache.defer_draw_batch(std::iter::once(b));
+        cache.enqueue_draw(c);
+        assert_eq!(cache.take_draw_batch(10), vec![b, c]);
+        assert!(cache.pending_draws.is_empty());
+        assert!(cache.pending_draw_set.is_empty());
+        cache.enqueue_draw(a);
+        assert_eq!(cache.take_draw_batch(1), vec![a]);
+    }
 }

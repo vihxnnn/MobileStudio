@@ -16,7 +16,7 @@ pub const SIZE_RANGE: std::ops::RangeInclusive<f32> = 24.0..=96.0;
 pub const OPACITY_RANGE: std::ops::RangeInclusive<f32> = 0.25..=1.0;
 pub const DEAD_ZONE_RANGE: std::ops::RangeInclusive<f32> = 0.0..=0.45;
 pub const MOVE_SENSITIVITY_RANGE: std::ops::RangeInclusive<f32> = 0.25..=3.0;
-pub const MOVE_SPEED_RANGE: std::ops::RangeInclusive<f32> = 0.25..=4.0;
+pub const MOVE_SPEED_RANGE: std::ops::RangeInclusive<f32> = 0.25..=12.0;
 pub const LOOK_SENSITIVITY_RANGE: std::ops::RangeInclusive<f32> = 0.25..=3.0;
 
 pub const DEFAULT_SIZE: f32 = 56.0;
@@ -1157,6 +1157,14 @@ impl EditorJoystick {
                             }
                             config.dynamic_mode = false;
                             ui.label("Classic");
+                            if !edit_cam {
+                                ui.label("Fly");
+                                for (label, speed) in [("1x", 1.0f32), ("4x", 4.0), ("10x", 10.0)] {
+                                    if ui.selectable_label((config.move_speed - speed).abs() < 0.01, label).clicked() {
+                                        config.move_speed = speed;
+                                    }
+                                }
+                            }
                             let cam_label = if config.camera_joystick_enabled {
                                 "Cam Stick: On"
                             } else {

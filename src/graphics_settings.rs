@@ -109,7 +109,14 @@ impl Editor {
             ui.add(egui::Slider::new(&mut self.joystick_config.opacity, ej::OPACITY_RANGE).text("Opacity"));
             ui.add(egui::Slider::new(&mut self.joystick_config.dead_zone, ej::DEAD_ZONE_RANGE).text("Dead zone"));
             ui.add(egui::Slider::new(&mut self.joystick_config.move_sensitivity, ej::MOVE_SENSITIVITY_RANGE).text("Move sensitivity"));
-            ui.add(egui::Slider::new(&mut self.joystick_config.move_speed, ej::MOVE_SPEED_RANGE).text("Move speed"));
+            ui.add(egui::Slider::new(&mut self.joystick_config.move_speed, ej::MOVE_SPEED_RANGE).text("Fly speed multiplier"));
+            ui.horizontal_wrapped(|ui| {
+                for (label, speed) in [("Normal", 1.0f32), ("Fast 4x", 4.0), ("Very fast 10x", 10.0)] {
+                    if ui.selectable_label((self.joystick_config.move_speed - speed).abs() < 0.01, label).clicked() {
+                        self.joystick_config.move_speed = speed;
+                    }
+                }
+            });
             ui.add(egui::Slider::new(&mut self.joystick_config.look_sensitivity, ej::LOOK_SENSITIVITY_RANGE).text("Right-side look sensitivity"));
             ui.horizontal(|ui| {
                 ui.label("Position offset:");

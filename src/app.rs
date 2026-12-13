@@ -1135,6 +1135,12 @@ impl Editor {
         self.plugin_ui.clear_textures();
         self.plugin_bar.clear_textures();
         self.game.doc = doc;
+        // Android opens can already be memory-bound by the live DOM and
+        // initial GPU uploads. Compile scripts on demand instead of cloning
+        // and precompiling every source during editor document installation.
+        #[cfg(target_os = "android")]
+        rustudio_engine::bytecode_cache::prewarm(Vec::new());
+        #[cfg(not(target_os = "android"))]
         rustudio_engine::bytecode_cache::prewarm(
             rustudio_engine::bytecode_cache::collect_script_sources(&self.game.doc),
         );
@@ -6076,7 +6082,9 @@ impl RustudioApp {
         // `over`, decided in raw_input_hook with the safe-area inset.
         #[cfg(target_os = "android")]
         {
-            if let Some(level) = crate::android::lifecycle::take_trim_level() {
+            if let Some(level) = crate::android::lifecycle::take_trim_level()
+                .or_else(|| crate::android::memory::take_pressure().then_some(15))
+            {
                 // ComponentCallbacks2: RUNNING_CRITICAL = 15 (foreground), MODERATE = 60, COMPLETE = 80 (background).
                 // Never destroy active foreground viewport/GUI targets on level == 15: doing so stalls the UI
                 // thread and forces immediate GPU reallocation on the next frame (causing a RAM/FPS thrash loop).
@@ -7472,10 +7480,13 @@ impl RustudioApp {
                         if playing { "playing" } else { "editing" },
                         p.file_name().map(|n| n.to_string_lossy()).unwrap_or_default()
                     ),
-                    None => String::new(),
+                    None => format!("{} live/unsaved document", if playing { "playing" } else { "editing" }),
                 };
             }
-            crate::android::memory::tick(&self.last_memory_doing.2);
+            let doing = format!("{}; drawable parts={}; fps={:.1}; pending assets={}",
+                self.last_memory_doing.2, self.ed.game.scene.parts.len(), self.ed.fps,
+                self.ed.game.assets.pending_count());
+            crate::android::memory::tick(&doing);
         }
     }
 }

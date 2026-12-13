@@ -656,7 +656,7 @@ public class RustudioActivity extends NativeActivity {
      * API 30+ harvester for uncatchable OS terminations (LMK SIGKILL, ANR, early native crash)
      * so Vivo/Funtouch OS silent kills still produce a readable .txt report in Downloads.
      */
-    private void harvestHistoricalExitReasons() {
+    private void harvestHistoricalExitReasons(String previousMemory, long memoryTimestamp) {
         if (Build.VERSION.SDK_INT < 30) {
             return;
         }
@@ -680,12 +680,18 @@ public class RustudioActivity extends NativeActivity {
                 if (ts > newestTs) {
                     newestTs = ts;
                 }
+                if (!getPackageName().equals(info.getProcessName())) {
+                    continue;
+                }
                 int reason = info.getReason();
                 boolean interesting = reason == ApplicationExitInfo.REASON_CRASH
                         || reason == ApplicationExitInfo.REASON_CRASH_NATIVE
                         || reason == ApplicationExitInfo.REASON_ANR
                         || reason == ApplicationExitInfo.REASON_LOW_MEMORY
-                        || reason == ApplicationExitInfo.REASON_SIGNALED;
+                        || reason == ApplicationExitInfo.REASON_SIGNALED
+                        || reason == ApplicationExitInfo.REASON_EXCESSIVE_RESOURCE_USAGE
+                        || reason == ApplicationExitInfo.REASON_OTHER
+                        || reason == ApplicationExitInfo.REASON_UNKNOWN;
                 if (!interesting) {
                     continue;
                 }
@@ -705,6 +711,9 @@ public class RustudioActivity extends NativeActivity {
                 sb.append("PSS_KB: ").append(info.getPss()).append("\n");
                 sb.append("RSS_KB: ").append(info.getRss()).append("\n");
                 sb.append("Description: ").append(info.getDescription()).append("\n");
+                if (memoryTimestamp > 0 && memoryTimestamp <= ts && ts - memoryTimestamp < 300000L) {
+                    sb.append("\n=== Last editor memory sample ===\n").append(previousMemory);
+                }
                 try {
                     InputStream trace = info.getTraceInputStream();
                     if (trace != null) {
@@ -766,10 +775,21 @@ public class RustudioActivity extends NativeActivity {
     protected void onCreate(Bundle savedInstanceState) {
         installJvmCrashHandler();
         markRecentAnrSynchronously();
+        // Read before the new native session can overwrite the prior checkpoint.
+        File memoryFile = new File(new File(getFilesDir(), "crashes"), "last_memory.txt");
+        final long memoryTimestamp = memoryFile.lastModified();
+        StringBuilder previousMemory = new StringBuilder();
+        try (BufferedReader reader = new BufferedReader(new InputStreamReader(
+                new FileInputStream(memoryFile), StandardCharsets.UTF_8))) {
+            char[] buffer = new char[4096];
+            int n = reader.read(buffer);
+            if (n > 0) previousMemory.append(buffer, 0, n);
+        } catch (Throwable ignored) { }
+        final String memorySample = previousMemory.toString();
         Thread exitHarvester = new Thread(new Runnable() {
             @Override
             public void run() {
-                harvestHistoricalExitReasons();
+                harvestHistoricalExitReasons(memorySample, memoryTimestamp);
             }
         }, "rustudio-exit-harvester");
         exitHarvester.setPriority(Thread.MIN_PRIORITY);
@@ -1125,7 +1145,7 @@ public class RustudioActivity extends NativeActivity {
     @Override
     public void onLowMemory() {
         super.onLowMemory();
-        nativeOnTrimMemory(ComponentCallbacks2.TRIM_MEMORY_COMPLETE);
+        nativeOnTrimMemory(ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL);
     }
 
     @Override
