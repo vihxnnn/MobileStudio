@@ -444,7 +444,11 @@ pub fn gpu_watch(ed: &mut crate::app::Editor) -> bool {
     // goes to the recovery folder.
     let open = !(ed.start.visible && ed.game.doc.id == ed.start.doc_id);
     let doc = ed.game.play_saved_doc().unwrap_or(&ed.game.doc);
-    let saved = if open {
+    crate::android::memory::sample_guard();
+    let recovery_safe = !open || crate::android::memory::snapshot_allowed(doc.dom.stored_instance_count());
+    let saved = if !recovery_safe {
+        "Recovery encoding skipped to avoid exhausting Android memory; the previous recovery file is retained (latest edits may be unsaved)".to_string()
+    } else if open {
         let dir = rustudio_core::android_dirs::data_dir().join("recovery");
         let _ = std::fs::create_dir_all(&dir);
         let mut name: String = doc
@@ -464,13 +468,16 @@ pub fn gpu_watch(ed: &mut crate::app::Editor) -> bool {
     } else {
         "No place was open".to_string()
     };
-    let line = format!("rustudio: {why}; nothing more can be drawn. {saved}. rustudio restarts; open the saved copy from Recent or the recovery folder.");
+    let restart = recovery_safe && !crate::android::memory::critical();
+    let next = if restart { "MobileStudio restarts" } else { "MobileStudio exits without restarting under memory pressure" };
+    let line = format!("rustudio: {why}; nothing more can be drawn. {saved}. {next}; open the last saved copy or recovery file if available.");
     log::error!("{line}");
     eprintln!("{line}");
     let _ = rustudio_core::crash::write_event(&why, &line);
     crate::crash::record_fatal_message("GPU Watchdog", &line);
-    if let Err(e) = jni::relaunch() {
-        log::error!("rustudio: relaunch: {e}");
+    // Do not automatically start another GPU-heavy process under pressure.
+    if restart {
+        if let Err(e) = jni::relaunch() { log::error!("rustudio: relaunch: {e}"); }
     }
     // (the report and the save are on disk; the relaunch intent is queued)
     std::thread::sleep(std::time::Duration::from_millis(300));

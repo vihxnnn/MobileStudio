@@ -16,6 +16,7 @@ pub struct LiveActivity {
     /// When the last document edit was queued for the server.
     pub last_sent: Option<Instant>,
     pub pending_commits: usize,
+    pub staged_ops: usize,
     /// Edits that were not sent at all this session.
     pub unsynced: usize,
     pub sync_failed: bool,
@@ -69,6 +70,7 @@ impl crate::app::Editor {
             joined: live.document_id == Some(self.game.doc.id),
             last_sent: live.sent.back().map(|(at, _)| *at),
             pending_commits: live.script_commits.len(),
+            staged_ops: live.pending_ops.len(),
             unsynced: live.unsynced.len(),
             sync_failed: live.sync_failed,
         })
@@ -120,6 +122,7 @@ impl crate::app::Editor {
             "place_name": live.origin.as_ref().map(|o| o.name.clone()),
             "instances": live.model.instance_count(),
             "sync_failed": live.sync_failed,
+            "staged_ops": live.pending_ops.len(),
             "unsynced": live.unsynced,
             "sent_last_10s": recent,
             "seconds_since_last_send": live.sent.back().map(|(at, _)| at.elapsed().as_secs_f32()),
@@ -140,6 +143,7 @@ impl crate::app::Editor {
     fn live_commit(&mut self, reference: Ref, replace: bool) -> Result<String, String> {
         let doc_id = self.game.doc.id;
         let live = self.cloud.live.as_mut().filter(|l| l.document_id == Some(doc_id)).ok_or("This window isn't in a live Team Create session")?;
+        if !live.pending_ops.is_empty() { return Err("Wait for staged Team Create edits to be sent before committing a draft".into()); }
         let id = live.model.server_id(reference).ok_or("That script isn't on the Team Create server yet")?;
         let draft = live.drafts.get(id).cloned().ok_or("That script has no draft")?;
         if draft.submitted {

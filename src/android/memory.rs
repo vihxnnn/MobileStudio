@@ -37,6 +37,59 @@ struct Watch {
 static WATCH: Mutex<Option<Watch>> = Mutex::new(None);
 static PRESSURE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+static CRITICAL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn memory_fields() -> Option<(u64, u64)> {
+    let text = std::fs::read_to_string("/proc/meminfo").ok()?;
+    let read = |key: &str| -> Option<u64> {
+        text.lines().find(|line| line.starts_with(key))?
+            .split_whitespace().nth(1)?.parse::<u64>().ok().map(|kb| kb / 1024)
+    };
+    Some((read("MemTotal:")?, read("MemAvailable:")?))
+}
+
+/// Leave a reserve for Android and System UI. These are conservative admission
+/// thresholds, not a guarantee about GPU memory or future allocator behaviour.
+fn pressure_decision(total: u64, available: u64, rss: u64, paused: bool) -> bool {
+    let reserve = (total / 8).clamp(768, 1536);
+    let rss_limit = (total * 2 / 5).clamp(1024, 3072);
+    if paused {
+        available < reserve.saturating_add(384) || rss >= rss_limit.saturating_sub(256)
+    } else {
+        available < reserve || rss >= rss_limit
+    }
+}
+
+/// Called by the independent watchdog, including when the UI is blocked.
+pub fn sample_guard() {
+    use std::sync::atomic::Ordering;
+    let (Some((total, available)), Some(rss)) = (memory_fields(), resident_mb()) else { return };
+    let old = CRITICAL.load(Ordering::Acquire);
+    let next = pressure_decision(total, available, rss, old);
+    CRITICAL.store(next, Ordering::Release);
+    if next && !old {
+        log::warn!("MobileStudio safety pause: rss={rss} MB, system available={available} MB / {total} MB");
+    }
+}
+
+pub fn critical() -> bool {
+    CRITICAL.load(std::sync::atomic::Ordering::Acquire)
+}
+
+/// A snapshot can duplicate the DOM and serializer buffers. Require extra
+/// headroom before starting it; never overwrite the last successful recovery
+/// merely because the current revision could not be saved safely.
+pub fn snapshot_allowed(instances: usize) -> bool {
+    if critical() { return false; }
+    if instances < 20_000 { return true; }
+    let (Some((total, available)), Some(rss)) = (memory_fields(), resident_mb()) else { return false };
+    let reserve = (total / 8).clamp(768, 1536);
+    let rss_limit = (total * 2 / 5).clamp(1024, 3072);
+    // Estimate only; shared strings and property density vary by map.
+    let extra = 256u64.max((instances as u64).saturating_mul(4096) / (1024 * 1024));
+    available >= reserve.saturating_add(extra) && rss.saturating_add(extra) < rss_limit
+}
+
 pub fn take_pressure() -> bool {
     PRESSURE.swap(false, std::sync::atomic::Ordering::Relaxed)
 }
@@ -178,4 +231,21 @@ pub fn tick(doing: &str) {
     let device = if first { device_line() } else { String::new() };
     log::info!("memory: {mb} MB resident{change}{doing}{device}");
     w.logged = Some((mb, now));
+}
+
+#[cfg(test)]
+mod safety_tests {
+    use super::pressure_decision;
+    #[test]
+    fn low_available_memory_pauses_before_system_exhaustion() {
+        assert!(pressure_decision(8192, 700, 1600, false));
+        assert!(!pressure_decision(8192, 3500, 1600, false));
+    }
+    #[test]
+    fn resident_limit_and_hysteresis() {
+        assert!(pressure_decision(8192, 4000, 3072, false));
+        assert!(pressure_decision(8192, 1200, 1600, true));
+        assert!(!pressure_decision(8192, 2000, 1600, true));
+        assert!(pressure_decision(8192, 4000, 2900, true));
+    }
 }

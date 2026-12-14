@@ -622,6 +622,10 @@ impl Game {
     }
 
     pub fn sync_draws(&mut self) {
+        let cap_textures = self.large_mobile_edit();
+        if let Some(renderer) = self.renderer.as_mut() {
+            renderer.set_mobile_editor_texture_budget(cap_textures);
+        }
         // EditableMeshes edited since the last frame: their parts' copies
         // patched in place (or rebuilt and the parts redone), in the world
         // and in ViewportFrames.

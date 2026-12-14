@@ -535,8 +535,9 @@ impl crate::app::Editor {
         if self.mcp.server.is_none() {
             return;
         }
-        let jobs: Vec<Job> = self.mcp.server.as_ref().map(|s| s.jobs.try_iter().take(8).collect()).unwrap_or_default();
-        if jobs.len() == 8 { ctx.request_repaint(); }
+        let limit = if cfg!(target_os = "android") { 1 } else { 8 };
+        let jobs: Vec<Job> = self.mcp.server.as_ref().map(|s| s.jobs.try_iter().take(limit).collect()).unwrap_or_default();
+        if jobs.len() == limit { ctx.request_repaint(); }
         for job in jobs {
             let act = self.mcp.log_start(&job);
             match self.mcp_gate(&job) {
@@ -578,6 +579,11 @@ impl crate::app::Editor {
 
     /// Runs a call (allowed, confirmed).
     pub(crate) fn mcp_run(&mut self, job: Job, act: u64) {
+        #[cfg(target_os = "android")]
+        if crate::android::memory::critical() {
+            self.mcp_finish(job.reply, act, ToolResult::error("MobileStudio paused under memory pressure; no new tool execution was started."));
+            return;
+        }
         crate::crash::note(format!("MCP tool {} started (activity {act})", job.tool));
         let step = self.mcp_call(&job.tool, &job.args);
         crate::crash::note(format!("MCP tool {} dispatched (activity {act})", job.tool));

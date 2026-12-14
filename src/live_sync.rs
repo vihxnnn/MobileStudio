@@ -44,6 +44,33 @@ pub enum LiveOp {
     Delete { reference: Ref, id: u64 },
 }
 
+/// Approximate retained heap bytes for queued wire values; includes nested
+/// arrays/dictionaries and binary payload capacity, not just operation count.
+fn staged_value_bytes(value: &PropValue) -> usize {
+    use PropValue as V;
+    let extra = match value {
+        V::String(s) => s.capacity(),
+        V::BinaryString(b) | V::SharedString(b) | V::Raw(b)
+        | V::CachedSharedString { bytes: b, .. } | V::Typed { bytes: b, .. } => b.capacity(),
+        V::Array(a) => a.iter().map(staged_value_bytes).fold(0usize, usize::saturating_add),
+        V::Dictionary(d) => d.iter().map(|(k, v)| k.capacity().saturating_add(staged_value_bytes(v))).fold(0usize, usize::saturating_add),
+        _ => 0,
+    };
+    std::mem::size_of::<PropValue>().saturating_add(extra)
+}
+
+impl LiveOp {
+    pub fn staged_bytes(&self) -> usize {
+        let extra = match self {
+            Self::Create { class, props, .. } => class.capacity().saturating_add(props.iter().map(|(k,v)| k.capacity().saturating_add(staged_value_bytes(v))).fold(0usize, usize::saturating_add)),
+            Self::Property { class, name, value, .. } => class.capacity().saturating_add(name.capacity()).saturating_add(staged_value_bytes(value)),
+            Self::Source { text, .. } => text.capacity(),
+            _ => 0,
+        };
+        std::mem::size_of::<Self>().saturating_add(extra)
+    }
+}
+
 #[derive(Default, Debug)]
 pub struct Plan {
     pub ops: Vec<LiveOp>,
@@ -51,6 +78,24 @@ pub struct Plan {
     pub unsynced: Vec<String>,
     /// Properties left out of a create (the rest of the instance is sent).
     pub skipped: Vec<String>,
+}
+
+/// Reject exceptional bursts before building large temporary edit plans. Counting
+/// nested marks more than once is conservative: no local changes are discarded.
+pub fn mobile_plan_admissible(doc: &Document, marks: &[Mark], limit: usize) -> bool {
+    if marks.len() > limit { return false; }
+    let mut remaining = limit - marks.len();
+    let mut seen = HashSet::new();
+    for mark in marks {
+        if let Mark::Tree(r) = *mark {
+            if seen.insert(r) {
+                let count = doc.subtree_count_up_to(r, remaining.saturating_add(1));
+                if count > remaining { return false; }
+                remaining -= count;
+            }
+        }
+    }
+    true
 }
 
 /// Plans one frame's journal marks. `allocate` hands out new instance
@@ -1137,6 +1182,20 @@ mod tests {
             ("Part1".into(), id(joint), Some(id(torso))),
             ("PrimaryPart".into(), id(rig), Some(id(root))),
         ]);
+    }
+
+    #[test]
+    fn mobile_plan_budget_rejects_large_subtree_before_planning() {
+        let (live, [server, _, _, _]) = Live::new();
+        let marks = [Mark::Tree(server)];
+        assert!(!mobile_plan_admissible(&live.doc, &marks, 2));
+        assert!(mobile_plan_admissible(&live.doc, &marks, 16));
+    }
+
+    #[test]
+    fn staged_byte_budget_counts_binary_data() {
+        let value = PropValue::BinaryString(vec![0; 1024 * 1024]);
+        assert!(staged_value_bytes(&value) >= 1024 * 1024);
     }
 
     struct Live {

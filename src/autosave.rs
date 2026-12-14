@@ -291,6 +291,8 @@ pub struct AutoSaveState {
     in_flight: Arc<AtomicBool>,
     pub pending_recovery: Option<PendingRecovery>,
     forced_doc: Option<u64>,
+    #[cfg(target_os = "android")]
+    guard_retry_at: Option<Instant>,
 }
 
 impl Default for AutoSaveState {
@@ -307,6 +309,8 @@ impl AutoSaveState {
             in_flight: Arc::new(AtomicBool::new(false)),
             pending_recovery: None,
             forced_doc: None,
+            #[cfg(target_os = "android")]
+            guard_retry_at: None,
         }
     }
 
@@ -344,6 +348,16 @@ impl AutoSaveState {
         let interval = Duration::from_secs(rustudio_core::rustudio_settings::autosave_interval_secs());
         if !forced && self.last_attempt.elapsed() < interval {
             return;
+        }
+        #[cfg(target_os = "android")]
+        {
+            if self.guard_retry_at.is_some_and(|t| Instant::now() < t) { return; }
+            if !crate::android::memory::snapshot_allowed(doc.dom.stored_instance_count()) {
+                log::warn!("Recovery snapshot deferred: insufficient memory headroom. Keep the previous recovery; save a local copy when memory permits.");
+                self.guard_retry_at = Some(Instant::now() + Duration::from_secs(30));
+                return;
+            }
+            self.guard_retry_at = None;
         }
         if self
             .in_flight
@@ -397,6 +411,11 @@ impl AutoSaveState {
         if (doc.id, doc.revision) == self.last_saved_tuple() {
             return;
         }
+        #[cfg(target_os = "android")]
+        if !crate::android::memory::snapshot_allowed(doc.dom.stored_instance_count()) {
+            log::warn!("Background recovery snapshot deferred: insufficient memory headroom; previous recovery retained.");
+            return;
+        }
         let (dom, roots) = doc.save_snapshot_raw();
         let key = RecoveryKey::for_doc(doc);
         let meta = RecoveryMeta::for_doc(doc);
@@ -407,12 +426,13 @@ impl AutoSaveState {
             let last_saved = std::sync::Arc::clone(&self.last_saved);
             let tuple = (doc.id, doc.revision);
             self.last_attempt = Instant::now();
-            let _ = std::thread::Builder::new().name("autosave".into()).spawn(move || {
+            let spawned = std::thread::Builder::new().name("autosave".into()).spawn(move || {
+                let _clear = ClearOnDrop(in_flight);
                 if write_recovery_dom(&key, dom, roots, &meta).is_ok() {
                     *last_saved.lock().unwrap_or_else(|e| e.into_inner()) = tuple;
                 }
-                in_flight.store(false, Ordering::Release);
             });
+            if spawned.is_err() { self.in_flight.store(false, Ordering::Release); }
         }
         #[cfg(not(target_os = "android"))]
         {

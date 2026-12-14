@@ -806,7 +806,7 @@ impl Editor {
             return Err("The open place has unsaved changes. Save them (save_place / ui_action \"save\") or pass discard_changes: true.".into());
         }
         if let Some(l) = self.mcp_live_activity() {
-            if l.pending_commits > 0 || !self.mcp_live_drafts().is_empty() || l.unsynced > 0 || l.sync_failed {
+            if l.pending_commits > 0 || l.staged_ops > 0 || !self.mcp_live_drafts().is_empty() || l.unsynced > 0 || l.sync_failed {
                 return Err("The live Team Create session has drafts, commits in flight or edits that didn't reach the server (team_create_status). Commit or discard them, or pass discard_changes: true.".into());
             }
         }
@@ -1004,7 +1004,7 @@ impl Editor {
                 };
                 // The last edit queued (else the document's last change).
                 let last = l.last_sent.map_or(self.mcp.doc_rev.2, |t| t.max(self.mcp.doc_rev.2));
-                let calm = last.elapsed().as_secs_f32() >= *quiet && l.pending_commits == 0;
+                let calm = last.elapsed().as_secs_f32() >= *quiet && l.pending_commits == 0 && l.staged_ops == 0;
                 if !calm {
                     return None;
                 }

@@ -471,6 +471,9 @@ struct LiveView {
     /// backlog after a long Play): the next poll gets a bigger budget so the
     /// catch-up ends quickly instead of replaying collaborators' cameras.
     backlogged: bool,
+    pending_ops: std::collections::VecDeque<crate::live_sync::LiveOp>,
+    staging_failed: bool,
+    pending_op_bytes: usize,
     drafts: crate::live_drafts::DraftStore,
     script_service: Option<u64>,
     script_configuration_sent: bool,
@@ -2801,7 +2804,7 @@ impl Editor {
                 self.cloud.live = Some(LiveView {
                     session, model: rustudio_net::model::LiveModel::new(),
                     origin: self.cloud.live_origin.take().or(existing_origin), place, universe, document_id: None, requested_document_id: self.game.doc.id, requested_revision: self.game.doc.revision, background_join: background,
-                    owner_user: None, own_player: None, publish_service: None, save_pending: None, save_confirmation_uncertain: false, sync_failed: false, backlogged: false, drafts: crate::live_drafts::DraftStore::for_place(place), script_service: None, script_configuration_sent: false, next_script_request: 1, script_commits: HashMap::new(),
+                    owner_user: None, own_player: None, publish_service: None, save_pending: None, save_confirmation_uncertain: false, sync_failed: false, backlogged: false, pending_ops: Default::default(), staging_failed: false, pending_op_bytes: 0, drafts: crate::live_drafts::DraftStore::for_place(place), script_service: None, script_configuration_sent: false, next_script_request: 1, script_commits: HashMap::new(),
                     last_presence: std::time::Instant::now(), last_camera: None, labels: HashMap::new(), deleted: HashMap::new(), sent: Default::default(), queued_since_save: 0, unsynced: Vec::new(), sync_issues: Vec::new(), sync_dialog_debounce: None, sync_dialog_ack_count: 0, created_ids: HashSet::new(), collaborators: HashSet::new(), players: HashMap::new(), selections: HashMap::new(), last_selection: None, last_activity: std::time::Instant::now(), last_active: None, saved_terrain: None, terrain_lods: HashMap::new(), last_terrain: None,
                 });
                 self.info(if background {
@@ -3063,7 +3066,28 @@ impl Editor {
         self.cloud.live.as_ref().filter(|l|l.document_id==Some(self.game.doc.id)).map(|l|l.place)
     }
 
-    /// Cleanly disconnects any active live Team Create session (used when switching to a cached non-TC place tab).
+    /// Stops new live work while keeping the document and reporting uncertain edits.
+    #[cfg(target_os = "android")]
+    pub(crate) fn suspend_live_for_memory(&mut self) {
+        if let Some(mut live) = self.cloud.live.take() {
+            if !live.pending_ops.is_empty() {
+                live.record_unsynced(format!("{} staged edits remain local", live.pending_ops.len()));
+            }
+            self.fail_live_save(&mut live, "Save interrupted by the Android memory safety pause");
+            self.note_live_ended(&live, "Android memory safety pause");
+            self.report_live_loss(&live);
+            if live.document_id == Some(self.game.doc.id) && self.game.doc.dirty() {
+                self.autosave.request_recovery(&self.game.doc);
+            }
+        }
+        self.cloud.cancel_open();
+        self.cloud.tc_fallback = None;
+        self.cloud.join = None;
+        self.cloud.sync_dialog = None;
+        self.cloud.live_collaborators_open = false;
+    }
+
+    /// Cleanly disconnects any active live Team Create session.
     pub fn drop_live_session(&mut self) {
         if self.cloud.live.is_some() {
             self.cloud.drop_live();
@@ -3100,7 +3124,7 @@ impl Editor {
         let mut action=0;
         ui.horizontal(|ui| {
             ui.label(if conflict {"Draft conflicts with a newer server version"} else if draft.submitted {"Draft sent to server"} else {"Local draft"});
-            if !draft.submitted && ui.add_enabled(!committing,egui::Button::new(if conflict {"Replace server with my draft"} else {"Commit draft"})).clicked() {action=1;}
+            if !draft.submitted && ui.add_enabled(!committing && live.pending_ops.is_empty(),egui::Button::new(if conflict {"Replace server with my draft"} else {"Commit draft"})).clicked() {action=1;}
             if ui.add_enabled(!committing,egui::Button::new("Use server version")).clicked() {action=2;}
         });
         if conflict {egui::CollapsingHeader::new("Compare server and draft").show(ui,|ui| {
@@ -3145,7 +3169,18 @@ impl Editor {
 
     /// Sends one frame's journal marks, planned by [`crate::live_sync`].
     fn send_live_edits(&mut self, live: &mut LiveView, marks: &[rustudio_core::doc::Mark]) {
-        use crate::live_sync::LiveOp;
+        if live.staging_failed {
+            if !marks.is_empty() { live.record_unsynced("Further edits retained locally after the staging limit was exceeded".into()); }
+            return;
+        }
+        // Admission before allocating the edit plan or traversing script GUIDs.
+        if cfg!(target_os = "android") && !crate::live_sync::mobile_plan_admissible(&self.game.doc, marks, 8192) {
+            live.sync_failed = true;
+            live.staging_failed = true;
+            live.record_unsynced("Edit burst too large for the mobile synchronization budget; retained locally".into());
+            self.error("Team Create: edit burst exceeds the mobile synchronization budget. Save a local copy; cloud saving is blocked.");
+            return;
+        }
         crate::live_sync::renew_shared_script_guids(&mut self.game.doc, &live.model, marks);
         let session = &live.session;
         let plan = crate::live_sync::plan(&self.game.doc, &mut live.model, marks, &mut || session.allocate_id().map_err(|e| e.to_string()));
@@ -3162,7 +3197,27 @@ impl Editor {
             live.record_sync_issue(SyncIssueKind::UnsyncedEdit, path, prop, reason, None, None);
             live.record_unsynced(message);
         }
-        for op in plan.ops {
+        let plan_bytes = plan.ops.iter().map(crate::live_sync::LiveOp::staged_bytes).fold(0usize, usize::saturating_add);
+        if cfg!(target_os = "android") && (live.pending_ops.len().saturating_add(plan.ops.len()) > 8192
+            || live.pending_op_bytes.saturating_add(plan_bytes) > 32 * 1024 * 1024) {
+            live.sync_failed = true;
+            live.staging_failed = true;
+            live.record_unsynced(format!("{} planned edits exceeded the mobile staging limit; retained locally, not sent", plan.ops.len()));
+            self.error("Team Create edit burst exceeded the mobile staging limit. Save a local copy; cloud saving is blocked.");
+            return;
+        }
+        live.pending_op_bytes = live.pending_op_bytes.saturating_add(plan_bytes);
+        live.pending_ops.extend(plan.ops);
+    }
+
+    fn flush_live_edits(&mut self, live: &mut LiveView) {
+        use crate::live_sync::LiveOp;
+        let started = std::time::Instant::now();
+        let limit = if cfg!(target_os = "android") { 32 } else { usize::MAX };
+        for _ in 0..limit {
+            if cfg!(target_os = "android") && started.elapsed() >= std::time::Duration::from_millis(4) { break; }
+            let Some(op) = live.pending_ops.pop_front() else { break };
+            live.pending_op_bytes = live.pending_op_bytes.saturating_sub(op.staged_bytes());
             let (label, result) = match op {
                 LiveOp::Create { reference, id, class, parent, props } => {
                     let label = format!("created {}", crate::live_sync::path(&self.game.doc, reference));
@@ -3283,7 +3338,7 @@ impl Editor {
     /// edits; a reset drops whatever it had not processed).
     fn report_live_loss(&mut self, live: &LiveView) {
         let recent: Vec<&String> = live.sent.iter().filter(|(at, _)| at.elapsed() <= UNCONFIRMED_WINDOW).map(|(_, l)| l).collect();
-        if live.unsynced.is_empty() && live.queued_since_save == 0 { return; }
+        if live.unsynced.is_empty() && live.queued_since_save == 0 && live.pending_ops.is_empty() { return; }
         let list = |items: &[&String]| {
             let mut text = items.iter().take(12).map(|l| format!("\n  • {l}")).collect::<String>();
             if items.len() > 12 { text += &format!("\n  … and {} more (all in the log)", items.len() - 12); }
@@ -3293,6 +3348,9 @@ impl Editor {
         if !live.unsynced.is_empty() {
             let items: Vec<&String> = live.unsynced.iter().collect();
             message += &format!("\n{} local edit(s) never reached the server:{}", items.len(), list(&items));
+        }
+        if !live.pending_ops.is_empty() {
+            message += &format!("\n{} staged edits were not sent and remain local.", live.pending_ops.len());
         }
         if live.queued_since_save != 0 {
             message += &format!("\n{} edit(s) queued since the last confirmed save have uncertain server status.", live.queued_since_save);
@@ -3351,11 +3409,19 @@ impl Editor {
                 }
             }
         }
+        self.flush_live_edits(&mut live);
         if live.sync_failed {
             self.fail_live_save(&mut live, "Save blocked because some local edits have not synchronized; retain a local copy and reopen the live place");
         }
+        // A staged Source operation may have become a draft after Save was
+        // clicked; it must be committed before requesting a server version.
+        if live.pending_ops.is_empty() && live.save_pending.as_ref().is_some_and(|s| s.sent.is_none())
+            && (live.drafts.has_unsubmitted() || !live.script_commits.is_empty())
+        {
+            self.fail_live_save(&mut live, "Commit script drafts before saving Team Create");
+        }
         if let Some(save) = live.save_pending.as_mut() {
-            if save.sent.is_none() {
+            if save.sent.is_none() && live.pending_ops.is_empty() {
                 if let Some(service) = live.publish_service {
                     use rustudio_net::replicator::PropValue as P;
                     let options=P::Dictionary(vec![("publish".into(),P::Bool(save.vt==VersionType::Published)),("upload_to_edge".into(),P::Bool(false))]);
@@ -3800,10 +3866,11 @@ impl Editor {
                         let sample = live.model.parked_sample(3).join(", ");
                         let reason = format!("Incomplete live snapshot: {parked} instances awaiting missing parents ({sample}); refusing to install an incomplete live map");
                         self.warn(reason.clone());
-                        if self.game.doc.dirty() {
-                            self.autosave.request_recovery(&self.game.doc);
-                            self.cloud.join = None;
+                        if cfg!(target_os = "android") || self.game.doc.dirty() {
+                            if self.game.doc.dirty() { self.autosave.request_recovery(&self.game.doc); }
+                            if let Some(j) = self.cloud.join.as_mut() { j.fail(reason.clone()); }
                             self.cloud.tc_fallback = None;
+                            self.cloud.open_error = Some(reason);
                         } else {
                             let name = live.origin.as_ref().map(|o| o.name.clone()).unwrap_or_default();
                             self.handle_team_create_join_failure(live.universe, live.place, name, reason);
@@ -4126,6 +4193,7 @@ impl Editor {
                 }
             }
             let active_sync = live.backlogged
+                || !live.pending_ops.is_empty()
                 || live.sync_dialog_debounce.is_some()
                 || !live.script_commits.is_empty();
             self.cloud.live = Some(live);
@@ -4137,6 +4205,7 @@ impl Editor {
                 && !self.game.doc.dirty()
                 && !live.sync_failed && live.unsynced.is_empty()
                 && live.queued_since_save == 0
+                && live.pending_ops.is_empty()
                 && live.drafts.ids().next().is_none()
                 && live.script_commits.is_empty() && live.save_pending.is_none()
                 && !live.save_confirmation_uncertain
@@ -4148,7 +4217,7 @@ impl Editor {
                 });
             self.fail_live_save(&mut live, "Team Create disconnected before confirming the save; check Version History before retrying");
             if live.document_id == Some(self.game.doc.id)
-                && (self.game.doc.dirty() || live.sync_failed || !live.unsynced.is_empty() || live.queued_since_save != 0)
+                && (self.game.doc.dirty() || live.sync_failed || !live.unsynced.is_empty() || live.queued_since_save != 0 || !live.pending_ops.is_empty())
             {
                 self.autosave.request_recovery(&self.game.doc);
             }

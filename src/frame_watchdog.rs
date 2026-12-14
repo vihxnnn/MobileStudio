@@ -60,6 +60,7 @@ impl Watchdog {
                 drop(p);
                 #[cfg(target_os = "android")]
                 {
+                    crate::android::memory::sample_guard();
                     let rss = crate::android::memory::resident_mb().unwrap_or(0);
                     let available = std::fs::read_to_string("/proc/meminfo").ok()
                         .and_then(|s| s.lines().find(|l| l.starts_with("MemAvailable:"))

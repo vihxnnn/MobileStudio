@@ -21,6 +21,11 @@ pub struct WeakDom {
 }
 
 impl WeakDom {
+    /// Number of stored instances, including detached undo records.
+    pub fn stored_instance_count(&self) -> usize {
+        self.instances.len()
+    }
+
     /// Applies records from a later revision of a clone of this DOM. Each
     /// supplied instance carries its final ordered children. A moved or new
     /// instance's destination parent must also be supplied. Explicitly

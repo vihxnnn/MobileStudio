@@ -50,7 +50,7 @@ fn initial_stream_request(schema: &Schema, player: u64) -> std::result::Result<V
 }
 
 #[cfg(target_os = "android")]
-const BATCH_SIZE: usize = 128;
+const BATCH_SIZE: usize = 64;
 #[cfg(not(target_os = "android"))]
 const BATCH_SIZE: usize = 512;
 const MAX_FRAME_SIZE: usize = 64 << 20;
@@ -483,7 +483,7 @@ impl LiveSession {
         }
         // Bound pending model work: a large place cannot enqueue its entire
         // DataModel while the editor is applying a previous batch.
-        let (tx, events) = mpsc::sync_channel(256);
+        let (tx, events) = mpsc::sync_channel(if cfg!(target_os = "android") { 64 } else { 256 });
         // Bound queued edits to avoid an OOM on a stalled mobile connection.
         // Full queues reject explicitly; the editor marks sync_failed, retains
         // local edits, and blocks cloud saves rather than pretending they synced.

@@ -50,7 +50,7 @@ pub enum Indicator {
 /// status bar asks every frame, and a big live place has hundreds of
 /// thousands of them.
 pub(super) fn lacking_count(doc: &rustudio_core::doc::Document, live: &LiveView) -> usize {
-    let mut count = live.unsynced.len();
+    let mut count = live.unsynced.len().saturating_add(live.pending_ops.len());
     for id in live.drafts.ids() {
         let Some(r) = live.model.reference(id) else { continue };
         let Some(inst) = doc.dom.get_by_ref(r) else { continue };
@@ -68,6 +68,7 @@ pub(super) fn lacking_count(doc: &rustudio_core::doc::Document, live: &LiveView)
 
 pub(super) fn lacking(doc: &rustudio_core::doc::Document, live: &LiveView) -> Vec<String> {
     let mut out: Vec<String> = live.unsynced.clone();
+    if !live.pending_ops.is_empty() { out.push(format!("{} staged edits awaiting transmission", live.pending_ops.len())); }
     let mut ids: Vec<u64> = live.drafts.ids().collect();
     ids.extend(live.script_commits.values().map(|(script, _, _)| *script));
     ids.sort_unstable();
@@ -244,6 +245,7 @@ impl crate::app::Editor {
     pub(super) fn note_live_ended(&mut self, live: &LiveView, reason: &str) {
         let Some(document_id) = live.document_id else { return };
         let mut lost = live.unsynced.clone();
+        if !live.pending_ops.is_empty() { lost.push(format!("{} staged edits not yet sent", live.pending_ops.len())); }
         lost.extend(live.sent.iter().filter(|(at, _)| at.elapsed() <= UNCONFIRMED_WINDOW).map(|(_, l)| format!("{l} (sent just before the disconnect)")));
         self.cloud.ended_live = Some(EndedLive { document_id, reason: reason.to_string(), lost });
     }

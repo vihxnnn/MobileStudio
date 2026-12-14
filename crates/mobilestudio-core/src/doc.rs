@@ -1407,6 +1407,13 @@ impl Document {
     }
 
     /// `r` and its descendants, whether in the DOM or removed (in limbo).
+    /// Counts at most `limit` members of a subtree, including detached undo objects.
+    pub fn subtree_count_up_to(&self, r: Ref, limit: usize) -> usize {
+        let dom = if self.dom.get_by_ref(r).is_some() { &self.dom } else { &self.limbo };
+        if dom.get_by_ref(r).is_none() { return 1.min(limit); }
+        dom.descendants_of(r).take(limit).count()
+    }
+
     pub fn subtree(&self, r: Ref) -> Vec<Ref> {
         let dom = if self.dom.get_by_ref(r).is_some() {
             &self.dom
@@ -2329,7 +2336,9 @@ impl Document {
             .chain(self.redo.iter())
             .map(|c| self.command_bytes(c))
             .sum();
-        while total_bytes > mech::UNDO_BYTE_BUDGET && self.undo.len() > 1 {
+        while total_bytes > mech::UNDO_BYTE_BUDGET
+            && self.undo.len() > if cfg!(target_os = "android") { 0 } else { 1 }
+        {
             let removed = self.undo.remove(0);
             total_bytes = total_bytes.saturating_sub(self.command_bytes(&removed));
             evicted = true;

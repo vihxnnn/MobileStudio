@@ -5702,6 +5702,20 @@ impl eframe::App for RustudioApp {
         // of its start, render.rs `ensure_pipelines` the viewport's)
         let first = self.last_ui_frame.is_none()
             && (cfg!(target_os = "android") || std::env::var_os("RUSTUDIO_STARTUP_TRACE").is_some());
+        // The Android eframe loop can bypass native_loop's FPS limiter when
+        // input, plugins or assets request immediate repaints. Cap editor UI
+        // frame starts as well as our own scheduled repaint.
+        #[cfg(target_os = "android")]
+        if self.ed.game.play.is_none() && !self.ed.game.is_starting_play() {
+            let fps = rustudio_core::rustudio_settings::fps_limit().unwrap_or(60.0).clamp(15.0, 60.0);
+            if let Some(previous) = self.last_ui_frame {
+                let period = std::time::Duration::from_secs_f32(1.0 / fps);
+                // At most one frame period; never wait on the GPU here.
+                if let Some(wait) = period.checked_sub(previous.elapsed()) {
+                    std::thread::sleep(wait);
+                }
+            }
+        }
         let t0 = Instant::now();
         self.last_ui_frame = Some(t0);
         if self.egui_ctx.is_none() {
@@ -5734,6 +5748,8 @@ impl RustudioApp {
     /// playtest, Team Create and MCP calls, which would otherwise wait for
     /// the window to show again.
     pub fn tick_between_frames(&mut self, now: Instant, hidden: bool) -> Option<Instant> {
+        #[cfg(target_os = "android")]
+        if crate::android::memory::critical() { return Some(now + std::time::Duration::from_millis(500)); }
         let plugins = self.tick_plugins_between_frames(now);
         let (sim, mcp) = if hidden { (self.hidden_tick(now), self.hidden_mcp_tick(now)) } else { (None, None) };
         [plugins, sim, mcp].into_iter().flatten().min()
@@ -5857,6 +5873,42 @@ impl RustudioApp {
     /// One frame, in eframe's window or offscreen (src/offscreen.rs).
     pub fn frame(&mut self, ui: &mut egui::Ui) {
         self.watchdog.begin(ui.ctx().input(|i| !i.viewport().minimized.unwrap_or(false)) && (cfg!(target_os = "android") || self.ed.game.play.is_some() || self.ed.harness.run.screenshot.is_some()));
+        #[cfg(target_os = "android")]
+        if !self.ed.game.is_playing() && !self.ed.game.is_starting_play() {
+            let ctx = ui.ctx().clone();
+            let id = egui::Id::new("mobile_memory_pause");
+            let paused = ctx.data(|d| d.get_temp::<bool>(id).unwrap_or(false));
+            if crate::android::memory::critical() {
+                if !paused {
+                    ctx.data_mut(|d| d.insert_temp(id, true));
+                    self.ed.suspend_live_for_memory();
+                    let rs = self.ed.game.render_state.clone();
+                    self.ed.game.trim_memory(rs.as_ref(), false);
+                    self.ed.warn("Low memory: editing paused; the local document has been retained. Do not assume unsaved edits reached Roblox.");
+                }
+                self.watchdog.stage("memory guard", "waiting for available memory");
+                ui.vertical_centered(|ui| {
+                    ui.heading("Memory safety pause");
+                    ui.label("MobileStudio paused map rendering, asset processing and editing to leave memory for Android. Your open document is retained in memory, not necessarily saved.");
+                    ui.label("Close other apps. When memory recovers, save a local copy before reconnecting.");
+                    ui.label(format!("App resident memory: {} MB", crate::android::memory::resident_mb().unwrap_or(0)));
+                    let discard_id = egui::Id::new("mobile_memory_discard");
+                    let mut discard = ctx.data(|d| d.get_temp::<bool>(discard_id).unwrap_or(false));
+                    ui.checkbox(&mut discard, "I accept losing unsaved changes if I close this place");
+                    ctx.data_mut(|d| d.insert_temp(discard_id, discard));
+                    if ui.add_enabled(discard, egui::Button::new("Close place and release resources")).clicked() {
+                        ctx.data_mut(|d| d.insert_temp(discard_id, false));
+                        self.ed.perform(PendingAction::Close);
+                    }
+                });
+                ctx.request_repaint_after(std::time::Duration::from_millis(500));
+                self.watchdog.complete();
+                return;
+            } else if paused {
+                ctx.data_mut(|d| { d.insert_temp(id, false); d.insert_temp(egui::Id::new("mobile_memory_discard"), false); });
+                self.ed.warn("Memory headroom recovered. Save a local copy before reopening Team Create; reconnection is manual after a safety pause.");
+            }
+        }
         // A display frame ends here and the next begins (the profiler gathers
         // every thread's records at this boundary).
         #[cfg(not(target_os = "android"))]
@@ -7629,8 +7681,15 @@ impl RustudioApp {
             || ed.plugin_ui.has_queued_input()
             || ed.plugin_bar.icons.busy();
         if high_priority_repaint {
-            let _ = fps_cap;
-            ctx.request_repaint();
+            #[cfg(target_os = "android")]
+            if ed.game.play.is_none() && !ed.game.is_starting_play() {
+                let fps = fps_cap.unwrap_or(60.0).clamp(15.0, 60.0);
+                ctx.request_repaint_after(std::time::Duration::from_secs_f32(1.0 / fps).saturating_sub(frame_start.elapsed()));
+            } else {
+                ctx.request_repaint();
+            }
+            #[cfg(not(target_os = "android"))]
+            { let _ = fps_cap; ctx.request_repaint(); }
         } else if ed.fps >= 0.5 {
             ctx.request_repaint_after(std::time::Duration::from_millis(300));
         }

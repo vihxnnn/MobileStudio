@@ -4133,6 +4133,10 @@ pub struct Renderer {
     sampler: wgpu::Sampler,
     /// Texture bind groups; index 0 is plain white.
     textures: Vec<wgpu::BindGroup>,
+    texture_slot_bytes: Vec<usize>,
+    texture_resident_bytes: usize,
+    mobile_editor_texture_budget: bool,
+    texture_budget_warned: bool,
     /// Unsubmitted texture upload bytes since the last staging flush.
     pending_upload_bytes: usize,
     /// See-through draws in Studio's encoded blend (SeeThrough).
@@ -4899,6 +4903,10 @@ impl Renderer {
             tex_layout,
             sampler,
             textures: Vec::new(),
+            texture_slot_bytes: Vec::new(),
+            texture_resident_bytes: 0,
+            mobile_editor_texture_budget: false,
+            texture_budget_warned: false,
             pending_upload_bytes: 0,
             black_view,
             default_surface_view,
@@ -5139,11 +5147,33 @@ impl Renderer {
         self.add_texture_surface(device, queue, width, height, rgba, mask, None)
     }
 
+    pub fn set_mobile_editor_texture_budget(&mut self, enabled: bool) {
+        self.mobile_editor_texture_budget = enabled;
+    }
+
     pub fn add_texture_surface(
         &mut self, device: &wgpu::Device, queue: &wgpu::Queue,
         width: u32, height: u32, rgba: &[u8],
         mask: Option<(u32, u32, &[u8])>, surface: Option<(u32, u32, &[u8])>,
     ) -> u32 {
+        let reuse = REUSE_TEXTURE_SLOT.with(|c| c.take()).filter(|&i| i != 0 && (i as usize) < self.textures.len());
+        // Conservative RGBA+mip estimate, before GPU objects or mip buffers
+        // are allocated. Counts retained texture slots, not all GPU resources.
+        let mip_estimate = |w: u32, h: u32| (w.max(1) as usize).saturating_mul(h.max(1) as usize).saturating_mul(8);
+        let estimate = mip_estimate(width, height)
+            .saturating_add(mask.map_or(0, |(w,h,_)| mip_estimate(w,h)))
+            .saturating_add(surface.map_or(0, |(w,h,_)| mip_estimate(w,h)));
+        let old_bytes = reuse.and_then(|i| self.texture_slot_bytes.get(i as usize).copied()).unwrap_or(0);
+        if self.mobile_editor_texture_budget && !self.textures.is_empty()
+            && ((reuse.is_none() && self.textures.len() >= 2048)
+                || self.texture_resident_bytes.saturating_sub(old_bytes).saturating_add(estimate) > 384 * 1024 * 1024)
+        {
+            if !self.texture_budget_warned {
+                log::warn!("Large-map editor texture budget reached; further textures use a preview fallback until reopening the place");
+                self.texture_budget_warned = true;
+            }
+            return reuse.unwrap_or(0);
+        }
         let (surface_view, surface_uploaded) = match surface {
             Some((sw, sh, sp))
                 if sw > 0
@@ -5293,12 +5323,16 @@ impl Renderer {
         });
         // An EditableImage texture re-uploaded: into its old slot (the old
         // bind group and its textures are freed), not a new one.
-        if let Some(i) = REUSE_TEXTURE_SLOT.with(|c| c.take()) {
+        if let Some(i) = reuse {
             if let Some(slot) = self.textures.get_mut(i as usize) {
                 *slot = bg;
+                self.texture_slot_bytes[i as usize] = estimate;
+                self.texture_resident_bytes = self.texture_resident_bytes.saturating_sub(old_bytes).saturating_add(estimate);
                 return i;
             }
         }
+        self.texture_slot_bytes.push(estimate);
+        self.texture_resident_bytes = self.texture_resident_bytes.saturating_add(estimate);
         self.textures.push(bg);
         (self.textures.len() - 1) as u32
     }
@@ -9912,6 +9946,9 @@ impl Renderer {
         self.clear_terrain();
         self.sky_base_raw = None;
         self.textures.truncate(1);
+        self.texture_slot_bytes.truncate(1);
+        self.texture_resident_bytes = self.texture_slot_bytes.iter().sum();
+        self.texture_budget_warned = false;
         self.meshes.truncate(BUILTIN_MESHES);
         self.pool.slabs.clear();
         self.pool.pending.clear();
