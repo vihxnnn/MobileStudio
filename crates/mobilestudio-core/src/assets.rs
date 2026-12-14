@@ -2001,7 +2001,7 @@ impl AssetStore {
         let mut got = std::mem::take(&mut self.early);
         got.extend(self.rx.try_iter());
         for (a, r) in got {
-            self.pending.retain(|p| *p != a);
+            self.pending.remove(&a);
             match r {
                 Ok(()) => {
                     self.messages.push(format!("Downloaded asset {}", a.id));
@@ -2628,12 +2628,15 @@ impl TextureCache {
                             }
                         }
                     }
-                    if bytes.len() <= 16 * 1024 || sync_decode() {
+                    if (!cfg!(target_os = "android") && bytes.len() <= 16 * 1024) || sync_decode() {
                         Some(texture::decode(&bytes).map(|i| (i, None, None)))
                     } else {
                         let (tx, _) = self.decode_chan.get_or_insert_with(std::sync::mpsc::channel);
-                        texture::decode_async(bytes, tx.clone(), id.to_string());
-                        self.decoding.insert(id.to_string());
+                        if texture::decode_async(bytes, tx.clone(), id.to_string()) {
+                            self.decoding.insert(id.to_string());
+                        } else {
+                            self.deferred = true;
+                        }
                         return None;
                     }
                 }
@@ -2803,13 +2806,16 @@ impl TextureCache {
                     self.entries.insert(id.to_string(), None);
                     return None;
                 }
-                Fetch::Ready(bytes) if bytes.len() <= 16 * 1024 || sync_decode() => {
+                Fetch::Ready(bytes) if (!cfg!(target_os = "android") && bytes.len() <= 16 * 1024) || sync_decode() => {
                     texture::decode(&bytes).map(|i| (i, None, None))
                 }
                 Fetch::Ready(bytes) => {
                     let (tx, _) = self.decode_chan.get_or_insert_with(std::sync::mpsc::channel);
-                    texture::decode_async(bytes, tx.clone(), id.to_string());
-                    self.decoding.insert(id.to_string());
+                    if texture::decode_async(bytes, tx.clone(), id.to_string()) {
+                        self.decoding.insert(id.to_string());
+                    } else {
+                        self.deferred = true;
+                    }
                     return None;
                 }
             },

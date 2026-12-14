@@ -6307,6 +6307,7 @@ impl RustudioApp {
             ed.fps = 0.0;
         }
         ed.hud = HudStats::default();
+        self.watchdog.stage("frame timing", "asset polling");
         ed.game.poll_assets();
         ed.flush_output_changes();
         self.watchdog.stage("asset polling", "Play tick: scripts/physics");
@@ -6551,6 +6552,7 @@ impl RustudioApp {
             || ed.harness.run.bench.is_some()
             || ed.harness.ui_shots.is_some()
             || ed.harness.run.no_ui;
+        self.watchdog.stage("scene synchronization", "autosave snapshot");
         if !is_harness {
             ed.autosave.tick(&ed.game.doc, ed.game.play.is_some());
         }
@@ -7411,7 +7413,9 @@ impl RustudioApp {
         ed.smart_bones_window(&ctx);
         let sb_dt = ctx.input(|i| i.stable_dt).clamp(0.0, 0.05);
         ed.step_smart_bones_preview(&ctx, sb_dt);
+        self.watchdog.stage("editor panels", "Team Create/cloud polling");
         ed.cloud_windows(&ctx);
+        self.watchdog.stage("Team Create/cloud polling", "remaining editor panels");
         ed.asset_picker_ui(&ctx);
         ed.autosave_recovery_modal(&ctx);
         #[cfg(target_os = "android")]
@@ -7529,7 +7533,9 @@ impl RustudioApp {
         ed.harness_tick(&ctx);
         #[cfg(unix)]
         ed.control_tick(&ctx);
+        self.watchdog.stage("harness/control", "MCP request processing");
         ed.mcp_tick(&ctx);
+        self.watchdog.stage("MCP request processing", "audio and frame completion");
         ed.edit_audio_tick();
         ed.ui_shots_tick(&ctx);
         let work_ms = frame_start.elapsed().as_secs_f32() * 1000.0;

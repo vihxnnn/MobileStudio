@@ -786,9 +786,30 @@ public class RustudioActivity extends NativeActivity {
             if (n > 0) previousMemory.append(buffer, 0, n);
         } catch (Throwable ignored) { }
         final String memorySample = previousMemory.toString();
+        File performanceFile = new File(new File(getFilesDir(), "crashes"), "last-performance.txt");
+        final long performanceTimestamp = performanceFile.lastModified();
+        StringBuilder previousPerformance = new StringBuilder();
+        try (BufferedReader reader = new BufferedReader(new InputStreamReader(
+                new FileInputStream(performanceFile), StandardCharsets.UTF_8))) {
+            char[] buffer = new char[4096];
+            int n;
+            while (previousPerformance.length() < 32768 && (n = reader.read(buffer)) > 0) {
+                previousPerformance.append(buffer, 0, n);
+            }
+        } catch (Throwable ignored) { }
+        final String performanceSample = previousPerformance.toString();
         Thread exitHarvester = new Thread(new Runnable() {
             @Override
             public void run() {
+                if (!performanceSample.isEmpty()) {
+                    SharedPreferences prefs = getSharedPreferences(PREFS_NAME, MODE_PRIVATE);
+                    long last = prefs.getLong("last_performance_export", 0L);
+                    if (performanceTimestamp > last) {
+                        exportExitInfoToDownloads("mobilestudio-performance-" + (performanceTimestamp / 1000L) + ".txt",
+                                "Previous session performance samples (not proof of a crash):\n" + performanceSample);
+                        prefs.edit().putLong("last_performance_export", performanceTimestamp).apply();
+                    }
+                }
                 harvestHistoricalExitReasons(memorySample, memoryTimestamp);
             }
         }, "rustudio-exit-harvester");

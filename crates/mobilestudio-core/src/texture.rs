@@ -56,15 +56,40 @@ fn cap_decoded_image(img: image::DynamicImage) -> Rgba {
     }
 }
 
+// Limits apply to the source image before resize allocates more buffers.
+#[cfg(target_os = "android")]
+fn mobile_decode_limits() -> image::Limits {
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(4096);
+    limits.max_image_height = Some(4096);
+    limits.max_alloc = Some(64 * 1024 * 1024);
+    limits
+}
+
 fn decode_with_image(bytes: &[u8], format: image::ImageFormat) -> Result<Rgba, String> {
-    let img = image::load_from_memory_with_format(bytes, format)
-        .map_err(|e| format!("texture: {format:?} decode failed: {e}"))?;
+    #[cfg(target_os = "android")]
+    let img = {
+        let mut reader = image::ImageReader::with_format(std::io::Cursor::new(bytes), format);
+        reader.limits(mobile_decode_limits());
+        reader.decode()
+    };
+    #[cfg(not(target_os = "android"))]
+    let img = image::load_from_memory_with_format(bytes, format);
+    let img = img.map_err(|e| format!("texture: {format:?} decode failed: {e}"))?;
     Ok(cap_decoded_image(img))
 }
 
 fn decode_with_image_auto(bytes: &[u8]) -> Result<Rgba, String> {
-    let img = image::load_from_memory(bytes)
-        .map_err(|e| format!("texture: image decode failed: {e}"))?;
+    #[cfg(target_os = "android")]
+    let img = {
+        let mut reader = image::ImageReader::new(std::io::Cursor::new(bytes))
+            .with_guessed_format().map_err(|e| e.to_string())?;
+        reader.limits(mobile_decode_limits());
+        reader.decode()
+    };
+    #[cfg(not(target_os = "android"))]
+    let img = image::load_from_memory(bytes);
+    let img = img.map_err(|e| format!("texture: image decode failed: {e}"))?;
     Ok(cap_decoded_image(img))
 }
 
@@ -681,12 +706,14 @@ impl Drop for Waiting {
     }
 }
 
-pub fn decode_async(bytes: std::sync::Arc<Vec<u8>>, done: std::sync::mpsc::Sender<(String, Decoded)>, id: String) {
+/// False means the queue is full or its workers stopped. The caller must
+/// retry, not mark the texture as decoding until a job has been accepted.
+pub fn decode_async(bytes: std::sync::Arc<Vec<u8>>, done: std::sync::mpsc::Sender<(String, Decoded)>, id: String) -> bool {
     use std::sync::{mpsc, Mutex, OnceLock};
     type Job = (std::sync::Arc<Vec<u8>>, mpsc::Sender<(String, Decoded)>, String);
-    static POOL: OnceLock<Mutex<mpsc::Sender<Job>>> = OnceLock::new();
+    static POOL: OnceLock<Mutex<mpsc::SyncSender<Job>>> = OnceLock::new();
     let pool = POOL.get_or_init(|| {
-        let (tx, rx) = mpsc::channel::<Job>();
+        let (tx, rx) = mpsc::sync_channel::<Job>(if cfg!(target_os = "android") { 16 } else { 128 });
         let rx = std::sync::Arc::new(Mutex::new(rx));
         let max_workers = if cfg!(target_os = "android") { 2 } else { 4 };
         let n = (std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4) / 2).clamp(1, max_workers);
@@ -712,9 +739,7 @@ pub fn decode_async(bytes: std::sync::Arc<Vec<u8>>, done: std::sync::mpsc::Sende
         }
         Mutex::new(tx)
     });
-    if let Ok(tx) = pool.lock() {
-        let _ = tx.send((bytes, done, id));
-    }
+    pool.lock().is_ok_and(|tx| tx.try_send((bytes, done, id)).is_ok())
 }
 
 thread_local! {
