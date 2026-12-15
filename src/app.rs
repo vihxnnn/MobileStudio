@@ -5891,7 +5891,11 @@ impl RustudioApp {
                     ui.heading("Memory safety pause");
                     ui.label("MobileStudio paused map rendering, asset processing and editing to leave memory for Android. Your open document is retained in memory, not necessarily saved.");
                     ui.label("Close other apps. When memory recovers, save a local copy before reconnecting.");
-                    ui.label(format!("App resident memory: {} MB", crate::android::memory::resident_mb().unwrap_or(0)));
+                    if let Some(status) = crate::android::memory::guard_status() {
+                        ui.label(status);
+                    } else {
+                        ui.label("Memory measurements temporarily unavailable.");
+                    }
                     let discard_id = egui::Id::new("mobile_memory_discard");
                     let mut discard = ctx.data(|d| d.get_temp::<bool>(discard_id).unwrap_or(false));
                     ui.checkbox(&mut discard, "I accept losing unsaved changes if I close this place");

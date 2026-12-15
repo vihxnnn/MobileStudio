@@ -48,10 +48,10 @@ fn memory_fields() -> Option<(u64, u64)> {
     Some((read("MemTotal:")?, read("MemAvailable:")?))
 }
 
-/// Higher editor allowance on larger phones, capped at 5 GiB. Values are MiB.
+/// Higher editor allowance on larger phones, capped at 8 GiB. Values are MiB.
 /// The independent system-available-memory reserve still applies.
 fn editor_rss_limit(total: u64) -> u64 {
-    (total.saturating_mul(3) / 5).min(5120)
+    (total.saturating_mul(3) / 4).min(8192)
 }
 
 /// Leave a reserve for Android and System UI. These are conservative admission
@@ -76,6 +76,21 @@ pub fn sample_guard() {
     if next && !old {
         log::warn!("MobileStudio safety pause: rss={rss} MiB (limit={} MiB), system available={available} MiB / {total} MiB (reserve={} MiB)", editor_rss_limit(total), (total / 8).clamp(768, 1536));
     }
+}
+
+/// Display the two independent pause thresholds, including recovery hysteresis.
+pub fn guard_status() -> Option<String> {
+    let (total, available) = memory_fields()?;
+    let rss = resident_mb()?;
+    let reserve = (total / 8).clamp(768, 1536);
+    let limit = editor_rss_limit(total);
+    let reason = match (rss >= limit, available < reserve) {
+        (true, true) => "App limit and low system memory",
+        (true, false) => "App resident-memory limit",
+        (false, true) => "Low system available memory",
+        (false, false) => "Waiting for recovery headroom",
+    };
+    Some(format!("{reason}\nApp RAM: {rss} / {limit} MiB\nSystem available: {available} / {total} MiB (minimum {reserve} MiB)\nResume below {} MiB app RAM and at least {} MiB available", limit.saturating_sub(256), reserve.saturating_add(384)))
 }
 
 pub fn critical() -> bool {
@@ -251,20 +266,22 @@ mod safety_tests {
     fn resident_limit_and_hysteresis() {
         assert!(!pressure_decision(8192, 4000, 3072, false));
         assert!(!pressure_decision(8192, 3000, 4500, false));
-        assert!(pressure_decision(8192, 3000, 4915, false));
-        assert!(pressure_decision(12288, 5000, 5120, false));
+        assert!(!pressure_decision(8192, 1800, 5500, false));
+        assert!(pressure_decision(8192, 1800, 6144, false));
+        assert!(pressure_decision(12288, 3000, 8192, false));
         assert!(pressure_decision(8192, 1200, 1600, true));
         assert!(!pressure_decision(8192, 2000, 1600, true));
-        assert!(pressure_decision(8192, 3000, 4700, true));
-        assert!(!pressure_decision(8192, 3000, 4500, true));
+        assert!(pressure_decision(8192, 1800, 5888, true));
+        assert!(!pressure_decision(8192, 1800, 5887, true));
     }
     #[test]
     fn adaptive_editor_budget_keeps_system_reserve() {
-        assert_eq!(editor_rss_limit(7168), 4300);
-        assert_eq!(editor_rss_limit(8192), 4915);
-        assert_eq!(editor_rss_limit(12288), 5120);
-        assert_eq!(editor_rss_limit(4096), 2457);
+        assert_eq!(editor_rss_limit(7168), 5376);
+        assert_eq!(editor_rss_limit(8192), 6144);
+        assert_eq!(editor_rss_limit(12288), 8192);
+        assert_eq!(editor_rss_limit(4096), 3072);
         assert!(pressure_decision(12288, 1200, 2500, false));
-        assert!(!pressure_decision(12288, 3000, 4900, false));
+        assert!(!pressure_decision(12288, 3000, 7500, false));
+        assert!(pressure_decision(12288, 1000, 4000, false));
     }
 }
