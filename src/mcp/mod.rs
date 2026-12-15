@@ -579,11 +579,6 @@ impl crate::app::Editor {
 
     /// Runs a call (allowed, confirmed).
     pub(crate) fn mcp_run(&mut self, job: Job, act: u64) {
-        #[cfg(target_os = "android")]
-        if crate::android::memory::critical() {
-            self.mcp_finish(job.reply, act, ToolResult::error("MobileStudio paused under memory pressure; no new tool execution was started."));
-            return;
-        }
         crate::crash::note(format!("MCP tool {} started (activity {act})", job.tool));
         let step = self.mcp_call(&job.tool, &job.args);
         crate::crash::note(format!("MCP tool {} dispatched (activity {act})", job.tool));

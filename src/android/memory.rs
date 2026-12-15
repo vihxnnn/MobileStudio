@@ -48,18 +48,18 @@ fn memory_fields() -> Option<(u64, u64)> {
     Some((read("MemTotal:")?, read("MemAvailable:")?))
 }
 
-/// Higher editor allowance on larger phones, capped at 8 GiB. Values are MiB.
-/// The independent system-available-memory reserve still applies.
+/// Resident-memory warning and recovery-snapshot budget, capped at 8 GiB.
+/// These thresholds do not stop the editor or disconnect Team Create.
 fn editor_rss_limit(total: u64) -> u64 {
     (total.saturating_mul(3) / 4).min(8192)
 }
 
 /// Leave a reserve for Android and System UI. These are conservative admission
 /// thresholds, not a guarantee about GPU memory or future allocator behaviour.
-fn pressure_decision(total: u64, available: u64, rss: u64, paused: bool) -> bool {
+fn pressure_decision(total: u64, available: u64, rss: u64, under_pressure: bool) -> bool {
     let reserve = (total / 8).clamp(768, 1536);
     let rss_limit = editor_rss_limit(total);
-    if paused {
+    if under_pressure {
         available < reserve.saturating_add(384) || rss >= rss_limit.saturating_sub(256)
     } else {
         available < reserve || rss >= rss_limit
@@ -74,25 +74,13 @@ pub fn sample_guard() {
     let next = pressure_decision(total, available, rss, old);
     CRITICAL.store(next, Ordering::Release);
     if next && !old {
-        log::warn!("MobileStudio safety pause: rss={rss} MiB (limit={} MiB), system available={available} MiB / {total} MiB (reserve={} MiB)", editor_rss_limit(total), (total / 8).clamp(768, 1536));
+        PRESSURE.store(true, Ordering::Release);
+        log::warn!("MobileStudio memory pressure (editing continues): rss={rss} MiB (limit={} MiB), system available={available} MiB / {total} MiB (reserve={} MiB)", editor_rss_limit(total), (total / 8).clamp(768, 1536));
     }
 }
 
-/// Display the two independent pause thresholds, including recovery hysteresis.
-pub fn guard_status() -> Option<String> {
-    let (total, available) = memory_fields()?;
-    let rss = resident_mb()?;
-    let reserve = (total / 8).clamp(768, 1536);
-    let limit = editor_rss_limit(total);
-    let reason = match (rss >= limit, available < reserve) {
-        (true, true) => "App limit and low system memory",
-        (true, false) => "App resident-memory limit",
-        (false, true) => "Low system available memory",
-        (false, false) => "Waiting for recovery headroom",
-    };
-    Some(format!("{reason}\nApp RAM: {rss} / {limit} MiB\nSystem available: {available} / {total} MiB (minimum {reserve} MiB)\nResume below {} MiB app RAM and at least {} MiB available", limit.saturating_sub(256), reserve.saturating_add(384)))
-}
-
+/// Advisory pressure state, also used to avoid unsafe full-map recovery copies.
+/// Never use this to block normal editor or MCP processing.
 pub fn critical() -> bool {
     CRITICAL.load(std::sync::atomic::Ordering::Acquire)
 }
@@ -258,7 +246,7 @@ pub fn tick(doing: &str) {
 mod safety_tests {
     use super::{editor_rss_limit, pressure_decision};
     #[test]
-    fn low_available_memory_pauses_before_system_exhaustion() {
+    fn low_available_memory_is_reported_before_system_exhaustion() {
         assert!(pressure_decision(8192, 700, 1600, false));
         assert!(!pressure_decision(8192, 3500, 1600, false));
     }

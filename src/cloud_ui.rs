@@ -3066,27 +3066,6 @@ impl Editor {
         self.cloud.live.as_ref().filter(|l|l.document_id==Some(self.game.doc.id)).map(|l|l.place)
     }
 
-    /// Stops new live work while keeping the document and reporting uncertain edits.
-    #[cfg(target_os = "android")]
-    pub(crate) fn suspend_live_for_memory(&mut self) {
-        if let Some(mut live) = self.cloud.live.take() {
-            if !live.pending_ops.is_empty() {
-                live.record_unsynced(format!("{} staged edits remain local", live.pending_ops.len()));
-            }
-            self.fail_live_save(&mut live, "Save interrupted by the Android memory safety pause");
-            self.note_live_ended(&live, "Android memory safety pause");
-            self.report_live_loss(&live);
-            if live.document_id == Some(self.game.doc.id) && self.game.doc.dirty() {
-                self.autosave.request_recovery(&self.game.doc);
-            }
-        }
-        self.cloud.cancel_open();
-        self.cloud.tc_fallback = None;
-        self.cloud.join = None;
-        self.cloud.sync_dialog = None;
-        self.cloud.live_collaborators_open = false;
-    }
-
     /// Cleanly disconnects any active live Team Create session.
     pub fn drop_live_session(&mut self) {
         if self.cloud.live.is_some() {

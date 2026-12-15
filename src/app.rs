@@ -5748,8 +5748,6 @@ impl RustudioApp {
     /// playtest, Team Create and MCP calls, which would otherwise wait for
     /// the window to show again.
     pub fn tick_between_frames(&mut self, now: Instant, hidden: bool) -> Option<Instant> {
-        #[cfg(target_os = "android")]
-        if crate::android::memory::critical() { return Some(now + std::time::Duration::from_millis(500)); }
         let plugins = self.tick_plugins_between_frames(now);
         let (sim, mcp) = if hidden { (self.hidden_tick(now), self.hidden_mcp_tick(now)) } else { (None, None) };
         [plugins, sim, mcp].into_iter().flatten().min()
@@ -5873,46 +5871,6 @@ impl RustudioApp {
     /// One frame, in eframe's window or offscreen (src/offscreen.rs).
     pub fn frame(&mut self, ui: &mut egui::Ui) {
         self.watchdog.begin(ui.ctx().input(|i| !i.viewport().minimized.unwrap_or(false)) && (cfg!(target_os = "android") || self.ed.game.play.is_some() || self.ed.harness.run.screenshot.is_some()));
-        #[cfg(target_os = "android")]
-        if !self.ed.game.is_playing() && !self.ed.game.is_starting_play() {
-            let ctx = ui.ctx().clone();
-            let id = egui::Id::new("mobile_memory_pause");
-            let paused = ctx.data(|d| d.get_temp::<bool>(id).unwrap_or(false));
-            if crate::android::memory::critical() {
-                if !paused {
-                    ctx.data_mut(|d| d.insert_temp(id, true));
-                    self.ed.suspend_live_for_memory();
-                    let rs = self.ed.game.render_state.clone();
-                    self.ed.game.trim_memory(rs.as_ref(), false);
-                    self.ed.warn("Low memory: editing paused; the local document has been retained. Do not assume unsaved edits reached Roblox.");
-                }
-                self.watchdog.stage("memory guard", "waiting for available memory");
-                ui.vertical_centered(|ui| {
-                    ui.heading("Memory safety pause");
-                    ui.label("MobileStudio paused map rendering, asset processing and editing to leave memory for Android. Your open document is retained in memory, not necessarily saved.");
-                    ui.label("Close other apps. When memory recovers, save a local copy before reconnecting.");
-                    if let Some(status) = crate::android::memory::guard_status() {
-                        ui.label(status);
-                    } else {
-                        ui.label("Memory measurements temporarily unavailable.");
-                    }
-                    let discard_id = egui::Id::new("mobile_memory_discard");
-                    let mut discard = ctx.data(|d| d.get_temp::<bool>(discard_id).unwrap_or(false));
-                    ui.checkbox(&mut discard, "I accept losing unsaved changes if I close this place");
-                    ctx.data_mut(|d| d.insert_temp(discard_id, discard));
-                    if ui.add_enabled(discard, egui::Button::new("Close place and release resources")).clicked() {
-                        ctx.data_mut(|d| d.insert_temp(discard_id, false));
-                        self.ed.perform(PendingAction::Close);
-                    }
-                });
-                ctx.request_repaint_after(std::time::Duration::from_millis(500));
-                self.watchdog.complete();
-                return;
-            } else if paused {
-                ctx.data_mut(|d| { d.insert_temp(id, false); d.insert_temp(egui::Id::new("mobile_memory_discard"), false); });
-                self.ed.warn("Memory headroom recovered. Save a local copy before reopening Team Create; reconnection is manual after a safety pause.");
-            }
-        }
         // A display frame ends here and the next begins (the profiler gathers
         // every thread's records at this boundary).
         #[cfg(not(target_os = "android"))]
