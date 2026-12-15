@@ -48,11 +48,17 @@ fn memory_fields() -> Option<(u64, u64)> {
     Some((read("MemTotal:")?, read("MemAvailable:")?))
 }
 
+/// Higher editor allowance on larger phones, capped at 5 GiB. Values are MiB.
+/// The independent system-available-memory reserve still applies.
+fn editor_rss_limit(total: u64) -> u64 {
+    (total.saturating_mul(3) / 5).min(5120)
+}
+
 /// Leave a reserve for Android and System UI. These are conservative admission
 /// thresholds, not a guarantee about GPU memory or future allocator behaviour.
 fn pressure_decision(total: u64, available: u64, rss: u64, paused: bool) -> bool {
     let reserve = (total / 8).clamp(768, 1536);
-    let rss_limit = (total * 2 / 5).clamp(1024, 3072);
+    let rss_limit = editor_rss_limit(total);
     if paused {
         available < reserve.saturating_add(384) || rss >= rss_limit.saturating_sub(256)
     } else {
@@ -68,7 +74,7 @@ pub fn sample_guard() {
     let next = pressure_decision(total, available, rss, old);
     CRITICAL.store(next, Ordering::Release);
     if next && !old {
-        log::warn!("MobileStudio safety pause: rss={rss} MB, system available={available} MB / {total} MB");
+        log::warn!("MobileStudio safety pause: rss={rss} MiB (limit={} MiB), system available={available} MiB / {total} MiB (reserve={} MiB)", editor_rss_limit(total), (total / 8).clamp(768, 1536));
     }
 }
 
@@ -84,7 +90,7 @@ pub fn snapshot_allowed(instances: usize) -> bool {
     if instances < 20_000 { return true; }
     let (Some((total, available)), Some(rss)) = (memory_fields(), resident_mb()) else { return false };
     let reserve = (total / 8).clamp(768, 1536);
-    let rss_limit = (total * 2 / 5).clamp(1024, 3072);
+    let rss_limit = editor_rss_limit(total);
     // Estimate only; shared strings and property density vary by map.
     let extra = 256u64.max((instances as u64).saturating_mul(4096) / (1024 * 1024));
     available >= reserve.saturating_add(extra) && rss.saturating_add(extra) < rss_limit
@@ -235,7 +241,7 @@ pub fn tick(doing: &str) {
 
 #[cfg(test)]
 mod safety_tests {
-    use super::pressure_decision;
+    use super::{editor_rss_limit, pressure_decision};
     #[test]
     fn low_available_memory_pauses_before_system_exhaustion() {
         assert!(pressure_decision(8192, 700, 1600, false));
@@ -243,9 +249,22 @@ mod safety_tests {
     }
     #[test]
     fn resident_limit_and_hysteresis() {
-        assert!(pressure_decision(8192, 4000, 3072, false));
+        assert!(!pressure_decision(8192, 4000, 3072, false));
+        assert!(!pressure_decision(8192, 3000, 4500, false));
+        assert!(pressure_decision(8192, 3000, 4915, false));
+        assert!(pressure_decision(12288, 5000, 5120, false));
         assert!(pressure_decision(8192, 1200, 1600, true));
         assert!(!pressure_decision(8192, 2000, 1600, true));
-        assert!(pressure_decision(8192, 4000, 2900, true));
+        assert!(pressure_decision(8192, 3000, 4700, true));
+        assert!(!pressure_decision(8192, 3000, 4500, true));
+    }
+    #[test]
+    fn adaptive_editor_budget_keeps_system_reserve() {
+        assert_eq!(editor_rss_limit(7168), 4300);
+        assert_eq!(editor_rss_limit(8192), 4915);
+        assert_eq!(editor_rss_limit(12288), 5120);
+        assert_eq!(editor_rss_limit(4096), 2457);
+        assert!(pressure_decision(12288, 1200, 2500, false));
+        assert!(!pressure_decision(12288, 3000, 4900, false));
     }
 }
