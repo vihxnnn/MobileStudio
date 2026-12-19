@@ -10,7 +10,9 @@ use std::time::{Duration, Instant};
 use super::settings::{new_token, normalize_relay_url};
 
 const MAX_ENVELOPE: usize = 1_500_000;
-const POLL_IDLE: Duration = Duration::from_secs(4);
+const POLL_IDLE: Duration = Duration::from_secs(2);
+const POLL_RECENT: Duration = Duration::from_millis(500);
+const RECENT_WINDOW: Duration = Duration::from_secs(30);
 const POLL_BUSY: Duration = Duration::from_secs(4);
 const BACKOFF: [u64; 6] = [2, 4, 8, 15, 30, 60];
 
@@ -160,6 +162,7 @@ fn run(port: u16, stop: &AtomicBool, state: &Mutex<TunnelState>, relay: &Mutex<R
     let mut active: Option<(String, thread::JoinHandle<J>)> = None;
     let mut finished: Option<(String, J, Instant)> = None;
     let mut cleanup_at = Instant::now();
+    let mut recent_until = Instant::now();
     while !stop.load(Ordering::Acquire) {
         let next = match relay.lock() { Ok(r) => r.clone(), Err(_) => break };
         if next != current {
@@ -171,7 +174,7 @@ fn run(port: u16, stop: &AtomicBool, state: &Mutex<TunnelState>, relay: &Mutex<R
             if let Some((id, h)) = active.take() { if let Ok(reply) = h.join() { let _ = post_device(&remote, &current, &worker, json!({"action":"finish","id":id,"reply":reply})); } }
             if let Some((id, reply, _)) = finished.take() { let _ = post_device(&remote, &current, &worker, json!({"action":"finish","id":id,"reply":reply})); }
             let _ = post_device(&remote, &current, &worker, json!({"action":"stop"}));
-            current = next; worker = new_token(); failures = 0; cleanup_at = Instant::now();
+            current = next; worker = new_token(); failures = 0; cleanup_at = Instant::now(); recent_until = Instant::now();
         }
         if active.as_ref().is_some_and(|(_, h)| h.is_finished()) {
             if let Some((id, handle)) = active.take() {
@@ -193,6 +196,7 @@ fn run(port: u16, stop: &AtomicBool, state: &Mutex<TunnelState>, relay: &Mutex<R
                 if let Ok(mut s) = state.lock() { s.connecting = false; s.relay_registered = true; s.error = None; s.relay_error = None; }
                 let job = &response["job"];
                 if claim && !job.is_null() {
+                    recent_until = Instant::now() + RECENT_WINDOW;
                     if let Some(id) = job["id"].as_str() {
                         let id = id.to_owned();
                         if job["remainingMs"].as_u64().unwrap_or(0) > 1000 {
@@ -204,7 +208,7 @@ fn run(port: u16, stop: &AtomicBool, state: &Mutex<TunnelState>, relay: &Mutex<R
                         }
                     }
                 }
-                pause(stop, relay, &current, if active.is_some() { Duration::from_millis(400) } else { POLL_IDLE });
+                pause(stop, relay, &current, if active.is_some() { Duration::from_millis(100) } else if finished.is_some() || Instant::now() < recent_until { POLL_RECENT } else { POLL_IDLE });
                 // Keep checking the local worker without polling Vercel 2.5 times/s.
                 if active.is_some() {
                     let end = Instant::now() + POLL_BUSY;

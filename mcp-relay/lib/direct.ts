@@ -109,7 +109,8 @@ export async function dispatch(key: unknown, request: Envelope, signal?: AbortSi
         const response=JSON.parse(found[0][1].value!) as Reply;
         return response;
       }
-      await new Promise(resolve=>setTimeout(resolve,1000));
+      // Fast result pickup for short calls, then fall back to a cheaper cadence.
+      await new Promise(resolve=>setTimeout(resolve, Date.now() - now < 5000 ? 250 : 1000));
     }
     throw new RelayError(504,'Relay deadline exceeded. The tool may already have executed; inspect the place before retrying.');
   } finally {
