@@ -155,6 +155,10 @@ pub struct McpSettings {
     /// Base URL of the configured MCP relay.
     #[serde(default = "default_relay_url")]
     pub relay_url: String,
+    /// Private worker identity (never part of the public MCP URL).
+    pub relay_device_secret: String,
+    /// Deployment enrollment credential, set by the relay owner.
+    pub relay_enrollment_token: String,
     pub groups: Groups,
     pub confirm: Confirm,
 }
@@ -173,6 +177,8 @@ impl Default for McpSettings {
             token: String::new(),
             connect_code: String::new(),
             relay_url: default_relay_url(),
+            relay_device_secret: String::new(),
+            relay_enrollment_token: String::new(),
             groups: Groups::default(),
             confirm: Confirm::Live,
         }
@@ -207,6 +213,8 @@ impl McpSettings {
         if !is_valid_connect_code(&s.connect_code) {
             s.connect_code = new_connect_code();
         }
+        if s.relay_device_secret.len() < 32 || s.relay_device_secret.len() > 128 || !is_valid_connect_code(&s.relay_device_secret) { s.relay_device_secret = new_connect_code(); }
+        if s.connect_code.len() != CONNECT_CODE_LEN || !s.connect_code.starts_with(CONNECT_CODE_PREFIX) { s.connect_code = new_connect_code(); }
         s.relay_url = normalize_relay_url(&s.relay_url);
         if s.public_tunnel_enabled { s.require_token = true; }
         s

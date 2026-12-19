@@ -238,7 +238,7 @@ impl Mcp {
             !f.exists()
                 || std::fs::read_to_string(f)
                     .ok()
-                    .map(|raw| !raw.contains("\"connect_code\""))
+                    .map(|raw| !raw.contains("\"connect_code\"") || !raw.contains("\"relay_device_secret\""))
                     .unwrap_or(true)
         });
         self.settings = McpSettings::load(file.as_deref());
@@ -312,6 +312,8 @@ impl Mcp {
                 self.settings.relay_url.clone(),
                 self.settings.connect_code.clone(),
                 self.settings.token.clone(),
+                self.settings.relay_device_secret.clone(),
+                self.settings.relay_enrollment_token.clone(),
             ));
             self.sync_android_foreground_service();
         }
@@ -337,6 +339,8 @@ impl Mcp {
                 self.settings.relay_url.clone(),
                 self.settings.connect_code.clone(),
                 self.settings.token.clone(),
+                self.settings.relay_device_secret.clone(),
+                self.settings.relay_enrollment_token.clone(),
             );
         }
     }

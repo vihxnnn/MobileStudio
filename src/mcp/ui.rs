@@ -378,11 +378,11 @@ impl Editor {
                 // Relay status badge.
                 if ts.running {
                     if ts.connecting {
-                        status_pill(ui, "Tunnel Connecting…", alpha_tint(t.warning, 30), t.warning);
+                        status_pill(ui, "Relay Connecting…", alpha_tint(t.warning, 30), t.warning);
                     } else if ts.relay_registered {
                         status_pill(ui, "Relay Live", alpha_tint(GREEN, 30), GREEN);
                     } else if ts.relay_error.is_some() {
-                        status_pill(ui, "Direct Tunnel Only", alpha_tint(t.warning, 30), t.warning);
+                        status_pill(ui, "Relay Offline", alpha_tint(t.warning, 30), t.warning);
                     } else {
                         status_pill(ui, "Relay Syncing…", alpha_tint(t.info, 30), t.info);
                     }
@@ -487,9 +487,9 @@ impl Editor {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if self.mcp.port().is_some() {
                         let (lbl, fill, fg) = if self.mcp.settings.public_tunnel_enabled {
-                            ("Stop Tunnel", alpha_tint(t.danger, 30), t.danger)
+                            ("Stop Relay", alpha_tint(t.danger, 30), t.danger)
                         } else {
-                            ("Start Tunnel", t.accent, t.text_on_accent)
+                            ("Start Relay", t.accent, t.text_on_accent)
                         };
                         let btn = egui::Button::new(RichText::new(lbl).size(12.0).strong().color(fg))
                             .fill(fill)
@@ -514,7 +514,7 @@ impl Editor {
 
             if ts.connecting {
                 ui.add_space(6.0);
-                ui.label(RichText::new("Opening public tunnel and registering with relay…").small().color(t.warning));
+                ui.label(RichText::new("Connecting directly to Vercel…").small().color(t.warning));
             } else if let Some(err) = &ts.error {
                 ui.add_space(6.0);
                 ui.label(RichText::new(err).small().color(t.danger));
@@ -528,7 +528,7 @@ impl Editor {
                     .show(ui, |ui| {
                         ui.label(
                             RichText::new(format!(
-                                "Relay not registered ({r_err}). Direct tunnel is still active below."
+                                "Relay unavailable ({r_err}). Local MCP remains available."
                             ))
                             .small()
                             .color(t.warning),
@@ -626,35 +626,7 @@ impl Editor {
                 );
             });
 
-            // Optional direct tunnel fallback when tunnel is running.
-            if let Some(pub_url) = &ts.public_url {
-                ui.add_space(8.0);
-                egui::CollapsingHeader::new(
-                    RichText::new("Direct Tunnel URL (Fallback)")
-                        .small()
-                        .color(t.text_muted),
-                )
-                .id_salt("mcp_direct_tunnel_fallback")
-                .show(ui, |ui| {
-                    let tok = self.mcp.settings.token.as_str();
-                    let combined = format!("URL: {pub_url}\nToken: {tok}");
-                    let claude_url = connector_url(pub_url, tok);
-                    ui.horizontal_wrapped(|ui| {
-                        copy_button(ui, t, "direct_url", "Copy Direct URL", pub_url, false);
-                        copy_button(ui, t, "direct_tok", "Copy Token", tok, false);
-                        copy_button(ui, t, "direct_both", "Copy URL + Token", &combined, false);
-                        copy_button(ui, t, "direct_claude_connector", "Copy Claude connector URL", &claude_url, false);
-                    });
-                    ui.add_space(4.0);
-                    let mut preview = combined;
-                    ui.add(
-                        egui::TextEdit::multiline(&mut preview)
-                            .font(egui::TextStyle::Monospace)
-                            .desired_rows(2)
-                            .desired_width(f32::INFINITY),
-                    );
-                });
-            }
+
         });
     }
 
@@ -676,7 +648,7 @@ impl Editor {
                         self.mcp.tab = Tab::Connect;
                     }
                     if self.mcp.port().is_some() {
-                        let lbl = if self.mcp.settings.public_tunnel_enabled { "Stop Tunnel" } else { "Start Tunnel" };
+                        let lbl = if self.mcp.settings.public_tunnel_enabled { "Stop Relay" } else { "Start Relay" };
                         let btn = egui::Button::new(RichText::new(lbl).size(11.5).color(t.text))
                             .fill(t.pill_bg)
                             .stroke(Stroke::new(1.0, t.border))
@@ -839,9 +811,9 @@ impl Editor {
                         ui.horizontal(|ui| {
                             status_pill(ui, "3", alpha_tint(t.accent, 36), t.accent);
                             ui.vertical(|ui| {
-                                ui.label(RichText::new("Keep the Tunnel Running").size(12.0).strong().color(t.text));
+                                ui.label(RichText::new("Keep the Relay Running").size(12.0).strong().color(t.text));
                                 ui.label(
-                                    RichText::new("Start the tunnel above before sending commands. On Android, Rustudio runs a background Foreground Service so MCP stays alive while switching apps.")
+                                    RichText::new("Start the relay above before sending commands. On Android, Rustudio runs a background Foreground Service so MCP stays alive while switching apps.")
                                         .small()
                                         .color(t.text_dim),
                                 );
@@ -1065,6 +1037,14 @@ impl Editor {
 
             ui.add_space(8.0);
 
+            ui.label(RichText::new("Relay enrollment token").small().strong().color(t.text_muted));
+            let response = ui.add(egui::TextEdit::singleline(&mut self.mcp.settings.relay_enrollment_token)
+                .password(true).hint_text("MCP_ENROLLMENT_TOKEN from Vercel"));
+            if response.changed() { changed = true; }
+            if response.lost_focus() { relay_changed = true; }
+            ui.label(RichText::new("Private deployment credential. Never share it with MCP clients.").small().color(t.text_dim));
+            ui.add_space(8.0);
+
             // Port
             ui.horizontal_wrapped(|ui| {
                 ui.label(RichText::new("Local Port").small().strong().color(t.text_muted));
@@ -1103,7 +1083,7 @@ impl Editor {
                 ui.label(RichText::new("Bearer Token").small().strong().color(t.text_muted));
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if self.mcp.settings.public_tunnel_enabled {
-                        ui.label("Required for public tunnel");
+                        ui.label("Required for public relay");
                     } else if toggle_switch(ui, &mut self.mcp.settings.require_token, t.accent, t).changed() {
                         changed = true;
                     }
@@ -1447,7 +1427,7 @@ impl Editor {
 mod tests {
     #[test]
     fn connector_url_ends_with_the_token() {
-        assert_eq!(super::connector_url("https://x.loca.lt/mcp", "abc"), "https://x.loca.lt/mcp/abc");
+        assert_eq!(super::connector_url("https://example.test/mcp", "abc"), "https://example.test/mcp/abc");
     }
 
     #[test]

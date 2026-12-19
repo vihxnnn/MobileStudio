@@ -1,10 +1,11 @@
 {
-  "name": "rustudio-mcp-relay",
-  "version": "1.0.0",
+  "name": "mobilestudio-mcp-relay",
+  "version": "1.0.9",
   "private": true,
-  "description": "Zero-credit-card Vercel Serverless MCP Relay & ChatGPT Connect Code bridge for Rustudio Android",
+  "description": "Direct outbound Vercel MCP relay for MobileStudio",
   "scripts": {
     "typecheck": "tsc --noEmit",
+    "test": "node --experimental-sqlite --test tests/direct.test.cjs",
     "build": "tsc --noEmit"
   },
   "devDependencies": {
