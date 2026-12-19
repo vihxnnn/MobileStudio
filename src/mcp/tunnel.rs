@@ -14,7 +14,23 @@ const POLL_IDLE: Duration = Duration::from_secs(2);
 const POLL_RECENT: Duration = Duration::from_millis(500);
 const RECENT_WINDOW: Duration = Duration::from_secs(30);
 const POLL_BUSY: Duration = Duration::from_secs(4);
-const BACKOFF: [u64; 6] = [2, 4, 8, 15, 30, 60];
+// Keep transient retries inside the relay's 30 s lease whenever possible.
+// A failed poll is not proof of an expired lease. Never report it as Live.
+const LEASE_GRACE: Duration = Duration::from_secs(25);
+const TRANSIENT_BACKOFF: [u64; 5] = [1, 2, 4, 6, 8];
+const SLOW_BACKOFF: [u64; 3] = [15, 30, 60];
+
+fn retry_policy(error: &str, failures: usize, since_success: Option<Duration>) -> (Duration, bool) {
+    let slow = error.starts_with("Relay HTTP 4")
+        && !error.starts_with("Relay HTTP 408")
+        && !error.starts_with("Relay HTTP 425");
+    let bad_config = error.starts_with("Set the Relay enrollment token")
+        || error.starts_with("Relay URL must be")
+        || error.starts_with("Relay envelope too large");
+    let backoff: &[u64] = if slow || bad_config { &SLOW_BACKOFF } else { &TRANSIENT_BACKOFF };
+    let recovering = !slow && !bad_config && since_success.is_some_and(|age| age < LEASE_GRACE);
+    (Duration::from_secs(backoff[failures.min(backoff.len()-1)]), recovering)
+}
 
 #[derive(Clone, Debug, Default)]
 pub struct TunnelState {
@@ -155,7 +171,7 @@ fn pause(stop: &AtomicBool, relay: &Mutex<RelayConfig>, current: &RelayConfig, d
     }
 }
 fn run(port: u16, stop: &AtomicBool, state: &Mutex<TunnelState>, relay: &Mutex<RelayConfig>) {
-    let remote = agent(Duration::from_secs(12));
+    let mut remote = agent(Duration::from_secs(12));
     let mut worker = new_token();
     let mut current = match relay.lock() { Ok(r) => r.clone(), Err(_) => return };
     let mut failures = 0usize;
@@ -163,6 +179,7 @@ fn run(port: u16, stop: &AtomicBool, state: &Mutex<TunnelState>, relay: &Mutex<R
     let mut finished: Option<(String, J, Instant)> = None;
     let mut cleanup_at = Instant::now();
     let mut recent_until = Instant::now();
+    let mut last_confirmed_poll: Option<Instant> = None;
     while !stop.load(Ordering::Acquire) {
         let next = match relay.lock() { Ok(r) => r.clone(), Err(_) => break };
         if next != current {
@@ -175,6 +192,7 @@ fn run(port: u16, stop: &AtomicBool, state: &Mutex<TunnelState>, relay: &Mutex<R
             if let Some((id, reply, _)) = finished.take() { let _ = post_device(&remote, &current, &worker, json!({"action":"finish","id":id,"reply":reply})); }
             let _ = post_device(&remote, &current, &worker, json!({"action":"stop"}));
             current = next; worker = new_token(); failures = 0; cleanup_at = Instant::now(); recent_until = Instant::now();
+            last_confirmed_poll = None;
         }
         if active.as_ref().is_some_and(|(_, h)| h.is_finished()) {
             if let Some((id, handle)) = active.take() {
@@ -187,9 +205,11 @@ fn run(port: u16, stop: &AtomicBool, state: &Mutex<TunnelState>, relay: &Mutex<R
         }
         let cleanup = Instant::now() >= cleanup_at;
         let claim = active.is_none() && finished.is_none();
+        let poll_started = Instant::now();
         match post_device(&remote, &current, &worker, json!({"action":"poll","claim":claim,"cleanup":cleanup})) {
             Ok(response) => {
                 failures = 0;
+                last_confirmed_poll = Some(poll_started);
                 if cleanup { cleanup_at = Instant::now() + Duration::from_secs(60); }
                 let unchanged = relay.lock().is_ok_and(|r| *r == current);
                 if stop.load(Ordering::Acquire) || !unchanged { continue; }
@@ -219,12 +239,43 @@ fn run(port: u16, stop: &AtomicBool, state: &Mutex<TunnelState>, relay: &Mutex<R
                 }
             }
             Err(error) => {
-                if let Ok(mut s) = state.lock() { s.connecting = false; s.relay_registered = false; s.relay_error = Some(error); }
-                let secs = BACKOFF[failures.min(BACKOFF.len()-1)]; failures = failures.saturating_add(1);
-                pause(stop, relay, &current, Duration::from_secs(secs));
+                if stop.load(Ordering::Acquire) || !relay.lock().is_ok_and(|r| *r == current) { continue; }
+                let age = last_confirmed_poll.map(|t| t.elapsed());
+                let (delay, recovering) = retry_policy(&error, failures, age);
+                failures = failures.saturating_add(1);
+                // Drop pooled connections after transport failures, e.g. a Wi-Fi/cellular switch.
+                // Keep the worker identity and never replay an already claimed command.
+                if error.starts_with("Vercel relay unreachable") { remote = agent(Duration::from_secs(12)); }
+                let detail = format!("{} (retry #{} in {}s; last confirmed poll {})", error, failures, delay.as_secs(),
+                    age.map(|d| format!("{}s ago", d.as_secs())).unwrap_or_else(|| "not yet successful".into()));
+                if let Ok(mut s) = state.lock() {
+                    s.connecting = recovering; s.relay_registered = false; s.relay_error = Some(detail);
+                }
+                // Do not show Retrying indefinitely after the estimated lease has expired.
+                let grace_left = if recovering { LEASE_GRACE.saturating_sub(age.unwrap_or_default()) } else { Duration::ZERO };
+                let first = if recovering { delay.min(grace_left) } else { delay };
+                pause(stop, relay, &current, first);
+                if recovering && first < delay && !stop.load(Ordering::Acquire) && relay.lock().is_ok_and(|r| *r == current) {
+                    if let Ok(mut s) = state.lock() { s.connecting = false; }
+                    pause(stop, relay, &current, delay - first);
+                }
             }
         }
     }
     // Stop is best effort; the lease expires even if the phone is killed.
     let _ = post_device(&remote, &current, &worker, json!({"action":"stop"}));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn relay_retry_policy_respects_lease_and_rate_limits() {
+        let transient = "Relay HTTP 503: Relay database unavailable.";
+        assert_eq!(retry_policy(transient, 0, Some(Duration::from_secs(3))), (Duration::from_secs(1), true));
+        assert_eq!(retry_policy(transient, 99, Some(Duration::from_secs(26))), (Duration::from_secs(8), false));
+        assert_eq!(retry_policy(transient, 0, None), (Duration::from_secs(1), false));
+        assert_eq!(retry_policy("Relay HTTP 429: Too many requests", 1, Some(Duration::from_secs(3))), (Duration::from_secs(30), false));
+        assert_eq!(retry_policy("Relay HTTP 401: Invalid relay enrollment token", 0, Some(Duration::from_secs(1))), (Duration::from_secs(15), false));
+    }
 }

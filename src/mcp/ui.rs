@@ -378,7 +378,7 @@ impl Editor {
                 // Relay status badge.
                 if ts.running {
                     if ts.connecting {
-                        status_pill(ui, "Relay Connecting…", alpha_tint(t.warning, 30), t.warning);
+                        status_pill(ui, if ts.relay_error.is_some() { "Relay Retrying…" } else { "Relay Connecting…" }, alpha_tint(t.warning, 30), t.warning);
                     } else if ts.relay_registered {
                         status_pill(ui, "Relay Live", alpha_tint(GREEN, 30), GREEN);
                     } else if ts.relay_error.is_some() {
@@ -514,7 +514,11 @@ impl Editor {
 
             if ts.connecting {
                 ui.add_space(6.0);
-                ui.label(RichText::new("Connecting directly to Vercel…").small().color(t.warning));
+                if let Some(err) = &ts.relay_error {
+                    ui.label(RichText::new(format!("Relay retrying: {err}. Local MCP remains available.")).small().color(t.warning));
+                } else {
+                    ui.label(RichText::new("Connecting directly to Vercel…").small().color(t.warning));
+                }
             } else if let Some(err) = &ts.error {
                 ui.add_space(6.0);
                 ui.label(RichText::new(err).small().color(t.danger));
