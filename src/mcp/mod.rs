@@ -22,6 +22,7 @@
 //! once, the rest (yielding Luau, Play, screenshots, loads, waits) are
 //! polled each frame until done.
 
+pub mod opencode;
 pub mod bridge;
 pub mod eclipse;
 mod exec;
@@ -153,6 +154,18 @@ pub(crate) struct Pending {
     pub deadline: Instant,
 }
 
+pub(crate) enum OpenCodeTask {
+    Connect,
+    NewSession,
+    Prompt(String),
+}
+
+pub(crate) struct OpenCodeResult {
+    pub status: String,
+    pub session_id: Option<String>,
+    pub output: String,
+}
+
 pub struct Mcp {
     pub settings: McpSettings,
     /// Where the settings are kept (None: this run doesn't keep them).
@@ -171,6 +184,14 @@ pub struct Mcp {
     pub tunnel: Option<tunnel::PublicTunnel>,
     pub tab: ui::Tab,
     pub output: OutputMirror,
+    pub(crate) opencode_url: String,
+    pub(crate) opencode_password: String,
+    pub(crate) opencode_session_id: String,
+    pub(crate) opencode_prompt: String,
+    pub(crate) opencode_status: String,
+    pub(crate) opencode_output: String,
+    pub(crate) opencode_busy: bool,
+    opencode_rx: Option<std::sync::mpsc::Receiver<OpenCodeResult>>,
     next_id: u64,
     /// The person allowed every call until the window closes.
     pub allow_all: bool,
@@ -203,6 +224,14 @@ impl Default for Mcp {
             tunnel: None,
             tab: ui::Tab::Settings,
             output: OutputMirror::default(),
+            opencode_url: "http://127.0.0.1:4096".into(),
+            opencode_password: String::new(),
+            opencode_session_id: String::new(),
+            opencode_prompt: String::new(),
+            opencode_status: "Not connected".into(),
+            opencode_output: String::new(),
+            opencode_busy: false,
+            opencode_rx: None,
             next_id: 1,
             allow_all: false,
             started: false,
@@ -226,6 +255,75 @@ impl Drop for Mcp {
 }
 
 impl Mcp {
+    pub(crate) fn opencode_start(&mut self, task: OpenCodeTask) {
+        if self.opencode_busy {
+            return;
+        }
+
+        let url = self.opencode_url.trim().to_owned();
+        let password = self.opencode_password.clone();
+        let session_id = self.opencode_session_id.trim().to_owned();
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.opencode_rx = Some(rx);
+        self.opencode_busy = true;
+        self.opencode_status = "Working…".into();
+
+        std::thread::spawn(move || {
+            let result = (|| -> Result<OpenCodeResult, String> {
+                let config = opencode::Config::new(
+                    url,
+                    opencode::Auth::basic(password),
+                );
+                let client = opencode::Client::new(config)
+                    .map_err(|e| e.to_string())?;
+
+                match task {
+                    OpenCodeTask::Connect => {
+                        let info = client.check_supported()
+                            .map_err(|e| e.to_string())?;
+                        Ok(OpenCodeResult {
+                            status: "Connected".into(),
+                            session_id: None,
+                            output: format!("{info:#?}"),
+                        })
+                    }
+                    OpenCodeTask::NewSession => {
+                        let session = client.create_session(
+                            &opencode::CreateSession::default()
+                        ).map_err(|e| e.to_string())?;
+                        Ok(OpenCodeResult {
+                            status: "Session created".into(),
+                            session_id: Some(session.id.clone()),
+                            output: format!("{session:#?}"),
+                        })
+                    }
+                    OpenCodeTask::Prompt(prompt) => {
+                        if session_id.is_empty() {
+                            return Err("Create or enter a session ID first.".into());
+                        }
+                        let response = client.prompt(&session_id, &prompt)
+                            .map_err(|e| e.to_string())?;
+                        let output = serde_json::to_string_pretty(&response)
+                            .unwrap_or_else(|_| format!("{response:#?}"));
+                        Ok(OpenCodeResult {
+                            status: "Response received".into(),
+                            session_id: None,
+                            output,
+                        })
+                    }
+                }
+            })();
+
+            let result = result.unwrap_or_else(|error| OpenCodeResult {
+                status: "Error".into(),
+                session_id: None,
+                output: error,
+            });
+            let _ = tx.send(result);
+        });
+    }
+
     /// Reads the settings (once, at the first frame). `keep`: this run keeps
     /// settings (a person's run, not a test).
     fn init(&mut self, keep: bool) {
@@ -530,6 +628,21 @@ impl crate::app::Editor {
             self.mcp.doc_rev = (rev.0, rev.1, Instant::now());
         }
         self.mcp_publish_session();
+
+        let result = self.mcp.opencode_rx
+            .as_ref()
+            .and_then(|rx| rx.try_recv().ok());
+
+        if let Some(result) = result {
+            self.mcp.opencode_rx = None;
+            self.mcp.opencode_busy = false;
+            self.mcp.opencode_status = result.status;
+            if let Some(id) = result.session_id {
+                self.mcp.opencode_session_id = id;
+            }
+            self.mcp.opencode_output = result.output;
+            ctx.request_repaint();
+        }
         if self.mcp.panel_open {
             let ts = self.mcp.tunnel_state();
             if ts.running && (ts.connecting || (!ts.relay_registered && ts.relay_error.is_none())) {

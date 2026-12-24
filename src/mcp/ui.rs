@@ -22,6 +22,7 @@ pub enum Tab {
     Settings,
     Connect,
     Activity,
+    OpenCode,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
@@ -314,10 +315,11 @@ impl Editor {
                     ui.spacing_mut().item_spacing.x = 4.0;
                     let tabs = [
                         (Tab::Connect, "Connect".to_string()),
+                        (Tab::OpenCode, "OpenCode".to_string()),
                         (Tab::Settings, "Settings".to_string()),
                         (Tab::Activity, format!("Activity ({})", self.mcp.activity.len())),
                     ];
-                    let w = ((ui.available_width() - 8.0) / 3.0).max(70.0);
+                    let w = ((ui.available_width() - 12.0) / 4.0).max(58.0);
                     for (tab, label) in tabs {
                         let active = self.mcp.tab == tab;
                         let fill = if active { t.tab_active } else { Color32::TRANSPARENT };
@@ -344,6 +346,7 @@ impl Editor {
             .auto_shrink([false, false])
             .show(ui, |ui| match self.mcp.tab {
                 Tab::Connect => self.mcp_connect_ui(ui, &t),
+                Tab::OpenCode => self.mcp_opencode_ui(ui),
                 Tab::Settings => self.mcp_settings_ui(ui, &t),
                 Tab::Activity => self.mcp_activity_ui(ui, &t),
             });
@@ -678,6 +681,78 @@ impl Editor {
                 copy_button(ui, t, "summary_code", "Copy Connect Code", &code, false);
             });
         });
+    }
+
+    fn mcp_opencode_ui(&mut self, ui: &mut egui::Ui) {
+        ui.heading("OpenCode");
+        ui.label("Connect to your local OpenCode server.");
+
+        ui.add_space(6.0);
+        ui.label("Server URL");
+        ui.add(
+            egui::TextEdit::singleline(&mut self.mcp.opencode_url)
+                .hint_text("http://127.0.0.1:4096")
+                .desired_width(f32::INFINITY)
+        );
+
+        ui.add_space(5.0);
+        ui.label("Server password");
+        ui.add(
+            egui::TextEdit::singleline(&mut self.mcp.opencode_password)
+                .password(true)
+                .desired_width(f32::INFINITY)
+        );
+
+        ui.horizontal(|ui| {
+            if ui.add_enabled(
+                !self.mcp.opencode_busy,
+                egui::Button::new("Connect")
+            ).clicked() {
+                self.mcp.opencode_start(super::OpenCodeTask::Connect);
+            }
+
+            if ui.add_enabled(
+                !self.mcp.opencode_busy,
+                egui::Button::new("New session")
+            ).clicked() {
+                self.mcp.opencode_start(super::OpenCodeTask::NewSession);
+            }
+        });
+
+        ui.label(format!("Status: {}", self.mcp.opencode_status));
+
+        ui.add_space(8.0);
+        ui.label("Session ID");
+        ui.add(
+            egui::TextEdit::singleline(&mut self.mcp.opencode_session_id)
+                .desired_width(f32::INFINITY)
+        );
+
+        ui.add_space(8.0);
+        ui.label("Prompt");
+        ui.add(
+            egui::TextEdit::multiline(&mut self.mcp.opencode_prompt)
+                .desired_rows(4)
+                .desired_width(f32::INFINITY)
+        );
+
+        if ui.add_enabled(
+            !self.mcp.opencode_busy
+                && !self.mcp.opencode_prompt.trim().is_empty(),
+            egui::Button::new("Send to OpenCode")
+        ).clicked() {
+            let prompt = std::mem::take(&mut self.mcp.opencode_prompt);
+            self.mcp.opencode_start(super::OpenCodeTask::Prompt(prompt));
+        }
+
+        ui.add_space(8.0);
+        ui.label("Response");
+        ui.add(
+            egui::TextEdit::multiline(&mut self.mcp.opencode_output)
+                .desired_rows(12)
+                .desired_width(f32::INFINITY)
+                .code_editor()
+        );
     }
 
     fn mcp_connect_ui(&mut self, ui: &mut egui::Ui, t: &ThemePalette) {
